@@ -30,6 +30,9 @@ jobs:
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: clippy, heap-profiling
+        # Debug builds only, but they have to keep compiling.
+        run: cargo clippy --locked --all-targets --features heap-profiling -- -D warnings
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}

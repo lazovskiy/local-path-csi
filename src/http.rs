@@ -33,6 +33,16 @@ pub async fn respond<B>(render: &Render, request: &Request<B>) -> Response<Full<
     match request.uri().path() {
         "/healthz" => text(StatusCode::OK, "OK\n"),
         "/metrics" => text(StatusCode::OK, render().await),
+        #[cfg(feature = "heap-profiling")]
+        "/debug/pprof/heap" => match crate::heap::profile().await {
+            Ok(profile) => {
+                let mut response = Response::new(Full::new(Bytes::from(profile)));
+                let content_type = header::HeaderValue::from_static("application/octet-stream");
+                response.headers_mut().insert(header::CONTENT_TYPE, content_type);
+                response
+            }
+            Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e + "\n"),
+        },
         _ => text(StatusCode::NOT_FOUND, "404 page not found\n"),
     }
 }

@@ -36,12 +36,63 @@
 
 - The CSI bindings are generated at build time from `proto/csi.proto` (CSI spec v1.12.0).
 
+## Heap profile
+
+The binary allocates with jemalloc. The default allocator of musl, mallocng, kept the memory it
+had taken: an idle agent grew from 4 MiB to 19 MiB overnight while the program held 0.5 MiB.
+
+A build with the feature `heap-profiling` adds:
+
+- the figures of jemalloc on `/metrics`: `jemalloc_allocated_bytes` is what the program holds,
+  `jemalloc_resident_bytes` what the allocator keeps in memory;
+- the heap profile at `/debug/pprof/heap`, in the pprof format and symbolized.
+
+Releases are built without the feature. To build an image with it:
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg CARGO_FEATURES=heap-profiling --build-arg DEBUG_SYMBOLS=1 \
+  -t <registry>/local-path-csi:heap --push .
+```
+
+`DEBUG_SYMBOLS=1` keeps the symbols and the frame pointers: without them the profile names no
+functions.
+
+The profile is collected only when the process starts with `MALLOC_CONF`, and it is written to a
+file before it is sent. The root filesystem of the containers is read-only, so the file needs a
+writable `/tmp`. Put the image into the agents, and the same way into the controller:
+
+```sh
+kubectl -n local-path-csi patch ds local-path-csi-agent --type strategic -p '{"spec":{"template":{"spec":{
+  "volumes":[{"name":"heap-tmp","emptyDir":{"sizeLimit":"64Mi"}}],
+  "containers":[{"name":"local-path-csi","image":"<registry>/local-path-csi:heap",
+    "env":[{"name":"MALLOC_CONF","value":"prof:true,prof_active:true,lg_prof_sample:16"},
+           {"name":"TMPDIR","value":"/tmp"}],
+    "volumeMounts":[{"name":"heap-tmp","mountPath":"/tmp"}]}]}}}}'
+```
+
+`lg_prof_sample:16` samples one allocation per 64 KiB allocated on average. The next upgrade of
+the release puts its own image back.
+
+Take two profiles some hours apart and compare them:
+
+```sh
+kubectl -n local-path-csi port-forward pod/<agent> 9753 &
+curl -so before.pb.gz localhost:9753/debug/pprof/heap
+# ...some hours later
+curl -so after.pb.gz localhost:9753/debug/pprof/heap
+go tool pprof -top -inuse_space -diff_base before.pb.gz after.pb.gz
+```
+
+The first profile costs the process about 20 MiB once: the symbol tables of the binary are loaded
+into memory to name the functions, and they stay there.
+
 ## CI
 
 CI runs on GitHub Actions; the workflows are in `.github/workflows/`.
 
-- **Every push to `main` and every pull request** runs `cargo fmt`, `clippy -D warnings`,
-  `cargo test`, `e2e/xfs-quota.sh`, `e2e/alerts.sh`, `helm lint` and `shellcheck`. A pull request
+- **Every push to `main` and every pull request** runs `cargo fmt`, `clippy -D warnings` (with the
+  feature `heap-profiling` and without it), `cargo test`, `e2e/xfs-quota.sh`, `e2e/alerts.sh`, `helm lint` and `shellcheck`. A pull request
   can be merged only when `checks / lint` and `checks / unit` pass.
 - **A pull request from this repository** also publishes:
   - the image `ghcr.io/lazovskiy/local-path-csi:prN`;
