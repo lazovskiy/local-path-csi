@@ -23,3 +23,32 @@ See [Agent heartbeat](architecture.md#agent-heartbeat).
   on the node meanwhile.
 - If the clock of a node is ahead and its agent died before the controller started, the
   controller treats the node as alive for up to `controller.agentTimeoutSeconds` after it starts.
+
+## A volume restored by v0.1.1 or earlier can be `Lost` after its first move
+
+Up to v0.1.1 a volume [restored from its directory](volume-lifecycle.md#approve-a-restored-volume)
+had no `status.node`. When a pod took such a `Floating` volume to another node, the controller
+treated that node as the one with the data. Nothing was copied. The agent of the new node found no
+directory and set the volume to `Lost`. The data stays on the node the volume came from.
+
+Later versions set `status.node` when the volume is approved, and before the first move of a volume
+that was approved earlier. A volume that is already `Lost` is not repaired: the controller cannot
+tell which node has its data. Such a volume has an empty `status.node`:
+
+```sh
+kubectl get localpathvolume \
+  -o custom-columns=NAME:.metadata.name,PHASE:.status.phase,SENT_TO:.spec.node,DATA:.status.node
+```
+
+To repair it:
+
+1. Stop the pods that use the volume, and wait until `status.attachedNode` of the volume is empty.
+2. Find the node that has the directory `volumes/<pv>` in the pool.
+3. Record that node:
+
+   ```sh
+   kubectl patch localpathvolume <pv> --subresource=status --type=merge \
+     -p '{"status":{"node":"<node>"}}'
+   ```
+
+4. Start the pods again. If they run on another node, the volume moves there with its data.

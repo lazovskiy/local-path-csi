@@ -7,7 +7,7 @@ use tonic::Status;
 use super::ControllerService;
 use super::provision::ready;
 use super::relocation::{copied, progress};
-use crate::api::{LocalPathVolume, Mobility};
+use crate::api::{LocalPathVolume, Mobility, Phase};
 use crate::events::Notice;
 use crate::store::Store;
 
@@ -59,6 +59,29 @@ impl<S: Store> ControllerService<S> {
         Err(Status::aborted(format!("volume {name} keeps changing")))
     }
 
+    /// The volume with the node that holds its data on record, before it is sent to another.
+    ///
+    /// With no node on record the data counts as being where `spec.node` says, and that is what
+    /// sending the volume changes: the node it is sent to would be taken for the one that holds
+    /// its data, and the volume given to a pod there with nothing copied. Every volume gets the
+    /// record when it is created or approved; one that an earlier version of the driver brought
+    /// back from a directory has none.
+    async fn with_data_node(&self, volume: LocalPathVolume) -> Result<LocalPathVolume, Status> {
+        let on_record = |volume: &LocalPathVolume| volume.status.as_ref().is_some_and(|status| status.node.is_some());
+        // The agent of its node says that the directory is gone: where the data is nobody knows,
+        // and nothing is put on record. A node that has the directory still makes it the volume.
+        if on_record(&volume) || volume.phase() == Some(Phase::Lost) {
+            return Ok(volume);
+        }
+        let name = volume.metadata.name.clone().unwrap_or_default();
+        let changed = || Status::aborted(format!("volume {name} has changed, try again"));
+        if !self.store.record_data_node(&volume, &volume.spec.node).await? {
+            return Err(changed());
+        }
+        tracing::info!(volume = %name, node = %volume.spec.node, "the node that holds the data is put on record");
+        self.store.volume(&name).await?.filter(on_record).ok_or_else(changed)
+    }
+
     /// Moves a volume to `node` and publishes it there. Returns when the data is on the node,
     /// however long that takes: an error would make Kubernetes wait ever longer between its
     /// attempts, and a pod would start long after its volume has arrived.
@@ -79,6 +102,7 @@ impl<S: Store> ControllerService<S> {
             if !self.store.attachment_wanted(&name, node).await? {
                 return Err(unwanted());
             }
+            let volume = self.with_data_node(volume).await?;
             let (pool, size) = (&volume.spec.pool, volume.spec.size_bytes);
             let sent = {
                 let _placing = self.placing.lock().await;

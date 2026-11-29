@@ -18,6 +18,7 @@
 - deletion, the trash, and a volume put back from the trash;
 - a node that lost its agent;
 - a `LocalPathVolume` lost while its PersistentVolume stays;
+- a restored `Floating` volume that follows its pod to another node;
 - a node that leaves the cluster and returns;
 - metrics and events along the way;
 - `Floating` volumes: a move after `cordon`, the way back, the webhook, a node without room, a

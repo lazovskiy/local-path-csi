@@ -89,7 +89,7 @@ annotation to set.
    ```
 
    Use `spec.node`: the `Node` column of the default output shows `status.node`, which is empty
-   for these volumes.
+   until the volume is approved.
 
 2. Check that `spec.node` is the node the volume was on.
 
@@ -99,7 +99,8 @@ annotation to set.
    kubectl annotate localpathvolume <pv> <group>/restore-approved=true
    ```
 
-After approval the volume is `Ready` again:
+After approval the volume is `Ready` again. The controller records `spec.node` as the node that
+holds the data: it sets `status.node`. An agent cannot set it.
 
 - **If its PersistentVolume still exists**, the pods of its claim start with the data they had.
 - **If its PersistentVolume is gone**, the controller recreates it with `reclaimPolicy: Retain`.

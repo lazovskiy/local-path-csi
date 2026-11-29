@@ -75,7 +75,7 @@ pub trait Volumes: Send + Sync + 'static {
     fn delete_volume(&self, name: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Lets a volume marked for deletion go although no agent has removed its data.
     fn release_volume(&self, name: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Sets the size the volume has to have. Like the four calls below it changes the volume
+    /// Sets the size the volume has to have. Like the calls below it changes the volume
     /// only if nothing has changed it since `volume` was read, and returns `false` otherwise:
     /// two calls that decide about one volume must not undo each other.
     fn set_size(
@@ -96,6 +96,13 @@ pub trait Volumes: Send + Sync + 'static {
     fn attach(&self, volume: &LocalPathVolume, node: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Records that the volume is published nowhere.
     fn detach(&self, volume: &LocalPathVolume) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Records the node that holds the data of a volume that is not new: unlike `set_data_node`
+    /// it must not undo a handover that has happened since `volume` was read.
+    fn record_data_node(
+        &self,
+        volume: &LocalPathVolume,
+        node: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }
 
 /// What the rest of the cluster says: its nodes, its claims, and who waits for a volume.
@@ -465,6 +472,10 @@ impl Volumes for KubeStore {
 
     async fn detach(&self, volume: &LocalPathVolume) -> Result<bool, StoreError> {
         self.patch_unchanged(volume, Part::Status, json!({"status": {"attachedNode": null}})).await
+    }
+
+    async fn record_data_node(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+        self.patch_unchanged(volume, Part::Status, json!({"status": {"node": node}})).await
     }
 }
 
@@ -901,6 +912,13 @@ pub mod memory {
             self.update_unchanged(volume, |v| {
                 v.status.get_or_insert_with(LocalPathVolumeStatus::default).attached_node = None
             })
+        }
+
+        async fn record_data_node(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+            round_trip().await;
+            self.interfere();
+            let node = Some(node.to_string());
+            self.update_unchanged(volume, |v| v.status.get_or_insert_with(LocalPathVolumeStatus::default).node = node)
         }
     }
 
