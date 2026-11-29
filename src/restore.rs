@@ -1,5 +1,6 @@
 //! Volumes an agent recreated from their directories wait here for an administrator: see
-//! [`step`]. Approved, a volume that has lost its PersistentVolume gets it back.
+//! [`step`]. Approved, a volume has the node of its directory put on record as the one that holds
+//! its data, and one that has lost its PersistentVolume gets it back.
 //!
 //! That PersistentVolume keeps its data when released (`Retain`) and is reserved for the claim
 //! the volume was created for: only a claim of that name and namespace can bind to it.
@@ -68,6 +69,17 @@ pub fn persistent_volume(volume: &LocalPathVolume) -> Option<PersistentVolume> {
         ..Default::default()
     });
     Some(persistent_volume)
+}
+
+/// The patch that records where the data of `volume`, brought back from a directory, is: on the
+/// node whose agent found the directory. `None` when a node is on record already.
+///
+/// An agent is not let to say where the data of a volume is, so the volume comes without the
+/// record. Left without it, the volume would count as being wherever it is sent: the node a pod
+/// takes it to first would be taken for the one that holds its data.
+pub fn data_node_patch(volume: &LocalPathVolume) -> Option<serde_json::Value> {
+    let on_record = volume.status.as_ref().is_some_and(|status| status.node.is_some());
+    (!on_record).then(|| json!({"status": {"node": volume.spec.node}}))
 }
 
 /// What is done about a volume an agent brought back from a directory.
@@ -159,6 +171,11 @@ async fn restore(client: &kube::Client, events: &Events, volume: &LocalPathVolum
                 Err(e) => return Err(e),
             }
         }
+    }
+    // Before the mark comes off: no pod is given the volume while it has the mark, and without
+    // the mark the volume is not looked at here again.
+    if let Some(patch) = data_node_patch(volume) {
+        volumes.patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
     }
     let patch = json!({"metadata": {"labels": {restore_label(): null}}});
     volumes.patch(&name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
@@ -270,6 +287,24 @@ mod tests {
                 assert_eq!(step(&volume, has_persistent_volume), Step::Wait, "{value:?} was taken for an approval");
             }
         }
+    }
+
+    #[test]
+    fn approved_volume_has_the_node_of_its_directory_put_on_record() {
+        // As the agent of node a creates it: it is not let to write `status.node`.
+        let mut brought_back = volume(Mobility::Floating, AccessMode::ReadWriteOnce);
+        brought_back.status = Some(LocalPathVolumeStatus { phase: Some(Phase::Orphaned), ..Default::default() });
+        assert_eq!(data_node_patch(&brought_back), Some(json!({"status": {"node": "a"}})));
+        // A volume without a status is no different.
+        brought_back.status = None;
+        assert_eq!(data_node_patch(&brought_back), Some(json!({"status": {"node": "a"}})));
+    }
+
+    #[test]
+    fn node_on_record_is_left_as_it_is() {
+        let mut moved = volume(Mobility::Floating, AccessMode::ReadWriteOnce);
+        moved.status.as_mut().unwrap().node = Some("b".into());
+        assert_eq!(data_node_patch(&moved), None);
     }
 
     #[test]

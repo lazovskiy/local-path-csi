@@ -298,6 +298,31 @@ async fn handover_takes_back_the_report_of_the_former_node() {
     }
 }
 
+/// The node that holds the data of a volume is put on record only while the volume is as it was
+/// read: a handover that has happened meanwhile must not be undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_node_is_recorded_only_for_the_volume_that_was_read() {
+    let (store, mut feeds, server) = store().await;
+    let read = volume("pv-1", "4", 1);
+    feeds.volumes.apply_watcher_event(&Event::Apply(read.clone()));
+    feeds.volumes.apply_watcher_event(&Event::Apply(volume("pv-1", "9", 2)));
+    assert!(store.record_data_node(&read, "a").await.unwrap());
+    let patch = server.patch.lock().unwrap().clone();
+    assert_eq!(patch, json!({"metadata": {"resourceVersion": "4"}, "status": {"node": "a"}}));
+    let written = (Method::PATCH, format!("{VOLUMES}/pv-1/status"));
+    assert_eq!(server.requests().last(), Some(&written));
+
+    server.conflict.store(true, Ordering::SeqCst);
+    let read = store.volume("pv-1").await.unwrap().unwrap();
+    let watch = tokio::spawn(async move {
+        tokio::time::sleep(WATCH_LAG).await;
+        feeds.volumes.apply_watcher_event(&Event::Apply(volume("pv-1", "10", 2)));
+        feeds
+    });
+    assert!(!store.record_data_node(&read, "a").await.unwrap(), "the volume has changed: nothing is recorded");
+    watch.await.unwrap();
+}
+
 /// What the API server refused with is what decides the answer to the CSI call: it must not be
 /// lost on the way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

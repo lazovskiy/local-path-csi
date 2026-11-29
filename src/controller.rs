@@ -927,6 +927,82 @@ mod tests {
         assert_eq!((free(&service, "a").await, free(&service, "b").await), (100 * GIB, 99 * GIB));
     }
 
+    /// A floating volume as a driver of an earlier version left it when it was brought back
+    /// from a directory on node a and approved: in place, with no node on record.
+    async fn floating_with_no_node_on_record() -> (Arc<ControllerService<MemoryStore>>, Arc<MemoryStore>) {
+        let store = Arc::new(MemoryStore::default());
+        store.add_pool("a", "default", 100 * GIB);
+        store.add_pool("b", "default", 100 * GIB);
+        let spec = LocalPathVolumeSpec { mobility: Mobility::Floating, size_bytes: GIB, ..store_spec() };
+        store.create_volume("pv-1", spec).await.unwrap();
+        store.report_ready("pv-1", "a");
+        assert_eq!(store.get("pv-1").unwrap().status.unwrap().node, None);
+        let mut service = ControllerService::new(store.clone());
+        (service.poll, service.attachment_check) = (Duration::from_millis(2), Duration::from_millis(2));
+        (Arc::new(service), store)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn volume_with_no_node_on_record_is_copied_before_it_is_given_to_a_pod_elsewhere() {
+        let (service, store) = floating_with_no_node_on_record().await;
+        let call = publishing(&service, "b");
+        until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
+        let volume = store.get("pv-1").unwrap();
+        let status = volume.status.clone().unwrap();
+        assert_eq!(status.node.as_deref(), Some("a"), "the data is on node a, and now the volume says so");
+        assert_eq!(volume.destination(), Some("b"), "node b is where the volume goes, not where it is");
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!call.is_finished(), "nothing was copied: the pod must not start yet");
+        let status = store.get("pv-1").unwrap().status.unwrap();
+        assert_eq!((status.attached_node, status.moves), (None, 0));
+
+        store.report_transfer("pv-1", TransferState::Copied, None);
+        until(&store, "the volume is handed over to node b", |v| v.data_node() == "b").await;
+        assert_eq!(store.get("pv-1").unwrap().moves(), 1);
+        store.report_ready("pv-1", "b");
+        call.await.unwrap().unwrap();
+        assert_eq!(store.get("pv-1").unwrap().status.unwrap().attached_node.as_deref(), Some("b"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn volume_that_changes_while_its_node_is_put_on_record_is_not_sent_anywhere() {
+        let (service, store) = floating_with_no_node_on_record().await;
+        // The agent reports the usage between the read of the call and its write.
+        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &MemoryStore| {
+            store.change("pv-1", |v| v.status.as_mut().unwrap().used_bytes = Some(GIB));
+        }));
+        let error = service.controller_publish_volume(publish("pv-1", "b")).await.unwrap_err();
+        assert_eq!(error.code(), Code::Aborted);
+        let volume = store.get("pv-1").unwrap();
+        assert_eq!(volume.spec.node, "a", "decided on a volume that has changed, the move does not start");
+        assert_eq!(volume.status.unwrap().node, None);
+
+        // The call is repeated, and goes through.
+        let call = publishing(&service, "b");
+        until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
+        assert_eq!(store.get("pv-1").unwrap().status.unwrap().node.as_deref(), Some("a"));
+        call.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_volume_with_no_node_on_record_gets_none_from_a_guess() {
+        let (service, store) = floating_with_no_node_on_record().await;
+        // A driver of an earlier version had sent the volume to node a without its data, and the
+        // agent there found no directory: the data is on some other node, which one nobody knows.
+        store.change("pv-1", |v| v.status.as_mut().unwrap().phase = Some(Phase::Lost));
+        let call = publishing(&service, "b");
+        until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(store.get("pv-1").unwrap().status.unwrap().node, None, "node a is not written down as its holder");
+        assert!(!call.is_finished(), "no agent has said that the volume is in place");
+
+        // Node b is the one that has the directory: its agent says so, and the pod starts.
+        store.report_ready("pv-1", "b");
+        call.await.unwrap().unwrap();
+        assert_eq!(store.get("pv-1").unwrap().status.unwrap().attached_node.as_deref(), Some("b"));
+    }
+
     #[tokio::test]
     async fn pinned_volume_is_never_moved() {
         let (service, store) = service();

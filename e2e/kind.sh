@@ -724,6 +724,29 @@ check "and the pod of its claim finds its data" sh -c "kubectl wait pod/bereft -
 kubectl delete pod bereft --wait=true >/dev/null; kubectl delete pvc bereft --wait=false >/dev/null
 check "deleted with its claim, as any volume is" eventually 120 gone localpathvolume "$PV"
 
+echo "== volume that was brought back follows its pod"
+claim_and_pod adopted local-floating "$A"
+kubectl wait pod/adopted --for=condition=Ready --timeout=180s >/dev/null
+pod_sh adopted 'echo kept > /data/file'
+PV="$(jp '{.spec.volumeName}' pvc adopted)"
+kubectl delete pod adopted --wait=true >/dev/null
+eventually 60 is = "" jp '{.status.attachedNode}' localpathvolume "$PV"
+eventually 60 is = "" jp "{.items[?(@.spec.source.persistentVolumeName==\"$PV\")].metadata.name}" volumeattachments
+# Removed by force while its agent is stopped, as in the scenario above.
+docker pause "$A" >/dev/null
+kubectl patch localpathvolume "$PV" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null
+kubectl delete localpathvolume "$PV" --wait=true >/dev/null
+docker unpause "$A" >/dev/null
+check "brought back, the volume has no node on record: its agent is not let to say where the data is" eventually 180 is = "Orphaned/$A/" lv '{.status.phase}/{.spec.node}/{.status.node}' "$PV"
+kubectl annotate localpathvolume "$PV" "$API_GROUP/restore-approved=true" >/dev/null
+check "approved, it has the node of its directory on record" eventually 60 is = "$A/" lv "{.status.node}/{.metadata.labels.${API_GROUP//./\\.}/restore-pv}" "$PV"
+claim_and_pod adopted local-floating "$B"
+check "its pod starts on another node, and finds its data there" sh -c "kubectl wait pod/adopted --for=condition=Ready --timeout=300s && test \"\$(kubectl exec adopted -- cat /data/file)\" = kept"
+check "the volume has followed it: the data was copied, in one move" is = "$B/$B/$B/1/Ready" lv '{.spec.node}/{.status.node}/{.status.attachedNode}/{.status.moves}/{.status.phase}' "$PV"
+check "the node it left keeps its copy in the trash" eventually 60 node_sh "$A" "test ! -e /mnt/local-path-csi/volumes/$PV && grep -q kept /mnt/local-path-csi/trash/$PV.*/data/file"
+kubectl delete pod adopted --wait=true >/dev/null; kubectl delete pvc adopted --wait=false >/dev/null
+check "deleted with its claim, as any volume is" eventually 120 gone localpathvolume "$PV"
+
 echo "== node that leaves the cluster and comes back"
 LEAVING="${WORKERS[1]}"
 claim_and_pod stranded local "$LEAVING"
