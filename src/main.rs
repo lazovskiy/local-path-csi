@@ -27,6 +27,11 @@ use local_path_csi::tls::Identity;
 use local_path_csi::webhook::Registration;
 use tonic::transport::Server;
 
+/// jemalloc, not mallocng of musl: under mallocng the memory of the process grew all the time it
+/// ran, while what the program held stayed the same.
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const USAGE: &str = "\
 usage: local-path-csi <controller|agent|crds> [options]
 
@@ -149,6 +154,11 @@ async fn serve_webhook(
 
 /// A metrics endpoint that cannot start is reported and does not stop the driver.
 async fn serve_metrics(address: SocketAddr, render: Render) {
+    #[cfg(feature = "heap-profiling")]
+    let render: Render = Arc::new(move || {
+        let page = render();
+        Box::pin(async move { page.await + &local_path_csi::heap::metrics() })
+    });
     if let Err(e) = local_path_csi::http::serve(address, render).await {
         tracing::error!(%address, error = %e, "cannot serve metrics");
     }

@@ -47,12 +47,22 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 json-patch = "4"
 zstd = { version = "0.13", default-features = false }
 libc = "0.2"
+# The allocator of the program and of its C code: mallocng of musl kept growing the memory of an
+# idle agent, from 4 MiB to 19 MiB overnight, while the program held 0.5 MiB.
+tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
+jemalloc_pprof = { version = "0.9", features = ["symbolize"], optional = true }
 thiserror = "2"
 getrandom = "0.4"
 rustix = { version = "1", features = ["fs", "mount", "process"] }
 socket2 = { version = "0.6", features = ["all"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[features]
+# Debug builds only (docs/development.md): the figures of jemalloc on /metrics and the heap profile
+# at /debug/pprof/heap.
+heap-profiling = ["tikv-jemallocator/profiling", "dep:tikv-jemalloc-ctl", "dep:jemalloc_pprof"]
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

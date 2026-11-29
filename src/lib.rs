@@ -9,6 +9,8 @@ pub mod compression;
 pub mod config;
 pub mod controller;
 pub mod events;
+#[cfg(feature = "heap-profiling")]
+pub mod heap;
 pub mod http;
 pub mod identity;
 pub mod init;

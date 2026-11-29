@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 # local-path-csi: a static musl binary, and rsync with the libraries it needs - volumes travel between
 # the nodes with it. Nothing runs under emulation: the toolchain stage is native and cross-compiles
-# for the target platform with zig as the C compiler and linker (cargo-zigbuild) - ring and zstd are
-# C, and rsync is installed from the Alpine packages of the target architecture into a directory.
+# for the target platform with zig as the C compiler and linker (cargo-zigbuild) - ring, zstd and
+# jemalloc are C, and rsync is installed from the Alpine packages of the target architecture into a directory.
 #
 # Bumping: the tags are for readability, the digests and checksums pin the content
 # (`crane digest <image>:<tag>`, https://ziglang.org/download/index.json). The Alpine packages
@@ -65,6 +65,10 @@ RUN find src tests -type f -exec touch {} + \
 # ---- build ----
 FROM deps AS build
 ARG TARGETARCH
+# Debug builds (docs/development.md): CARGO_FEATURES=heap-profiling, and DEBUG_SYMBOLS=1 keeps the
+# symbols and the frame pointers a heap profile needs. Releases leave both empty.
+ARG CARGO_FEATURES=
+ARG DEBUG_SYMBOLS=
 RUN set -eux; \
     case "$TARGETARCH" in \
       amd64) target=x86_64-unknown-linux-musl ;; \
@@ -72,14 +76,22 @@ RUN set -eux; \
       *) echo "unsupported target architecture $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     echo "$target" >/target; \
-    cargo zigbuild --locked --release --target "$target"
+    if [ -n "$DEBUG_SYMBOLS" ]; then \
+      export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+        RUSTFLAGS="-C force-frame-pointers=yes -C force-unwind-tables=yes"; \
+    fi; \
+    cargo zigbuild --locked --release --target "$target" ${CARGO_FEATURES:+--features "$CARGO_FEATURES"}
 COPY --from=code /src /src
 # The image is not built before the tests have passed.
 COPY --from=test /tested /tested
 RUN set -eux; \
     target="$(cat /target)"; \
     find src tests -type f -exec touch {} +; \
-    cargo zigbuild --locked --release --target "$target"; \
+    if [ -n "$DEBUG_SYMBOLS" ]; then \
+      export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+        RUSTFLAGS="-C force-frame-pointers=yes -C force-unwind-tables=yes"; \
+    fi; \
+    cargo zigbuild --locked --release --target "$target" ${CARGO_FEATURES:+--features "$CARGO_FEATURES"}; \
     for name in local-path-csi; do \
       bin="target/$target/release/$name"; \
       # The final image has no libc and no loader: a dynamically linked binary would not start.
