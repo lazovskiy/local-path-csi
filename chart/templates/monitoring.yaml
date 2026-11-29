@@ -14,6 +14,9 @@ spec:
       app.kubernetes.io/name: local-path-csi
   podMetricsEndpoints:
     - port: metrics
+      # The volume metrics carry the namespace of their claim: without this Prometheus would
+      # rename it to exported_namespace and put the namespace of the pod in its place.
+      honorLabels: true
 {{- end }}
 {{- if and .Values.metrics.prometheusRule.enabled $operator }}
 ---

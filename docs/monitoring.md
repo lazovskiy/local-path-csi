@@ -13,6 +13,11 @@ The controller and the agents serve `/metrics` on `metrics.port` (default `9753`
 
 Every controller replica exports the same controller series. Aggregate them with `max by (...)`.
 
+The volume metrics have a `namespace` label: the namespace of the claim. The chart's PodMonitor
+keeps it with `honorLabels: true`. If you scrape the pods another way, set `honor_labels: true`.
+Otherwise Prometheus renames the label to `exported_namespace` and puts the namespace of the pod in
+`namespace`, and the alerts name the wrong namespace.
+
 ### Agent metrics
 
 Every agent metric has the `node` label.
