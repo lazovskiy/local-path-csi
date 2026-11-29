@@ -1,18 +1,19 @@
 {
   "uid": "local-path-csi",
-  "title": "local-path-csi",
+  "title": "Local Path CSI",
   "tags": [
     "local-path-csi",
     "storage"
   ],
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "editable": true,
   "time": {
     "from": "now-6h",
     "to": "now"
   },
   "refresh": "1m",
+  "graphTooltip": 1,
   "templating": {
     "list": [
       {
@@ -40,6 +41,26 @@
           "text": "All",
           "value": "$__all"
         }
+      },
+      {
+        "name": "pool",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "label": "Pool",
+        "includeAll": true,
+        "multi": true,
+        "query": {
+          "query": "label_values(local_path_csi_pool_ready{node=~\"$node\"}, pool)",
+          "refId": "pool"
+        },
+        "refresh": 2,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
       }
     ]
   },
@@ -48,6 +69,7 @@
       "id": 1,
       "type": "stat",
       "title": "Volumes",
+      "description": "Total number of volumes in the cluster, on all nodes and in all pools.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -104,6 +126,7 @@
       "id": 2,
       "type": "stat",
       "title": "Lost volumes",
+      "description": "Volumes whose data directory has disappeared from the disk of their node. It should be 0: any other value needs a look.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -164,6 +187,7 @@
       "id": 3,
       "type": "stat",
       "title": "Volumes on nodes without an agent",
+      "description": "Volumes that sit on nodes whose agent has stopped reporting. Until the agent is back, these volumes cannot be created, resized, deleted or attached to a pod. It should be 0.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -224,6 +248,7 @@
       "id": 4,
       "type": "stat",
       "title": "Nodes with a live agent",
+      "description": "Nodes whose agent has reported to the controller recently, within the agent timeout of the controller.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -280,6 +305,7 @@
       "id": 5,
       "type": "stat",
       "title": "Pools not ready",
+      "description": "Pools that failed their checks and cannot hold volumes: the directory is missing, it is not a mount point, or the filesystem has no quotas. The State column of the Pool by node table shows the reason. It should be 0.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -296,7 +322,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "count(local_path_csi_pool_ready == 0) or vector(0)",
+          "expr": "count(max by (node, pool) (local_path_csi_pool_ready) == 0) or vector(0)",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -337,16 +363,31 @@
       }
     },
     {
+      "id": 16,
+      "type": "row",
+      "title": "Pool: $pool",
+      "repeat": "pool",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
       "id": 6,
       "type": "table",
-      "title": "Pools",
+      "title": "Pool \"$pool\" by node",
+      "description": "One row per node that has this pool.\n\n- **State**: Ready if the pool can hold volumes; otherwise why it cannot: Missing (no such directory), NotMountpoint (the directory is not a mounted filesystem), NoQuota (the filesystem has no quotas).\n- **Size**: size of the filesystem under the pool.\n- **Requested**: sum of the sizes the volumes asked for, including the volumes on their way to this node.\n- **Requested %**: Requested divided by Size. Red above 100%: the volumes were promised more than the disk has (overcommit).\n- **Used**: space the volumes really take. Empty for a pool without quota.\n- **Used %**: Used divided by Size. Yellow from 80%, red from 90%.\n- **Trash size**: space taken by deleted volumes that are kept for a while before they are purged. Empty for a pool without quota.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 0,
-        "y": 4,
+        "y": 5,
         "w": 24,
         "h": 8
       },
@@ -356,7 +397,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_pool_ready{node=~\"$node\"}",
+          "expr": "max by (node, pool, state) (local_path_csi_pool_ready{node=~\"$node\", pool=~\"$pool\"})",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -368,7 +409,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_pool_capacity_bytes{node=~\"$node\"}",
+          "expr": "max by (node, pool) (local_path_csi_pool_capacity_bytes{node=~\"$node\", pool=~\"$pool\"})",
           "legendFormat": "",
           "refId": "B",
           "instant": true,
@@ -380,7 +421,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_pool_allocatable_bytes{node=~\"$node\"}",
+          "expr": "max by (node, pool) (local_path_csi_pool_allocated_bytes{node=~\"$node\", pool=~\"$pool\"})",
           "legendFormat": "",
           "refId": "C",
           "instant": true,
@@ -392,7 +433,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node, pool) (local_path_csi_pool_allocated_bytes{node=~\"$node\"})",
+          "expr": "sum by (node, pool) (max by (node, pool, persistentvolume) (local_path_csi_volume_used_bytes{node=~\"$node\", pool=~\"$pool\"}))",
           "legendFormat": "",
           "refId": "D",
           "instant": true,
@@ -404,7 +445,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node, pool) (local_path_csi_pool_free_bytes{node=~\"$node\"})",
+          "expr": "max by (node, pool) (local_path_csi_pool_allocated_bytes{node=~\"$node\", pool=~\"$pool\"}) / max by (node, pool) (local_path_csi_pool_capacity_bytes{node=~\"$node\", pool=~\"$pool\"})",
           "legendFormat": "",
           "refId": "E",
           "instant": true,
@@ -416,7 +457,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_pool_available_bytes{node=~\"$node\"}",
+          "expr": "sum by (node, pool) (max by (node, pool, persistentvolume) (local_path_csi_volume_used_bytes{node=~\"$node\", pool=~\"$pool\"})) / max by (node, pool) (local_path_csi_pool_capacity_bytes{node=~\"$node\", pool=~\"$pool\"})",
           "legendFormat": "",
           "refId": "F",
           "instant": true,
@@ -428,7 +469,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_pool_trash_bytes{node=~\"$node\"}",
+          "expr": "max by (node, pool) (local_path_csi_pool_trash_bytes{node=~\"$node\", pool=~\"$pool\"})",
           "legendFormat": "",
           "refId": "G",
           "instant": true,
@@ -452,19 +493,29 @@
               "pod": true,
               "namespace": true,
               "container": true,
-              "endpoint": true
+              "endpoint": true,
+              "pool": true,
+              "Value #A": true
             },
             "renameByName": {
               "node": "Node",
-              "pool": "Pool",
               "state": "State",
-              "Value #A": "Ready",
-              "Value #B": "Filesystem",
-              "Value #C": "Allocatable",
-              "Value #D": "Allocated to volumes",
-              "Value #E": "Free for new volumes",
-              "Value #F": "Filesystem free",
-              "Value #G": "Trash"
+              "Value #B": "Size",
+              "Value #C": "Requested",
+              "Value #D": "Used",
+              "Value #E": "Requested %",
+              "Value #F": "Used %",
+              "Value #G": "Trash size"
+            },
+            "indexByName": {
+              "node": 0,
+              "state": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #E": 4,
+              "Value #D": 5,
+              "Value #F": 6,
+              "Value #G": 7
             }
           }
         }
@@ -475,7 +526,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Filesystem"
+              "options": "Size"
             },
             "properties": [
               {
@@ -487,7 +538,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Allocatable"
+              "options": "Requested"
             },
             "properties": [
               {
@@ -499,7 +550,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Allocated to volumes"
+              "options": "Used"
             },
             "properties": [
               {
@@ -511,7 +562,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Free for new volumes"
+              "options": "Trash size"
             },
             "properties": [
               {
@@ -523,24 +574,84 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Filesystem free"
+              "options": "Requested %"
             },
             "properties": [
               {
                 "id": "unit",
-                "value": "bytes"
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1.001
+                    }
+                  ]
+                }
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "Trash"
+              "options": "Used %"
             },
             "properties": [
               {
                 "id": "unit",
-                "value": "bytes"
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 0.8
+                    },
+                    {
+                      "color": "red",
+                      "value": 0.9
+                    }
+                  ]
+                }
               }
             ]
           }
@@ -553,14 +664,15 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Allocated share of the pools",
+      "title": "Requested by volumes in the pool \"$pool\"",
+      "description": "Sum of the sizes the volumes asked for, on each node, including the volumes on their way to the node.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 0,
-        "y": 12,
+        "y": 13,
         "w": 12,
         "h": 8
       },
@@ -570,8 +682,59 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node, pool) (local_path_csi_pool_allocated_bytes{node=~\"$node\"}) / on (node, pool) max by (node, pool) (local_path_csi_pool_allocatable_bytes{node=~\"$node\"})",
-          "legendFormat": "{{node}} / {{pool}}",
+          "expr": "max by (node, pool) (local_path_csi_pool_allocated_bytes{node=~\"$node\", pool=~\"$pool\"})",
+          "legendFormat": "{{node}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 1
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Requested share of the pool \"$pool\"",
+      "description": "Requested divided by the size of the filesystem, on each node. Above 100% the pool is overcommitted: the volumes may together want more than the disk has.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 13,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (node, pool) (local_path_csi_pool_allocated_bytes{node=~\"$node\", pool=~\"$pool\"}) / on (node, pool) max by (node, pool) (local_path_csi_pool_capacity_bytes{node=~\"$node\", pool=~\"$pool\"})",
+          "legendFormat": "{{node}}",
           "refId": "A"
         }
       ],
@@ -582,8 +745,7 @@
             "fillOpacity": 10,
             "lineWidth": 1
           },
-          "min": 0,
-          "max": 1
+          "min": 0
         },
         "overrides": []
       },
@@ -596,21 +758,23 @@
           ]
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "desc"
         }
       }
     },
     {
-      "id": 8,
+      "id": 18,
       "type": "timeseries",
-      "title": "Free space of the pool filesystems",
+      "title": "Used by volumes in the pool \"$pool\"",
+      "description": "Space the volumes really take, on each node. Empty for a pool without quota.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
-        "x": 12,
-        "y": 12,
+        "x": 0,
+        "y": 21,
         "w": 12,
         "h": 8
       },
@@ -620,8 +784,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_pool_available_bytes{node=~\"$node\"}",
-          "legendFormat": "{{node}} / {{pool}}",
+          "expr": "sum by (node, pool) (max by (node, pool, persistentvolume) (local_path_csi_volume_used_bytes{node=~\"$node\", pool=~\"$pool\"}))",
+          "legendFormat": "{{node}}",
           "refId": "A"
         }
       ],
@@ -631,7 +795,8 @@
           "custom": {
             "fillOpacity": 10,
             "lineWidth": 1
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -644,21 +809,74 @@
           ]
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Used share of the pool \"$pool\"",
+      "description": "Used divided by the size of the filesystem, on each node. Empty for a pool without quota.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (node, pool) (max by (node, pool, persistentvolume) (local_path_csi_volume_used_bytes{node=~\"$node\", pool=~\"$pool\"})) / on (node, pool) max by (node, pool) (local_path_csi_pool_capacity_bytes{node=~\"$node\", pool=~\"$pool\"})",
+          "legendFormat": "{{node}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 1
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
         }
       }
     },
     {
       "id": 9,
       "type": "table",
-      "title": "Volumes",
+      "title": "Volumes in \"$pool\"",
+      "description": "One row per volume of the pool, the fullest first.\n\n- **Claim**: namespace/name of the PersistentVolumeClaim of the volume; None when the volume has no claim.\n- **Size**: the size limit of the volume (its quota, or its reservation in a pool without quota).\n- **Used**: space the volume really takes.\n- **Used %**: Used divided by Size.\n- **Files**: number of files and directories in the volume.\n\nUsed, Used % and Files are empty for a pool without quota.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 0,
-        "y": 20,
+        "y": 29,
         "w": 24,
         "h": 10
       },
@@ -668,7 +886,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_volume_size_bytes{node=~\"$node\"}",
+          "expr": "max by (persistentvolume, node, pool, claim) (label_replace(label_join(label_replace(local_path_csi_volume_size_bytes{node=~\"$node\", pool=~\"$pool\"}, \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"claim\", \"None\", \"persistentvolumeclaim\", \"\"))",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -680,7 +898,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_volume_used_bytes{node=~\"$node\"}",
+          "expr": "max by (persistentvolume, node, pool, claim) (label_replace(label_join(label_replace(local_path_csi_volume_used_bytes{node=~\"$node\", pool=~\"$pool\"}, \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"claim\", \"None\", \"persistentvolumeclaim\", \"\"))",
           "legendFormat": "",
           "refId": "B",
           "instant": true,
@@ -692,7 +910,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_volume_used_bytes{node=~\"$node\"} / local_path_csi_volume_size_bytes{node=~\"$node\"}",
+          "expr": "max by (persistentvolume, node, pool, claim) (label_replace(label_join(label_replace(local_path_csi_volume_used_bytes{node=~\"$node\", pool=~\"$pool\"}, \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"claim\", \"None\", \"persistentvolumeclaim\", \"\")) / max by (persistentvolume, node, pool, claim) (label_replace(label_join(label_replace(local_path_csi_volume_size_bytes{node=~\"$node\", pool=~\"$pool\"}, \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"claim\", \"None\", \"persistentvolumeclaim\", \"\"))",
           "legendFormat": "",
           "refId": "C",
           "instant": true,
@@ -704,7 +922,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "local_path_csi_volume_inodes_used{node=~\"$node\"}",
+          "expr": "max by (persistentvolume, node, pool, claim) (label_replace(label_join(label_replace(local_path_csi_volume_inodes_used{node=~\"$node\", pool=~\"$pool\"}, \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"claim\", \"None\", \"persistentvolumeclaim\", \"\"))",
           "legendFormat": "",
           "refId": "D",
           "instant": true,
@@ -727,18 +945,29 @@
               "job": true,
               "pod": true,
               "container": true,
-              "endpoint": true
+              "endpoint": true,
+              "namespace": true,
+              "exported_namespace": true,
+              "persistentvolumeclaim": true,
+              "pool": true
             },
             "renameByName": {
-              "namespace": "Namespace",
-              "persistentvolumeclaim": "Claim",
-              "persistentvolume": "PersistentVolume",
+              "persistentvolume": "Persistent volume",
               "node": "Node",
-              "pool": "Pool",
+              "claim": "Claim",
               "Value #A": "Size",
               "Value #B": "Used",
-              "Value #C": "Used share",
+              "Value #C": "Used %",
               "Value #D": "Files"
+            },
+            "indexByName": {
+              "persistentvolume": 0,
+              "node": 1,
+              "claim": 2,
+              "Value #A": 3,
+              "Value #B": 4,
+              "Value #C": 5,
+              "Value #D": 6
             }
           }
         }
@@ -773,7 +1002,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Used share"
+              "options": "Used %"
             },
             "properties": [
               {
@@ -785,21 +1014,28 @@
         ]
       },
       "options": {
-        "showHeader": true
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Used",
+            "desc": true
+          }
+        ]
       }
     },
     {
       "id": 10,
       "type": "timeseries",
-      "title": "Fullest volumes",
+      "title": "Top 10 volumes by usage in \"$pool\"",
+      "description": "Space really taken by the 10 volumes of the pool that use the most at the end of the time range, stacked. A volume that moves to another node stays one line: while both nodes hold a copy, the larger one is shown. Empty for a pool without quota.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 0,
-        "y": 30,
-        "w": 12,
+        "y": 39,
+        "w": 24,
         "h": 8
       },
       "targets": [
@@ -808,20 +1044,23 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, local_path_csi_volume_used_bytes{node=~\"$node\"} / local_path_csi_volume_size_bytes{node=~\"$node\"})",
-          "legendFormat": "{{namespace}}/{{persistentvolumeclaim}}",
+          "expr": "max by (persistentvolume, claim) (label_replace(label_join(label_replace(local_path_csi_volume_used_bytes{node=~\"$node\", pool=~\"$pool\"}, \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"claim\", \"None\", \"persistentvolumeclaim\", \"\")) and on (persistentvolume) topk(10, max by (persistentvolume) (local_path_csi_volume_used_bytes{node=~\"$node\", pool=~\"$pool\"} @ end()))",
+          "legendFormat": "{{claim}} ({{persistentvolume}})",
           "refId": "A"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "bytes",
           "custom": {
-            "fillOpacity": 10,
-            "lineWidth": 1
+            "fillOpacity": 40,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
           },
-          "min": 0,
-          "max": 1
+          "min": 0
         },
         "overrides": []
       },
@@ -834,21 +1073,36 @@
           ]
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "desc"
         }
+      }
+    },
+    {
+      "id": 17,
+      "type": "row",
+      "title": "Agent operations and volume moves",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 47,
+        "w": 24,
+        "h": 1
       }
     },
     {
       "id": 11,
       "type": "timeseries",
       "title": "Volume directories handled by the agents",
+      "description": "Volume directories the agents handled in each interval, by action: **removed** (deleted), **trashed** (moved to the trash), **purged** (deleted from the trash for good), **restored** (found on the disk and brought back as a volume), **received** (a copy from another node became a volume here).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
-        "x": 12,
-        "y": 30,
+        "x": 0,
+        "y": 48,
         "w": 12,
         "h": 8
       },
@@ -858,7 +1112,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node, action) (increase(local_path_csi_agent_volumes_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "(sum by (node, action) (increase(local_path_csi_agent_volumes_total{node=~\"$node\"}[$__rate_interval]))) and on (node, action) sum by (node, action) (increase(local_path_csi_agent_volumes_total{node=~\"$node\"}[$__range] @ end())) > 0",
           "legendFormat": "{{node}} {{action}}",
           "refId": "A"
         }
@@ -869,55 +1123,8 @@
           "custom": {
             "fillOpacity": 10,
             "lineWidth": 1
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 12,
-      "type": "timeseries",
-      "title": "Volumes on their way to another node: what has arrived",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "x": 0,
-        "y": 38,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
           },
-          "expr": "max by (namespace, persistentvolumeclaim, source, target) (local_path_csi_volume_moving_received_bytes)",
-          "legendFormat": "{{namespace}}/{{persistentvolumeclaim}} {{source}} → {{target}}",
-          "refId": "A"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "custom": {
-            "fillOpacity": 10,
-            "lineWidth": 1
-          }
+          "min": 0
         },
         "overrides": []
       },
@@ -930,7 +1137,8 @@
           ]
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "desc"
         }
       }
     },
@@ -938,13 +1146,14 @@
       "id": 13,
       "type": "timeseries",
       "title": "Volumes received by the nodes",
+      "description": "Volume copies that each node received from other nodes in each interval: **completed** copies and **failed** attempts. A failed attempt is tried again.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 12,
-        "y": 38,
+        "y": 48,
         "w": 12,
         "h": 8
       },
@@ -954,7 +1163,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node, result) (increase(local_path_csi_transfers_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "(sum by (node, result) (increase(local_path_csi_transfers_total{node=~\"$node\"}[$__rate_interval]))) and on (node, result) sum by (node, result) (increase(local_path_csi_transfers_total{node=~\"$node\"}[$__range] @ end())) > 0",
           "legendFormat": "{{node}} {{result}}",
           "refId": "A"
         }
@@ -965,7 +1174,8 @@
           "custom": {
             "fillOpacity": 10,
             "lineWidth": 1
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -978,7 +1188,8 @@
           ]
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "desc"
         }
       }
     },
@@ -986,13 +1197,14 @@
       "id": 14,
       "type": "timeseries",
       "title": "Traffic of the volumes the nodes receive: as rsync sent it and as it crossed the network",
+      "description": "Network speed of the volumes on their way to another node, in bits per second, from the node that holds the data to the node that receives it. **uncompressed** is the data rsync sent; **compressed** is what really crossed the network. Both are the same when compression is off.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 0,
-        "y": 46,
+        "y": 56,
         "w": 12,
         "h": 8
       },
@@ -1002,8 +1214,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node, persistentvolume) (rate(local_path_csi_transfer_uncompressed_bytes_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "{{persistentvolume}} to {{node}}: uncompressed",
+          "expr": "sum by (node, persistentvolume) (rate(local_path_csi_transfer_uncompressed_bytes_total{node=~\"$node\"}[$__rate_interval])) * 8 * on (persistentvolume, node) group_left (source, claim) topk by (persistentvolume, node) (1, label_replace(label_join(label_replace(max by (persistentvolume, namespace, exported_namespace, persistentvolumeclaim, source, target) (max_over_time(local_path_csi_volume_moving{target=~\"$node\"}[$__rate_interval])), \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"node\", \"$1\", \"target\", \"(.*)\"))",
+          "legendFormat": "{{claim}} {{source}} → {{node}}: uncompressed",
           "refId": "A"
         },
         {
@@ -1011,18 +1223,19 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node, persistentvolume) (rate(local_path_csi_transfer_compressed_bytes_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "{{persistentvolume}} to {{node}}: compressed",
+          "expr": "sum by (node, persistentvolume) (rate(local_path_csi_transfer_compressed_bytes_total{node=~\"$node\"}[$__rate_interval])) * 8 * on (persistentvolume, node) group_left (source, claim) topk by (persistentvolume, node) (1, label_replace(label_join(label_replace(max by (persistentvolume, namespace, exported_namespace, persistentvolumeclaim, source, target) (max_over_time(local_path_csi_volume_moving{target=~\"$node\"}[$__rate_interval])), \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"node\", \"$1\", \"target\", \"(.*)\"))",
+          "legendFormat": "{{claim}} {{source}} → {{node}}: compressed",
           "refId": "B"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps",
+          "unit": "bps",
           "custom": {
             "fillOpacity": 10,
             "lineWidth": 1
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -1035,7 +1248,8 @@
           ]
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "desc"
         }
       }
     },
@@ -1043,13 +1257,14 @@
       "id": 15,
       "type": "timeseries",
       "title": "Compression of the received volumes: uncompressed bytes per byte on the network",
+      "description": "How well the volume copies compress: bytes rsync sent divided by bytes that crossed the network, over the whole copy. 1 means no gain; 3 means the network carried a third of the data.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 12,
-        "y": 46,
+        "y": 56,
         "w": 12,
         "h": 8
       },
@@ -1059,7 +1274,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node, persistentvolume) (local_path_csi_transfer_uncompressed_bytes_total{node=~\"$node\"}) / (sum by (node, persistentvolume) (local_path_csi_transfer_compressed_bytes_total{node=~\"$node\"}) > 0)",
+          "expr": "max by (node, persistentvolume) (local_path_csi_transfer_uncompressed_bytes_total{node=~\"$node\"}) / (max by (node, persistentvolume) (local_path_csi_transfer_compressed_bytes_total{node=~\"$node\"}) > 0)",
           "legendFormat": "{{persistentvolume}} on {{node}}",
           "refId": "A"
         }
@@ -1070,7 +1285,8 @@
           "custom": {
             "fillOpacity": 10,
             "lineWidth": 1
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -1083,7 +1299,8 @@
           ]
         },
         "tooltip": {
-          "mode": "multi"
+          "mode": "multi",
+          "sort": "desc"
         }
       }
     }
