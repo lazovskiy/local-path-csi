@@ -1,6 +1,6 @@
 {
   "uid": "local-path-csi",
-  "title": "local-path-csi",
+  "title": "Local Path CSI",
   "tags": [
     "local-path-csi",
     "storage"
