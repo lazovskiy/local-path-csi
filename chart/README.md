@@ -96,7 +96,7 @@ and rules that you keep outside the chart need the new metric names.
 |---|---|---|
 | `pools[].name` | required | Name of the pool. The pool declared by the chart is named `default`. |
 | `pools[].path` | none, required | Path of the pool. It must be the same on every storage node. |
-| `pools[].quota` | `true` | Limit volumes with a project quota. The filesystem must be mounted with `prjquota` (or `pquota`). With `false`, a volume is a plain directory, and its size is only a reservation. |
+| `pools[].quota` | `true` | Limit volumes with a project quota. The filesystem must be mounted with `prjquota` (or `pquota`). With `false`, a volume is a plain directory, and its size is only a reservation. For what the limit does not stop, see [Limits of the quota](https://github.com/lazovskiy/local-path-csi/blob/main/docs/architecture.md#limits-of-the-quota). |
 | `pools[].requireMountpoint` | `true` | Refuse a path that is not the root of a mounted filesystem. |
 | `pools[].overcommit` | `1.0` | The sizes of all volumes in the pool may add up to the size of the filesystem times this number. |
 | `projectIdBase` | `1000000` | First project ID for volumes. |

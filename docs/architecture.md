@@ -106,6 +106,44 @@ Each pool has this layout on the node:
 
 ## Limits of the quota
 
-- On XFS, a write past the limit fails with `ENOSPC`. ext4 reports `EDQUOT`.
-- The quota protects against accidents, not against a hostile tenant. Outside a user namespace,
-  the owner of a file can move it to another project.
+The size of a volume is the limit of a project quota. The data directory of a volume is a project
+of its own, and a file created in it joins the project. The kernel counts the blocks of the
+project and refuses a write past the limit: XFS with `ENOSPC`, ext4 with `EDQUOT`.
+
+The limit holds for a workload that fills its volume by accident. It is not a security boundary:
+a process that wants to write more can do so in these cases.
+
+| Case | Filesystem | What the process can do |
+|---|---|---|
+| The process owns a file or a directory of the volume, or has `CAP_FOWNER`. It needs no other capability and no privileged container. | XFS, ext4 | Move the file or the directory to another project, or take the flag that makes new files join the project off a directory. `chattr -p` and `chattr -P` do this. What it writes there is not charged to the volume. |
+| The process has `CAP_SYS_RESOURCE`: a privileged container, or a container that adds this capability. | ext4 | Write past the limit. On XFS the limit holds for such a process as for any other. |
+
+A file that left the project of its volume is charged to the project it went to:
+
+- In project 0, which has no limit, it grows until the filesystem of the pool is full.
+- In the project of another volume, it uses up the size of that volume. The other volume gets
+  `ENOSPC` before its own data reaches the limit.
+- The usage of the volume, in `df` and in the metrics, does not include it.
+
+The pool bounds the damage. A pool is a filesystem of its own, unless you turned off
+`requireMountpoint`, so such a process cannot fill another pool or the disk of the node.
+`LocalPathCsiPoolLowOnSpace` fires when the filesystem of a pool runs low, whatever fills it.
+
+### Workloads that you do not trust
+
+- **Run the pod in a user namespace: `hostUsers: false`.** The kernel does not let a process
+  inside a user namespace change the project of a file or that flag of a directory, with any
+  capability. There `CAP_SYS_RESOURCE` does not lift the limit on ext4 either.
+- **Or give the pod a seccomp profile that refuses the change.** `RuntimeDefault` does not: it
+  allows every `ioctl`. The profile must refuse all of these:
+  - the `ioctl` commands `FS_IOC_FSSETXATTR` (`0x401c5820`) and `FS_IOC_SETFLAGS` (`0x40086602`,
+    and `0x40046602` from a 32-bit program). Compare only the low 32 bits of the command: the
+    kernel ignores the rest.
+  - the `file_setattr` system call, where the kernel has it.
+
+  Start from a profile that refuses what it does not list, as `RuntimeDefault` does. A profile
+  that allows by default cannot be relied on for `file_setattr`: a runtime that does not know the
+  name drops the rule without an error. In a profile that lists `ioctl` without conditions, a
+  rule that refuses one command has no effect, so replace that entry with rules that allow every
+  command but these. Refusing `FS_IOC_SETFLAGS` also stops `chattr` from setting any other flag.
+- **Or give the workload a pool that it shares with nobody.** It can then fill only its own pool.

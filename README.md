@@ -4,9 +4,11 @@ local-path-csi is a CSI driver for Kubernetes that stores each volume in a direc
 like [local-path-provisioner](https://github.com/rancher/local-path-provisioner). It adds the
 features that local-path-provisioner lacks:
 
-- **Real size limits.** The size of a claim is enforced by an XFS project quota. The kernel
-  applies the limit to every user, including root. `df` in the pod shows the size of the claim,
-  not the size of the disk.
+- **Size limits.** The size of a claim is the limit of an XFS project quota. A write past it
+  fails, for root too. `df` in the pod shows the size of the claim, not the size of the disk.
+  The limit stops a volume that fills up by accident. It is not a security boundary: a process
+  that wants to get around it can. See
+  [Limits of the quota](docs/architecture.md#limits-of-the-quota).
 - **Usage metrics.** The kubelet reports `kubelet_volume_stats_*` for every volume. The driver
   also exports its own metrics for every volume and pool. It reads usage from the quota in one
   system call instead of walking the directory tree. The chart ships alerts and a Grafana
@@ -33,6 +35,9 @@ features that local-path-provisioner lacks:
   - ext4 is not supported. Its quota does not limit a process with `CAP_SYS_RESOURCE`, such as
     root in a privileged container. The driver does not refuse an ext4 pool mounted with
     `prjquota`, but its limits do not hold for such processes.
+  - On both filesystems, a process can move its own files out of the quota of its volume, unless
+    the pod runs in a user namespace. See
+    [Limits of the quota](docs/architecture.md#limits-of-the-quota).
   - The pool directory must exist when the agent pod starts.
 - **A node label.** Add the label `local-path-csi.domik.fi/storage=` to the storage nodes. The
   agent runs only on these nodes.
@@ -86,7 +91,7 @@ values, the CRDs and the names you must choose at install, see the [chart README
 
 - [Chart](chart/README.md): what the chart installs, the names you choose at install, all values.
 - [Architecture](docs/architecture.md): components, custom resources, volume status, the layout
-  on disk.
+  on disk, what the size limit does not stop.
 - [Floating volumes](docs/floating-volumes.md): how volumes move between nodes, and how the move
   is secured.
 - [Volume lifecycle](docs/volume-lifecycle.md): deletion, the trash, and volumes that come back
