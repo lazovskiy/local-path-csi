@@ -312,19 +312,69 @@ taken for lost because its pool could not be read.
 The directory backend (`src/backend/directory.rs`) keeps volumes as directories with project
 quota, as described in the [architecture](../architecture.md).
 
-## Assumptions to verify
+## Assumptions checked on a cluster
 
-These follow from the documentation and the code of Kubernetes and have not been tried on a
-cluster:
+The design rests on assumptions about Kubernetes that follow from its documentation and code.
+They were tried on kind with Kubernetes 1.35, two workers, and the chart as in `e2e/kind.sh`. No
+migration loop exists yet, so its steps were taken by hand, with the controller stopped: its loop
+would have set `spec.node` of a `Pinned` volume back, because no pod waits for the volume on the
+target. The writer is a StatefulSet pod running Python. Every second it writes a counter
+100 times through `mmap` into a 1 MiB file on a `Pinned` volume.
 
-1. Replacing a PersistentVolume while the source still has a VolumeAttachment and nothing mounts
-   the volume: the claim returns to `Bound`, csi-provisioner does not call `DeleteVolume`, and
-   does after the claim is deleted; the attacher survives the object going away.
-2. The patch of the node affinity on a cluster with the feature gate `MutablePVNodeAffinity`.
-3. A replacement pod on the source reuses the attachment, `NodePublishVolume` refuses it, and the
-   last pass runs.
-4. A writer through `mmap` during the warm passes: without `--checksum` the copy differs, with it
-   it does not. A file whose contents changed while its size and time stayed (`tests/transfer.rs`)
-   behaves so; a real `mmap` writer is still to be tried.
-5. Evicting a pod in `ContainerCreating`, and how long the detach takes after it, as part of the
-   downtime.
+1. **Replacing the PersistentVolume works while the source still has a VolumeAttachment and nothing
+   mounts the volume.**
+   - Without the feature gate, the patch of `spec.nodeAffinity` fails with `Invalid` ("field is
+     immutable").
+   - Once the policy is `Retain`, csi-provisioner removes its finalizer. The delete leaves
+     `kubernetes.io/pv-protection` and `external-attacher/<driver>`, and the controller removes
+     both.
+   - The claim is `Lost` from the delete until the PersistentVolume controller syncs it again:
+     about 10 s, at most its sync period of 15 s. Then it is `Bound` to the new object.
+   - The attacher detached the old attachment on the source through the new object, without
+     errors.
+   - `DeleteVolume` was not called until the claim was deleted. Then csi-provisioner waited for
+     the detach from the target and deleted the volume.
+2. **The patch works with the feature gate.** With the alpha gate `MutablePVNodeAffinity` on the
+   API server alone, the patch is accepted: the uid stays and the claim stays `Bound`. The evicted
+   pod started on the target. The gate is alpha and off by default, so most clusters take the
+   replacement.
+3. **A pod that comes back to the source does not get the volume.** After the fence, the pod
+   that replaced the evicted one went to the source, because the PersistentVolume still names
+   it. It reused the attachment there (`attached: true`). `NodePublishVolume` refused it ("is
+   being moved to node …"), and the pod stayed in `ContainerCreating`. The last pass ran only
+   with the changes to the agent listed below.
+4. **A writer through `mmap` makes the copy differ unless the last pass compares contents.** The
+   file changes all the time, while its modification time moved once in about 31 s: when
+   writeback cleaned the page (`dirty_expire_centisecs` is 3000).
+   - The test: a warm `Copy`, then right away the fence, the eviction and a `Sync`.
+   - With `verify: QuickCheck`, the source held counter 4355 and the copy 4103, at the same
+     modification time.
+   - With `verify: Checksum`, both had the same md5.
+5. **Evicting a pod in `ContainerCreating` adds about 7 s to the downtime.** The Eviction API
+   evicts such a pod. The attach-detach controller started the detach on the source 6.2 to 6.5 s
+   after the eviction (termination grace 1 s). The detach and the attach on the target took
+   about 1 s. Until then the new pod shows a `Multi-Attach error`, which is expected.
+
+### What the migration loop has to change
+
+The checks found what the code of the agents does not do yet for a `Pinned` volume. Steps 3 and 4
+ran on a build with the first two changes made by hand.
+
+- `moving::wanted` takes only a `Floating` volume for one on its way. The target does not take a
+  `Sync` of a `Pinned` volume, and `may_fetch` on the source refuses it (`NotSent`). A volume with
+  an open chain of a migration to the node has to count as on its way.
+- `may_fetch` refuses while `status.attachedNode` is set. A pod that comes back to the source
+  keeps the attachment there, so the last pass would wait as long as that pod exists. The check
+  of bind mounts (`at_rest`) is what keeps the copy consistent, as [Fencing](#fencing) says. The
+  check of the attachment goes.
+- The fence changes `spec.node` and so the generation of the volume. The `Copy`, asked for the
+  generation before, no longer counts as a copy of the volume as it is now. The agent of the
+  target then removed the warm copy, before the `Sync` came, because the `Pinned` volume did not
+  count as on its way there. With the first change the copy is kept, and the `Sync` starts from
+  it.
+- The target reports a `Sync` to the operation named `<volume>-sync-<generation>`, whatever the
+  name of the `Sync` it took. The `Sync` of a migration has that name, with the generation after
+  the fence. It shares it with the move of a `Floating` volume: one `Sync` per volume and
+  generation.
+- Not tried yet: turning on `STAGE_UNSTAGE_VOLUME` on a cluster with volumes already mounted,
+  for the thin-LVM backend.
