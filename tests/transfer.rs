@@ -123,14 +123,14 @@ async fn volume_arrives_whole_and_a_second_fetch_brings_only_the_changes() {
 }
 
 /// What the rsync of this machine asks of the far side when a volume is fetched.
-fn asked_of_the_far_side(root: &Path, bwlimit_kib: u64) -> Vec<String> {
+fn asked_of_the_far_side(root: &Path, bwlimit_kib: u64, checksum: bool) -> Vec<String> {
     // A remote shell that only writes down the command it is given, one argument on a line.
     let (shell, asked) = (root.join("shell"), root.join("asked"));
     fs::write(&shell, format!("#!/bin/sh\nshift\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n", asked.display())).unwrap();
     fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir(root.join("to")).unwrap();
     let run = std::process::Command::new(rsync())
-        .args(local_path_csi::transfer::fetch_options(bwlimit_kib))
+        .args(local_path_csi::transfer::checking_options(bwlimit_kib, checksum))
         .arg("-e")
         .arg(&shell)
         .arg("source:volume/")
@@ -144,9 +144,9 @@ fn asked_of_the_far_side(root: &Path, bwlimit_kib: u64) -> Vec<String> {
 #[test]
 fn receiver_asks_the_far_side_for_nothing_but_what_the_holder_lets_through() {
     use local_path_csi::transfer::{SENDER_FLAGS, sender_command};
-    for bwlimit_kib in [0, 1000] {
-        let root = scratch(&format!("asked-{bwlimit_kib}"));
-        let asked = asked_of_the_far_side(&root, bwlimit_kib);
+    for (bwlimit_kib, checksum) in [(0, false), (1000, false), (0, true)] {
+        let root = scratch(&format!("asked-{bwlimit_kib}-{checksum}"));
+        let asked = asked_of_the_far_side(&root, bwlimit_kib, checksum);
         let command = sender_command(&asked, Path::new("/pool/volumes/pv-1/data")).unwrap_or_else(|refusal| {
             panic!("the holder would refuse what {} asks for: {asked:?}: {refusal}", rsync().display())
         });
@@ -154,7 +154,9 @@ fn receiver_asks_the_far_side_for_nothing_but_what_the_holder_lets_through() {
         // The list is not wider than what is asked for: every letter of it is a way in.
         let clusters = asked.iter().filter(|option| option.starts_with('-') && !option.starts_with("--"));
         let flags: String = clusters.map(|cluster| cluster[1..].split('e').next().unwrap()).collect();
-        let (mut sent, mut allowed): (Vec<char>, Vec<char>) = (flags.chars().collect(), SENDER_FLAGS.chars().collect());
+        // Only a copy that compares contents asks for `c`.
+        let allowed = SENDER_FLAGS.chars().filter(|flag| checksum || *flag != 'c');
+        let (mut sent, mut allowed): (Vec<char>, Vec<char>) = (flags.chars().collect(), allowed.collect());
         sent.sort_unstable();
         allowed.sort_unstable();
         assert_eq!(sent, allowed, "the short options {} sends: {asked:?}", rsync().display());
@@ -478,4 +480,109 @@ async fn copy_that_is_given_up_leaves_nothing_running() {
     }
     assert!(left.is_empty(), "the copy was given up and its processes run on: {left:?}");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn warm_passes_copy_the_volume_and_ask_nothing_of_the_last_one() {
+    use local_path_csi::transfer::{Purpose, warm};
+    let root = scratch("warm");
+    let (from, to) = (root.join("from"), root.join("to"));
+    fs::create_dir_all(from.join("dir")).unwrap();
+    fs::create_dir(&to).unwrap();
+    fs::write(from.join("file"), "payload").unwrap();
+    fs::write(from.join("dir/other"), "other").unwrap();
+
+    let nodes = nodes(&from).await;
+    warm(&request("pv-1", &to), &nodes.source, &Purpose::default(), 2).await.unwrap();
+    assert_eq!(fs::read_to_string(to.join("file")).unwrap(), "payload");
+    assert_eq!(fs::read_to_string(to.join("dir/other")).unwrap(), "other");
+
+    // What changed after the warm passes is what the final copy brings, in one pass and the
+    // one that finds nothing.
+    fs::write(from.join("file"), "changed payload").unwrap();
+    assert_eq!(pull(&request("pv-1", &to), &nodes.source).await.unwrap(), 2);
+    assert_eq!(fs::read_to_string(to.join("file")).unwrap(), "changed payload");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn final_copy_that_checks_contents_finds_a_file_changed_behind_its_time() {
+    use local_path_csi::transfer::{Purpose, finish};
+    let root = scratch("checksum");
+    let (from, to) = (root.join("from"), root.join("to"));
+    fs::create_dir_all(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    fs::write(from.join("mapped"), "aaaa").unwrap();
+    let nodes = nodes(&from).await;
+    pull(&request("pv-1", &to), &nodes.source).await.unwrap();
+
+    // What a write through a mapping looks like until the page is written back: the same size,
+    // the same time of change, other contents.
+    let modified = fs::metadata(from.join("mapped")).unwrap().modified().unwrap();
+    fs::write(from.join("mapped"), "bbbb").unwrap();
+    fs::File::options().write(true).open(from.join("mapped")).unwrap().set_modified(modified).unwrap();
+
+    assert_eq!(pull(&request("pv-1", &to), &nodes.source).await.unwrap(), 1, "size and time say nothing changed");
+    assert_eq!(fs::read_to_string(to.join("mapped")).unwrap(), "aaaa", "and the copy differs from the volume");
+
+    let checking = Purpose { operation: None, checksum: true };
+    assert_eq!(finish(&request("pv-1", &to), &nodes.source, &checking).await.unwrap(), 2);
+    assert_eq!(fs::read_to_string(to.join("mapped")).unwrap(), "bbbb");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Gives `directory` out, and writes down the operation each request named.
+struct ByOperation {
+    directory: PathBuf,
+    named: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+impl Gate for ByOperation {
+    type Refusal = String;
+
+    async fn admit(&self, _node: &str, _certificate: &[u8], _volume: &str) -> Result<PathBuf, String> {
+        self.named.lock().unwrap().push(None);
+        Ok(self.directory.clone())
+    }
+
+    async fn admit_operation(
+        &self,
+        _node: &str,
+        _certificate: &[u8],
+        _volume: &str,
+        operation: &str,
+    ) -> Result<PathBuf, String> {
+        self.named.lock().unwrap().push(Some(operation.to_string()));
+        Ok(self.directory.clone())
+    }
+}
+
+#[tokio::test]
+async fn holder_is_told_the_operation_a_copy_is_made_for() {
+    use local_path_csi::transfer::{Purpose, finish, warm};
+    let root = scratch("operation");
+    let (from, to) = (root.join("from"), root.join("to"));
+    fs::create_dir_all(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    fs::write(from.join("file"), "payload").unwrap();
+
+    let (holder, receiver) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let gate = Arc::new(ByOperation { directory: from.clone(), named: Default::default() });
+    let tls = holder.server_config(Arc::new(|_| true)).unwrap();
+    tokio::spawn(serve(listener, tls, gate.clone(), rsync(), None));
+    let source = Source { address, tls: receiver.client_config(holder.certificate_pem()).unwrap() };
+
+    let copy = Purpose { operation: Some("pv-1-copy".into()), checksum: false };
+    warm(&request("pv-1", &to), &source, &copy, 1).await.unwrap();
+    let sync = Purpose { operation: Some("pv-1-sync-3".into()), checksum: false };
+    finish(&request("pv-1", &to), &source, &sync).await.unwrap();
+    pull(&request("pv-1", &to), &source).await.unwrap();
+    assert_eq!(
+        *gate.named.lock().unwrap(),
+        [Some("pv-1-copy".to_string()), Some("pv-1-sync-3".to_string()), None],
+        "a copy without an operation goes by the volume alone"
+    );
+    fs::remove_dir_all(&root).unwrap();
 }

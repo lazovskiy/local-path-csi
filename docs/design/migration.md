@@ -91,13 +91,12 @@ spec:                             # immutable as a whole
   type: Copy | Sync | Cancel
   node: node-b                    # the agent that does it
   clientRef: {apiVersion, kind, namespace, name, uid}
-  volume: pvc-1                   # not set for Cancel
+  volume: pvc-1                   # one volume for every type, a Cancel too
   volumeGeneration: 7             # the generation of the volume the work is for
-  copy:   {sourceNode, pool, retainFor: 45m}
+  copy:   {sourceNode, pool, retainForSeconds: 2700}
   sync:   {sourceNode, pool, verify: QuickCheck | Checksum, persistentVolume: {...}}
-  cancel: {}
 status:
-  state: Queued | Copying | Copied | Failed
+  state: Queued | Copying | Copied | Failed | Completed
   message, startedAt, completedAt, receivedBytes
   passes, lastPassSeconds, lastPassBytes, verifiedAt, token   # with warm copies
 ```
@@ -107,9 +106,10 @@ status:
   only while `volumeGeneration` is the generation of the volume. Finished operations are the
   history of the volume.
 - `state` uses the words of a copy: `Queued` while the node receives other volumes, `Copying`,
-  `Copied` when the copy is complete and sealed, `Failed` when the last attempt failed. After
-  `Failed` the agent tries again inside the same operation, and `message` says why it failed.
-  The metric `local_path_csi_volume_moving` and its alert go by these words.
+  `Copied` when the copy is complete (and, for a `Sync`, sealed), `Failed` when the last attempt
+  failed. After `Failed` the agent tries again inside the same operation, and `message` says why
+  it failed. A `Cancel` is `Completed` when it is done. The metric `local_path_csi_volume_moving`
+  and its alert go by these words.
 - `clientRef` names the object the operation is done for: the `LocalVolumeMigration`, or the
   `LocalPathVolume` itself for the move of a `Floating` volume that follows its pod.
 - The owner reference to the `LocalPathVolume` removes the history together with the volume.
@@ -122,9 +122,9 @@ Types:
 
 | Type | What the agent of `spec.node` does |
 |---|---|
-| `Copy` | Two passes of the volume from `sourceNode` while the pods still run, into an incoming copy. Keeps the copy for `retainFor` after it completes, then removes it unless a `Sync` of the same chain came. |
-| `Sync` | The last pass, when nothing on the source has the volume mounted, then seals the copy. Starts from the copy of the `Copy` of its chain; when that `Copy` exists and its copy is gone, fails with `BaseMissing` instead of copying everything while the pods are down. Without a `Copy` in the chain it copies the whole volume. |
-| `Cancel` | Stops every operation of its `clientRef` on the node and removes their incoming copies. Safe to repeat. |
+| `Copy` | Two passes of the volume from `sourceNode` while the pods still run, into the incoming copy, which is not sealed. Files that vanish during a pass are no failure. The source gives the volume out for a `Copy` while it is mounted. A node makes one `Copy` at a time, in slots of its own: a move a pod waits for is not held up by it. The copy is kept for `retainForSeconds` after it completes; then the agent removes it, unless the volume is on its way to the node. |
+| `Sync` | Passes until one finds nothing to bring over, when nothing on the source has the volume mounted, then seals the copy. Starts from whatever incoming copy the node has: the one a `Copy` left, or one from the trash. Without one it copies the whole volume. With `verify: Checksum` its first pass compares the contents of every file; the passes after it go by size and time, as a volume nobody writes to needs. |
+| `Cancel` | Stops the operations of its chain on the node and removes the incoming copy of its volume, unless the data of the volume is on the node or another operation copies it there now. Then `Completed`. Safe to repeat. |
 
 Deleting an operation cancels nothing: cancelling is a `Cancel`. A move of a `Floating` volume
 that nobody waits for any more is called back by setting `spec.node` back; the operation then
@@ -133,15 +133,18 @@ always has.
 
 ### Chains
 
-A chain is the operations with one `clientRef.uid` and one volume. Their types give the order;
-there is no step number. When a chain has a `Cancel`, the `Cancel` decides; otherwise the `Sync`;
-otherwise the `Copy`.
+A chain is the operations with one `clientRef.uid` and one volume on one node. Their types give
+the order; there is no step number. When a chain has a `Cancel`, the `Cancel` decides: none of
+its operations runs any more. Otherwise a current `Sync` goes before a `Copy`.
 
 A chain is open until:
 
-- its `Sync` is `Completed` and the volume is handed over to the target (`status.node`), and for
-  a `Pinned` volume its PersistentVolume names the target; or
+- its `Sync` is `Copied`: from then on the volume takes room on the node as sent there
+  (`spec.node`) and, once handed over, as its own; or
 - its `Cancel` is `Completed`.
+
+What is left after the handover - the PersistentVolume of a `Pinned` volume - the migration
+keeps track of in its own status.
 
 A volume with an open chain is on its way:
 
@@ -151,10 +154,11 @@ A volume with an open chain is on its way:
 
 Between `Copy` and `Sync` no operation runs, and the volume is still on its way: the copy takes
 room on the target, and the volume may be fenced. That is why being on the way is a property of
-the chain and not of the running operations. One function computes the state of a chain, and
-everything above uses it.
+the chain and not of the running operations. One function computes whether a chain is open
+(`LocalCSIAgentOperation::chain_open`), and everything above uses it.
 
-The controller removes closed chains older than 7 days. Open chains are never removed.
+The controller removes closed chains older than 7 days. Open chains are kept while their volume
+exists; the operations of a deleted volume go with it.
 
 ### LocalPathVolume
 
@@ -206,7 +210,7 @@ The controller looks for open chains whose `clientRef` no longer exists:
 
 While the controller is down nobody rolls back. The volumes stay fenced and the pods on the source
 do not start until the controller returns. An agent that finished a `Copy` removes its copy after
-`retainFor`; the room stays taken until the chain is closed by a `Cancel`.
+`retainForSeconds`; the room stays taken until the chain is closed by a `Cancel`.
 
 ## Moves of Floating volumes
 
@@ -242,12 +246,14 @@ Consequences:
 
 ## Correctness of the copy
 
-The directory backend copies with rsync. The last pass of a migration compares checksums of all
-files (`--checksum`). Without that, rsync compares size and modification time, and a file
-written through `mmap` can change again without a new modification time until writeback catches
-up: the warm copy would keep the old contents and the last pass would skip the file. The price is
-that the downtime of a migration on directories includes reading the whole volume on both nodes.
-The network is not loaded by it.
+The directory backend copies with rsync. The first pass of the `Sync` of a migration compares
+checksums of all files (`--checksum`). Without that, rsync compares size and modification time,
+and a file written through `mmap` can change again without a new modification time until
+writeback catches up: the warm copy would keep the old contents and the last pass would skip the
+file. The passes after the first go by size and time: the volume is at rest by then, and the
+first one has brought every file in line. The price is that the downtime of a migration on
+directories includes reading the whole volume on both nodes once. The network is not loaded by
+it.
 
 The block stream of the thin-LVM backend verifies each pass by reading it back and compares the
 hashes of all used blocks once during the warm phase.
@@ -280,9 +286,11 @@ on a node takes the size of a volume when:
 
 - the data of the volume is there;
 - the volume is sent there (`spec.node`);
-- the executing node of an open chain of the volume is there.
+- a `Copy` of an open chain of the volume copies it there.
 
 The last rule reserves the room of a migration from its `Copy` on, before the volume is fenced.
+The reservation is the size of the volume, not what the copy holds. The agent of that node also
+counts a copy a `Copy` keeps when it decides how much of the trash to empty.
 The check of the room and the creation of the `Copy` run under the same lock as `CreateVolume`
 and expansion, and the write waits until the cache of the controller shows the operation. An
 expansion during a migration checks the room on the target too. `GetCapacity`, the webhook and
@@ -316,6 +324,7 @@ cluster:
 3. A replacement pod on the source reuses the attachment, `NodePublishVolume` refuses it, and the
    last pass runs.
 4. A writer through `mmap` during the warm passes: without `--checksum` the copy differs, with it
-   it does not.
+   it does not. A file whose contents changed while its size and time stayed (`tests/transfer.rs`)
+   behaves so; a real `mmap` writer is still to be tried.
 5. Evicting a pod in `ContainerCreating`, and how long the detach takes after it, as part of the
    downtime.

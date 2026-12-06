@@ -31,7 +31,7 @@ mod publish;
 mod relocation;
 mod request;
 
-pub use self::capacity::{Closed, allocated_in_pool, free_in_pool};
+pub use self::capacity::{Closed, allocated_in_pool, copied_to, free_in_pool, room_in_pool, taken_in_pool};
 // The in-memory store plays the agents, and asks for copies as the controller does.
 #[cfg(test)]
 pub(crate) use self::relocation::sync_operation;
@@ -1563,5 +1563,31 @@ mod tests {
         store.age_report("a", None);
         let node = store.node("a").await.unwrap();
         assert_eq!(free(node.as_ref(), "a", "default", now), Err(Closed::NeverReported { node: "a".into() }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn volume_copied_to_a_node_takes_its_room_there_until_the_copy_is_cancelled() {
+        use crate::api::testing::{operation, reported};
+        use crate::api::{OperationType, TransferState};
+        let (service, store) = floating_at_rest(10 * GIB).await;
+        let neighbour = LocalPathVolumeSpec { node: "b".into(), size_bytes: 85 * GIB, ..store_spec() };
+        store.create_volume("pv-2", neighbour).await.unwrap();
+        assert_eq!(free(&service, "b").await, 15 * GIB);
+
+        let generation = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
+        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", generation, "a");
+        store.operations.lock().unwrap().insert("pv-1-copy".into(), copy);
+        // Node b keeps the size of the volume for its copy, not what the copy holds.
+        assert_eq!((free(&service, "a").await, free(&service, "b").await), (90 * GIB, 5 * GIB));
+        let error = service.controller_expand_volume(expand("pv-1", 20 * GIB)).await.unwrap_err();
+        assert_eq!(error.code(), Code::OutOfRange, "{}", error.message());
+        assert!(error.message().contains("node b"), "{}", error.message());
+
+        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", generation, "");
+        store.operations.lock().unwrap().insert("pv-1-cancel".into(), cancel.clone());
+        assert_eq!(free(&service, "b").await, 5 * GIB, "until the cancel is done");
+        let done = reported(cancel, TransferState::Completed, None);
+        store.operations.lock().unwrap().insert("pv-1-cancel".into(), done);
+        assert_eq!(free(&service, "b").await, 15 * GIB);
     }
 }

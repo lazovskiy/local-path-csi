@@ -32,9 +32,9 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use crate::api::{LocalPathNode, LocalPathVolume, Mobility};
-use crate::controller::free_in_pool;
-use crate::store::{Cluster, Inventory, StoreError};
+use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility};
+use crate::controller::room_in_pool;
+use crate::store::{Cluster, Inventory, Operations, StoreError};
 use crate::tls::Serving;
 
 /// What the scheduler is asked for on behalf of one volume.
@@ -46,11 +46,13 @@ pub struct Advice {
     pub avoid: Vec<String>,
 }
 
-/// What to ask for `volume`; `None` for a volume the scheduler needs no help with.
+/// What to ask for `volume`; `None` for a volume the scheduler needs no help with. What
+/// `operations` copy to a node takes room there.
 pub fn advice(
     volume: &LocalPathVolume,
     nodes: &[LocalPathNode],
     volumes: &[LocalPathVolume],
+    operations: &[LocalCSIAgentOperation],
     unix_now: u64,
     agent_timeout_seconds: u64,
 ) -> Option<Advice> {
@@ -58,11 +60,18 @@ pub fn advice(
         return None;
     }
     let holder = volume.data_node();
-    // The volume itself must not count against the node it may already be on its way to.
+    // The volume itself must not count against the node it may already be on its way to, or
+    // be copied to.
     let others: Vec<LocalPathVolume> =
         volumes.iter().filter(|v| v.metadata.name != volume.metadata.name).cloned().collect();
+    let operations: Vec<LocalCSIAgentOperation> = operations
+        .iter()
+        .filter(|o| volume.metadata.name.as_deref() != Some(o.spec.volume.as_str()))
+        .cloned()
+        .collect();
     let fits = |node: &LocalPathNode, name: &str| {
-        let free = free_in_pool(Some(node), &others, name, &volume.spec.pool, unix_now, agent_timeout_seconds);
+        let pool = &volume.spec.pool;
+        let free = room_in_pool(Some(node), &others, &operations, name, pool, unix_now, agent_timeout_seconds);
         free.is_ok_and(|free| free >= volume.spec.size_bytes)
     };
     let avoid: BTreeSet<String> = nodes
@@ -136,7 +145,7 @@ fn claims(pod: &Pod) -> Vec<&str> {
 }
 
 /// The affinity to give a pod created in `namespace`, or `None` to leave it as it is.
-pub async fn affinity_for<S: Inventory + Cluster>(
+pub async fn affinity_for<S: Inventory + Cluster + Operations>(
     store: &S,
     namespace: &str,
     pod: &Pod,
@@ -157,10 +166,10 @@ pub async fn affinity_for<S: Inventory + Cluster>(
     if floating.is_empty() {
         return Ok(None);
     }
-    let (nodes, volumes) = (store.nodes().await?, store.volumes().await?);
+    let (nodes, volumes, operations) = (store.nodes().await?, store.volumes().await?, store.operations().await?);
     let now = crate::unix_now();
-    let advice: Vec<Advice> =
-        floating.iter().filter_map(|v| advice(v, &nodes, &volumes, now, agent_timeout_seconds)).collect();
+    let advise = |volume| advice(volume, &nodes, &volumes, &operations, now, agent_timeout_seconds);
+    let advice: Vec<Advice> = floating.iter().filter_map(advise).collect();
     Ok(with_advice(spec.and_then(|spec| spec.affinity.as_ref()), &advice))
 }
 
@@ -190,7 +199,7 @@ pub enum ReviewError {
 }
 
 /// Answers an admission review of a pod. Whatever goes wrong, the pod is let through unchanged.
-pub async fn review<S: Inventory + Cluster>(
+pub async fn review<S: Inventory + Cluster + Operations>(
     store: &S,
     body: &[u8],
     agent_timeout_seconds: u64,
@@ -220,7 +229,7 @@ pub async fn review<S: Inventory + Cluster>(
 /// Admission reviews are small; a pod with everything in it stays far below this.
 const BODY_LIMIT: usize = 8 << 20;
 
-async fn respond<S: Inventory + Cluster>(
+async fn respond<S: Inventory + Cluster + Operations>(
     store: &S,
     request: Request<Incoming>,
     agent_timeout_seconds: u64,
@@ -248,7 +257,7 @@ async fn respond<S: Inventory + Cluster>(
 }
 
 /// Serves the webhook over TLS until the process is stopped.
-pub async fn serve<S: Inventory + Cluster>(
+pub async fn serve<S: Inventory + Cluster + Operations>(
     address: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     store: Arc<S>,
@@ -596,5 +605,38 @@ mod tests {
             assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"), "{pem}");
         }
         assert!(serving.key.contains("PRIVATE KEY"));
+    }
+
+    #[tokio::test]
+    async fn pod_is_kept_off_a_node_another_volume_is_copied_to_but_not_off_one_its_own_is() {
+        use crate::api::OperationType;
+        use crate::api::testing::operation;
+        let store = cluster(&[
+            volume("data", Mobility::Floating, "a", 60 * GIB),
+            // Node b has room for one of the two, and is where `big` is copied.
+            volume("big", Mobility::Pinned, "c", 50 * GIB),
+        ]);
+        let copy = |name: &str, volume: &str| operation(name, OperationType::Copy, "b", "m-1", volume, 1, "c");
+        store.operations.lock().unwrap().insert("big-copy".into(), copy("big-copy", "big"));
+        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        assert_eq!(
+            as_json(&affinity),
+            json!({"nodeAffinity": {
+                "preferredDuringSchedulingIgnoredDuringExecution": [prefer("a")],
+                "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchFields": [not("b"), not("c")]}]},
+            }})
+        );
+
+        store.operations.lock().unwrap().clear();
+        store.operations.lock().unwrap().insert("data-copy".into(), copy("data-copy", "data"));
+        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        assert_eq!(
+            as_json(&affinity),
+            json!({"nodeAffinity": {
+                "preferredDuringSchedulingIgnoredDuringExecution": [prefer("a")],
+                "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchFields": [not("c")]}]},
+            }}),
+            "its own copy is room it takes anyway"
+        );
     }
 }
