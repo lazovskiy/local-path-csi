@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod api;
+pub mod backend;
 pub mod compression;
 pub mod config;
 pub mod controller;

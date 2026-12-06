@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
-use crate::agent::volume_path;
+use crate::backend::Pools;
 use crate::config::Config;
 use crate::controller::{CONTEXT_POOL, check_access_type};
 use crate::csi::node_server::Node;
@@ -20,16 +20,16 @@ use crate::csi::{
     NodeStageVolumeResponse, NodeUnpublishVolumeRequest, NodeUnpublishVolumeResponse, NodeUnstageVolumeRequest,
     NodeUnstageVolumeResponse, Topology, VolumeUsage,
 };
-use crate::{blocking, mount, pool, topology_node, topology_storage, volumes};
+use crate::{blocking, mount, pool, topology_node, topology_storage};
 
 pub struct NodeService {
     node_name: String,
-    config: Arc<Config>,
+    pools: Pools,
 }
 
 impl NodeService {
     pub fn new(node_name: String, config: Arc<Config>) -> Self {
-        Self { node_name, config }
+        Self { node_name, pools: Pools::new(&config) }
     }
 }
 
@@ -69,18 +69,20 @@ fn publish_plan(mountinfo: &str, source: &Path, target: &Path, read_only: bool) 
     Ok(if mount.read_only == read_only { Publish::Nothing } else { Publish::SetReadOnly(read_only) })
 }
 
-/// Whether `path` shows volume `volume` of this node: its directory in one of the pools is
-/// mounted there.
-fn published_at(config: &Config, mountinfo: &str, volume: &str, path: &Path) -> bool {
-    let shows = |pool| pool::binds_of(mountinfo, &volumes::data_dir(pool, volume)).iter().any(|at| at == path);
-    volumes::valid_name(volume) && config.pools.iter().any(shows)
+/// Whether `path` shows volume `volume` of this node: the volume of one of the pools is mounted
+/// there.
+fn published_at(pools: impl Into<Pools>, mountinfo: &str, volume: &str, path: &Path) -> bool {
+    let shows = |pool: &std::sync::Arc<dyn crate::backend::Backend>| {
+        pool.valid_name(volume) && pool.mounted_at(mountinfo, volume).iter().any(|at| at == path)
+    };
+    pools.into().iter().any(shows)
 }
 
 /// The statistics of the filesystem at the path of `request`, which is the volume as its pod
 /// sees it. A path the volume is not mounted at - it was unpublished, or never was there - is a
 /// plain directory, and its statistics would be the ones of the disk of the node, given out
 /// for the volume.
-fn statistics(config: &Config, request: &NodeGetVolumeStatsRequest) -> Result<pool::Stats, Status> {
+fn statistics(pools: &Pools, request: &NodeGetVolumeStatsRequest) -> Result<pool::Stats, Status> {
     let missing = |what: &'static str| {
         move |e: std::io::Error| match e.kind() {
             ErrorKind::NotFound => Status::not_found(format!("{} does not exist", request.volume_path)),
@@ -90,7 +92,7 @@ fn statistics(config: &Config, request: &NodeGetVolumeStatsRequest) -> Result<po
     // The path as the kernel names it: mountinfo has no symbolic links in it.
     let path = std::fs::canonicalize(&request.volume_path).map_err(missing("resolve"))?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| internal("read", "mountinfo", e))?;
-    if !published_at(config, &mountinfo, &request.volume_id, &path) {
+    if !published_at(pools.clone(), &mountinfo, &request.volume_id, &path) {
         return Err(Status::not_found(format!(
             "volume {} is not published at {}",
             request.volume_id, request.volume_path
@@ -100,13 +102,13 @@ fn statistics(config: &Config, request: &NodeGetVolumeStatsRequest) -> Result<po
 }
 
 /// Makes the volume of `request` appear at its target path. Everything here waits for a disk.
-fn publish(config: &Config, node_name: &str, request: &NodePublishVolumeRequest) -> Result<(), Status> {
+fn publish(pools: &Pools, node_name: &str, request: &NodePublishVolumeRequest) -> Result<(), Status> {
     let pool_name = request.volume_context.get(CONTEXT_POOL).map(String::as_str).unwrap_or_default();
-    let source = volume_path(config, pool_name, &request.volume_id).ok_or_else(|| {
-        Status::not_found(format!(
-            "volume {} has no directory in pool {pool_name:?} on node {node_name}",
-            request.volume_id
-        ))
+    let volume = &request.volume_id;
+    let pool = pools.get(pool_name).filter(|pool| pool.valid_name(volume));
+    let source = pool.map(|pool| pool.source(volume)).transpose().map_err(|e| internal("look for", volume, e))?;
+    let source = source.flatten().ok_or_else(|| {
+        Status::not_found(format!("volume {volume} has no directory in pool {pool_name:?} on node {node_name}"))
     })?;
     let target = Path::new(&request.target_path);
     std::fs::create_dir_all(target).map_err(|e| internal("create", &request.target_path, e))?;
@@ -182,8 +184,8 @@ impl Node for NodeService {
         if let Some(capability) = &request.volume_capability {
             check_access_type(capability)?;
         }
-        let (config, node_name) = (self.config.clone(), self.node_name.clone());
-        blocking(move || publish(&config, &node_name, &request)).await?;
+        let (pools, node_name) = (self.pools.clone(), self.node_name.clone());
+        blocking(move || publish(&pools, &node_name, &request)).await?;
         Ok(Response::new(NodePublishVolumeResponse {}))
     }
 
@@ -207,8 +209,8 @@ impl Node for NodeService {
         if request.volume_id.is_empty() || request.volume_path.is_empty() {
             return Err(Status::invalid_argument("volume id and volume path are required"));
         }
-        let config = self.config.clone();
-        let stats = blocking(move || statistics(&config, &request)).await?;
+        let pools = self.pools.clone();
+        let stats = blocking(move || statistics(&pools, &request)).await?;
         let usage = |unit: Unit, total: u64, available: u64, used: u64| VolumeUsage {
             unit: unit.into(),
             total: total as i64,
