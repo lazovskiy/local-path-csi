@@ -28,7 +28,7 @@
 ## Design
 
 Designs of larger changes are in [`docs/design`](design/): what is decided, who writes what, and
-what is still to be tried on a cluster.
+what was tried on a cluster before the code that relies on it.
 
 - [Volume migration and agent operations](design/migration.md)
 
