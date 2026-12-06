@@ -25,6 +25,13 @@
   cancelled move, an agent restarted and a node gone dark in the middle of a copy, the queue, and
   a controller replica replaced.
 
+## Design
+
+Designs of larger changes are in [`docs/design`](design/): what is decided, who writes what, and
+what is still to be tried on a cluster.
+
+- [Volume migration and agent operations](design/migration.md)
+
 ## Generated code
 
 - The CRDs in `chart/files/crds` are generated from `src/api.rs`:

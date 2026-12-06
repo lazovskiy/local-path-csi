@@ -1,0 +1,316 @@
+# Design: volume migration and agent operations
+
+This document is the contract for moving a volume and its workload to another node with little
+downtime. It covers the resources, who writes what, the steps of a migration, how a migration is
+cancelled, and what changes in the behaviour of the driver. The way volumes are kept on the disk
+is behind a [backend](#backends); the thin-LVM backend has a design of its own.
+
+## Goals
+
+- Move any volume, `Pinned` or `Floating`, together with the pods that use it.
+- Keep the pods stopped only for the last pass of the copy, not for the whole copy.
+- Survive a restart of the controller or of either agent at any moment, without losing data and
+  without leaving a volume that no pod can mount.
+- Keep the old moves of `Floating` volumes working as before, on the same machinery.
+
+Out of scope: picking the target node automatically, moving a volume to another pool, CSI
+snapshots and clones, an expiry of finished migrations.
+
+## Resources
+
+| Resource | Scope | Written by | Read by |
+|---|---|---|---|
+| `LocalVolumeMigration` | namespaced | the user (`spec`), the controller (`status`) | the controller |
+| `LocalCSIAgentOperation` | cluster | the controller (whole object), the executing agent (`status`) | the controller, the agents, the webhook |
+| `LocalPathVolume` | cluster | as before | as before |
+
+### LocalVolumeMigration
+
+The request of a user. Short name `lvmig`.
+
+```yaml
+apiVersion: local-path-csi.domik.fi/v1alpha1
+kind: LocalVolumeMigration
+metadata:
+  name: move-db
+  namespace: prod
+spec:
+  claims: [data-db-0, wal-db-0]   # or podSelector, exactly one of the two
+  targetNode: node-b
+  cutoverTimeout: 30m             # how long the pods may take to let the volumes go
+status:
+  phase: Pending | Precopying | CuttingOver | Finishing | Succeeded | RollingBack | Failed
+  volumes:                        # fixed at admission
+    - {claim, volume, volumeUID, sourceNode, operation}
+  conditions: [Precopied, CutOver, WorkloadPlaced]
+  message, startedAt, cutoverStartedAt, completedAt, downtimeSeconds
+```
+
+- The spec cannot be changed (a CEL rule). To cancel, delete the object.
+- Creating the object is a commitment: the pods are evicted as soon as the data is copied. There
+  is no mode that waits for a human, and no mode that skips the eviction.
+- The object has no finalizer and owns nothing. It is deleted at once, also while the controller
+  is down. What a migration has done on the nodes is recorded in its operations, not here.
+- A finished object stays until somebody deletes it.
+
+Selection:
+
+- `podSelector` is resolved at admission into the pods of the namespace and all their claims of
+  this driver. Several pods are allowed only when all run on one node.
+- With `claims`, admission refuses a list that leaves out a claim of this driver that one of the
+  pods also uses, and names that claim. The volumes of one pod are switched together.
+- A claim without pods is moved as well.
+
+Admission refuses:
+
+- a pod without a controller, a Job, a pod of a DaemonSet;
+- a `Floating` volume when the webhook is off or its namespace is excluded from it: the webhook
+  is what keeps a new pod away from the old node;
+- a volume that is not `Ready`, or is waiting for approval after it was brought back;
+- a target node whose agent has not declared the `operations` capability, or whose pool of the
+  volume is not `Ready` or is of another backend;
+- a target pool without room for the volumes.
+
+A volume that is already on the target node makes the migration `Succeeded` at once.
+
+### LocalCSIAgentOperation
+
+One step of work for one agent. Short name `agentop`. The controller creates it; the agent of
+`spec.node` does it once and reports in `status`.
+
+```yaml
+apiVersion: local-path-csi.domik.fi/v1alpha1
+kind: LocalCSIAgentOperation
+metadata:
+  name: move-db-pvc-1-copy
+  labels:
+    local-path-csi.domik.fi/volume: pvc-1
+    local-path-csi.domik.fi/client: <uid of clientRef>
+  ownerReferences: [<the LocalPathVolume>]
+spec:                             # immutable as a whole
+  type: Copy | Sync | Cancel
+  node: node-b                    # the agent that does it
+  clientRef: {apiVersion, kind, namespace, name, uid}
+  volume: pvc-1                   # not set for Cancel
+  copy:   {sourceNode, pool, retainFor: 45m}
+  sync:   {sourceNode, pool, verify: QuickCheck | Checksum, persistentVolume: {...}}
+  cancel: {}
+status:
+  state: Pending | Running | Completed | Failed
+  reason, message, startedAt, completedAt
+  volumeGeneration: 7             # the generation of the volume the agent worked against
+  passes, lastPassSeconds, lastPassBytes, receivedBytes, verifiedAt, token
+```
+
+- An operation runs once and ends in `Completed` or `Failed`. A retry is a new object. Finished
+  operations are the history of the volume.
+- The agent retries network errors and a busy source inside the operation, which stays
+  `Running`. `Failed` is for what a retry does not fix: no room, a verification that does not
+  match, a missing base, a volume resized during the copy.
+- `clientRef` names the object the operation is done for: the `LocalVolumeMigration`, or the
+  `LocalPathVolume` itself for the move of a `Floating` volume that follows its pod.
+- The owner reference to the `LocalPathVolume` removes the history together with the volume.
+  The owner cannot be the migration: a cluster-scoped object with a namespaced owner is never
+  collected.
+- An admission policy lets an agent write only the `status` of operations whose `spec.node` is
+  its node. The agents create no operations and change no `spec`.
+
+Types:
+
+| Type | What the agent of `spec.node` does |
+|---|---|
+| `Copy` | Two passes of the volume from `sourceNode` while the pods still run, into an incoming copy. Keeps the copy for `retainFor` after it completes, then removes it unless a `Sync` of the same chain came. |
+| `Sync` | The last pass, when nothing on the source has the volume mounted, then seals the copy. Starts from the copy of the `Copy` of its chain; when that `Copy` exists and its copy is gone, fails with `BaseMissing` instead of copying everything while the pods are down. Without a `Copy` in the chain it copies the whole volume. |
+| `Cancel` | Stops every operation of its `clientRef` on the node and removes their incoming copies. Safe to repeat. |
+
+Deleting an operation cancels nothing: cancelling is a `Cancel`.
+
+### Chains
+
+A chain is the operations with one `clientRef.uid` and one volume. Their types give the order;
+there is no step number. When a chain has a `Cancel`, the `Cancel` decides; otherwise the `Sync`;
+otherwise the `Copy`.
+
+A chain is open until:
+
+- its `Sync` is `Completed` and the volume is handed over to the target (`status.node`), and for
+  a `Pinned` volume its PersistentVolume names the target; or
+- its `Cancel` is `Completed`.
+
+A volume with an open chain is on its way:
+
+- its size is taken of the pool of the executing node (see [Room](#room));
+- `DeleteVolume` refuses it;
+- the leader loop that hands over and calls back moves of `Floating` volumes leaves it alone.
+
+Between `Copy` and `Sync` no operation runs, and the volume is still on its way: the copy takes
+room on the target, and the volume may be fenced. That is why being on the way is a property of
+the chain and not of the running operations. One function computes the state of a chain, and
+everything above uses it.
+
+The controller removes closed chains older than 7 days. Open chains are never removed.
+
+### LocalPathVolume
+
+- `status.transfer` is removed: the copy is reported in operations.
+- `spec.node` stays "where the volume has to be". It fences the volume and takes room.
+
+### LocalPathNode
+
+`status.capabilities` lists what the agent of the node can do: `operations`, `fence`. The
+controller starts no operation on a node that has not declared `operations`, and no migration
+until both nodes have. Agents and the controller are upgraded together: a move waits until the
+agents on both of its nodes run the new version.
+
+Enums that one side writes and the other reads get an `Unknown` variant, so that an older reader
+does not fail on a newer value.
+
+## Steps of a migration
+
+The controller drives a migration from the leader loop. Every step is a conditional write; when a
+step decides something, the decision is written before it is carried out.
+
+| Step | What happens |
+|---|---|
+| Admit | Resolves the claims or the selector and fixes the list of volumes. Checks what is listed under [admission](#localvolumemigration). Under the placement lock, checks the room on the target and creates a `Copy` per volume. |
+| Precopy | Waits until every `Copy` is `Completed`. |
+| Precheck | The target is schedulable, its agent reports, and a dry-run eviction of the pods passes. |
+| Fence | Sets `spec.node` of every volume to the target: the source mounts the volumes no more. |
+| Evict | Evicts, through the Eviction API, the pods of the volumes on the source that were created before `cutoverStartedAt`, are bound to the node and are not terminating. Pods created later cannot mount the volumes and are left alone. |
+| Final | When the evicted pods are gone, creates a `Sync` per volume, `verify: Checksum`. The source answers "busy" while the volume is bind-mounted; then the last pass runs. |
+| Commit | Hands every volume over (`status.node`). This is the point of no return. |
+| Finish | For a `Pinned` volume, points its PersistentVolume to the target. Evicts pods of the volumes that are not on the target, at most 5 times; after that `WorkloadPlaced=False`. |
+| Complete | All volumes are on the target and `Ready`: `Succeeded`. The operations stay as history. |
+
+Rollback, before Commit: create a `Cancel`, set `spec.node` back to the source, evict the pods the
+webhook pinned to the target for this migration. The PersistentVolume has not been touched yet.
+
+A migration rolls back by itself when the pods have not let the volumes go within
+`cutoverTimeout`, when the agent of the target stops reporting before Commit, and when a claim or
+a PersistentVolume of the migration is deleted.
+
+### When the migration is deleted
+
+The controller looks for open chains whose `clientRef` no longer exists:
+
+- before Commit, it rolls the chain back as above;
+- when at least one volume of the group is on the target already, it completes the group
+  instead: a group is never split between two nodes;
+- after Commit, it finishes what is left (the PersistentVolume) and closes the chain.
+
+While the controller is down nobody rolls back. The volumes stay fenced and the pods on the source
+do not start until the controller returns. An agent that finished a `Copy` removes its copy after
+`retainFor`; the room stays taken until the chain is closed by a `Cancel`.
+
+## Moves of Floating volumes
+
+A `Floating` volume that follows its pod moves as before, on operations:
+
+- `ControllerPublishVolume` sets `spec.node` and creates a `Sync` with `clientRef` pointing at the
+  `LocalPathVolume` and `verify: QuickCheck`, then waits for it.
+- The leader loop hands over a volume whose `Sync` is `Completed`, and cancels a move nobody waits
+  for with a `Cancel` and `spec.node` set back.
+- After a `Failed` `Sync` the controller creates a new one, with a backoff.
+
+A migration differs in that the pods are stopped by the controller after the warm copy, and not
+before any copy.
+
+## Fencing
+
+`NodePublishVolume` reads the volume from the API server, not from a cache, and refuses when:
+
+- `spec.node` is not this node, or the data of the volume is not on this node;
+- the API server cannot be reached.
+
+The pool is taken from that record, not from the volume context of the PersistentVolume.
+
+`NodePublishVolume` and the last give-out of a copy on the source take the same lock of the
+volume, and both read the volume fresh. Either the publish comes first and the give-out sees the
+mount, or the give-out comes first and the publish sees that the volume is sent elsewhere.
+
+Consequences:
+
+- a pod that comes back to the source does not start, with or without the webhook;
+- the last pass starts when the volume has no bind mounts; `status.attachedNode` is not a
+  condition of the give-out any more, so the pass does not wait for the detach;
+- a node never mounts a directory just because it finds one.
+
+## Correctness of the copy
+
+The directory backend copies with rsync. The last pass of a migration compares checksums of all
+files (`--checksum`). Without that, rsync compares size and modification time, and a file
+written through `mmap` can change again without a new modification time until writeback catches
+up: the warm copy would keep the old contents and the last pass would skip the file. The price is
+that the downtime of a migration on directories includes reading the whole volume on both nodes.
+The network is not loaded by it.
+
+The block stream of the thin-LVM backend verifies each pass by reading it back and compares the
+hashes of all used blocks once during the warm phase.
+
+## Pinned volumes: the PersistentVolume
+
+The node affinity of the PersistentVolume of a `Pinned` volume names its node. It is pointed to
+the target after the handover, at Finish, when no pod has the volume mounted:
+
+1. The manifest of the PersistentVolume is saved in `sync.persistentVolume` when the `Sync` is
+   created, with its uid, as raw JSON.
+2. A JSON patch of `spec.nodeAffinity` (mutable node affinity, KEP-5381). When the API server
+   accepts it, that is all.
+3. When it refuses with `Invalid`, the object is replaced: one patch sets `Retain` and an
+   annotation with the uid of the migration; delete with a uid precondition; remove the
+   finalizers; create an object of the same name with the `claimRef` and its uid, the original
+   `reclaimPolicy`, the annotation `pv.kubernetes.io/provisioned-by`, and the capacity of the
+   volume. The claim shows `Lost` for seconds and then `Bound` again.
+4. When the PersistentVolume is gone and the manifest is saved, it is created from the manifest.
+   Without a manifest it is built from the volume, as for a volume brought back from the disk.
+
+While the chain is open, the webhook requires the target node for the pods of the volume and
+marks them with the migration. A pod of a `Pinned` volume stays `Pending` until the
+PersistentVolume names the target, and does not take an attachment on the source.
+
+## Room
+
+The controller accounts pools by the sizes of the volumes, not by what is used on the disk. A pool
+on a node takes the size of a volume when:
+
+- the data of the volume is there;
+- the volume is sent there (`spec.node`);
+- the executing node of an open chain of the volume is there.
+
+The last rule reserves the room of a migration from its `Copy` on, before the volume is fenced.
+The check of the room and the creation of the `Copy` run under the same lock as `CreateVolume`
+and expansion, and the write waits until the cache of the controller shows the operation. An
+expansion during a migration checks the room on the target too. `GetCapacity`, the webhook and
+the metric of free bytes go through the same accounting.
+
+The reservation is released when the chain closes. The agent removing an expired copy does not
+release it.
+
+## Backends
+
+A pool keeps its volumes through a backend (`src/backend.rs`). The agent decides what happens to
+a volume; the backend does it on the disk. The questions are the same for every backend: is the
+volume there, what is its passport, where is it mounted, what does it occupy, has its copy
+arrived. Every call waits for a disk and runs off the threads of the runtime.
+
+A backend answers "is the volume there" with an error when it cannot look: a volume is never
+taken for lost because its pool could not be read.
+
+The directory backend (`src/backend/directory.rs`) keeps volumes as directories with project
+quota, as described in the [architecture](../architecture.md).
+
+## Assumptions to verify
+
+These follow from the documentation and the code of Kubernetes and have not been tried on a
+cluster:
+
+1. Replacing a PersistentVolume while the source still has a VolumeAttachment and nothing mounts
+   the volume: the claim returns to `Bound`, csi-provisioner does not call `DeleteVolume`, and
+   does after the claim is deleted; the attacher survives the object going away.
+2. The patch of the node affinity on a cluster with the feature gate `MutablePVNodeAffinity`.
+3. A replacement pod on the source reuses the attachment, `NodePublishVolume` refuses it, and the
+   last pass runs.
+4. A writer through `mmap` during the warm passes: without `--checksum` the copy differs, with it
+   it does not.
+5. Evicting a pod in `ContainerCreating`, and how long the detach takes after it, as part of the
+   downtime.

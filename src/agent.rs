@@ -5,7 +5,7 @@
 //! as a volume, and a volume whose directory vanished is marked lost instead of getting a new one.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use tokio::sync::Notify;
 use crate::api::{
     LocalPathNode, LocalPathNodeStatus, LocalPathVolume, Passport, Phase, PoolState, PoolStatus, TransferState,
 };
+use crate::backend::{Backend, Pools};
 use crate::config::{Config, Pool};
 use crate::events::{Events, Notice};
 use crate::metrics::{AgentCounters, TrashSample, VolumeSample, count};
@@ -296,12 +297,14 @@ pub fn pool_event(pool: &PoolStatus) -> Notice {
 
 /// What is on the disks of the node, for the metrics page: pools, volume directories, trash.
 pub fn samples(config: &Config) -> (Vec<PoolStatus>, Vec<VolumeSample>, Vec<TrashSample>) {
-    let statuses = pools(config);
+    let backends = Pools::new(config);
+    let statuses = pools(&backends);
     let (mut volume_samples, mut trash_samples) = (Vec::new(), Vec::new());
     for status in statuses.iter().filter(|p| p.state == PoolState::Ready) {
-        let Some(pool) = config.pool(&status.name) else { continue };
-        for volume in volumes::list(pool).unwrap_or_default() {
-            let passport = volumes::passport(pool, &volume).ok().and_then(|json| Passport::parse(&json));
+        let Some(backend) = backends.get(&status.name) else { continue };
+        let pool = backend.pool();
+        for volume in backend.list().unwrap_or_default() {
+            let passport = backend.passport(&volume).ok().and_then(|json| Passport::parse(&json));
             volume_samples.push(VolumeSample {
                 pool: pool.name.clone(),
                 claim: passport
@@ -310,51 +313,46 @@ pub fn samples(config: &Config) -> (Vec<PoolStatus>, Vec<VolumeSample>, Vec<Tras
                     .map(|c| (c.namespace.clone(), c.name.clone())),
                 size_bytes: passport.as_ref().map(|p| p.spec.size_bytes).unwrap_or(0),
                 inode_limit: passport.as_ref().map(|p| p.spec.inode_limit()).unwrap_or(0),
-                usage: volumes::usage(pool, &volume).ok().flatten(),
+                usage: backend.usage(&volume).ok().flatten(),
                 volume,
             });
         }
-        let trashed = volumes::trashed(pool).unwrap_or_default();
-        let sizes: Vec<Option<u64>> =
-            trashed.iter().map(|entry| volumes::trashed_bytes(pool, entry).ok().flatten()).collect();
+        let trashed = backend.trashed().unwrap_or_default();
         trash_samples.push(TrashSample {
             pool: pool.name.clone(),
             volumes: trashed.len() as u64,
-            bytes: pool.quota.then(|| sizes.iter().flatten().sum()),
+            bytes: pool.quota.then(|| trashed.iter().filter_map(|(_, bytes)| *bytes).sum()),
         });
     }
     (statuses, volume_samples, trash_samples)
 }
 
-fn pools(config: &Config) -> Vec<PoolStatus> {
+fn pools(backends: &Pools) -> Vec<PoolStatus> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    config.pools.iter().map(|pool| pool_status(pool, &mountinfo)).collect()
+    backends.iter().map(|backend| backend.examine(&mountinfo)).collect()
 }
 
 /// [`pools`], read off the threads of the runtime: a pool on a disk that hangs must not stop
 /// the report of the node, the server of the kubelet and the copies under way.
-async fn examine_pools(config: &Arc<Config>) -> Vec<PoolStatus> {
-    let config = config.clone();
-    blocking(move || pools(&config)).await
+async fn examine_pools(backends: &Pools) -> Vec<PoolStatus> {
+    let backends = backends.clone();
+    blocking(move || pools(&backends)).await
 }
 
-/// What `read` finds on the disk about a volume of `pool`, read off the threads of the runtime.
-async fn on_disk<T: Send + 'static>(pool: &Pool, volume: &str, read: fn(&Pool, &str) -> T) -> T {
-    let (pool, volume) = (pool.clone(), volume.to_string());
-    blocking(move || read(&pool, &volume)).await
-}
-
-/// The names `list` finds in `pool`, read off the threads of the runtime.
-async fn listed(pool: &Pool, list: fn(&Pool) -> std::io::Result<Vec<String>>) -> std::io::Result<Vec<String>> {
-    let pool = pool.clone();
-    blocking(move || list(&pool)).await
+/// What `work` does with the pool of `backend`, done off the threads of the runtime.
+async fn on_disk<T: Send + 'static>(
+    backend: &Arc<dyn Backend>,
+    work: impl FnOnce(&dyn Backend) -> T + Send + 'static,
+) -> T {
+    let backend = backend.clone();
+    blocking(move || work(backend.as_ref())).await
 }
 
 /// Keeps the LocalPathNode of the node up to date, until the process is stopped. A change of a pool
 /// is reported at once, free space and the time of the report every `REPORT`.
 async fn report_node(
     node: String,
-    config: Arc<Config>,
+    backends: Pools,
     nodes: Api<LocalPathNode>,
     cluster_nodes: Api<Node>,
     events: Arc<Events>,
@@ -363,7 +361,7 @@ async fn report_node(
 ) {
     let mut reported: Option<(Vec<PoolStatus>, Instant)> = None;
     loop {
-        let pools = examine_pools(&config).await;
+        let pools = examine_pools(&backends).await;
         let changed = reported.as_ref().is_none_or(|(last, _)| !same_but_free_space(last, &pools));
         if changed || reported.as_ref().is_some_and(|(_, at)| at.elapsed() >= REPORT) {
             let status = LocalPathNodeStatus {
@@ -471,6 +469,7 @@ pub struct Agent {
     client: kube::Client,
     node: String,
     config: Arc<Config>,
+    pools: Pools,
     volumes: Api<LocalPathVolume>,
     nodes: Api<LocalPathNode>,
     cluster_nodes: Api<Node>,
@@ -492,6 +491,7 @@ impl Agent {
             counters,
             transport,
             node,
+            pools: Pools::new(&config),
             config,
             volumes: Api::all(client.clone()),
             nodes: Api::all(client.clone()),
@@ -525,7 +525,7 @@ impl Agent {
         // On its own task: a long removal of a volume must not make the node look dead.
         tokio::spawn(report_node(
             self.node.clone(),
-            self.config.clone(),
+            self.pools.clone(),
             self.nodes.clone(),
             self.cluster_nodes.clone(),
             self.events.clone(),
@@ -556,7 +556,7 @@ impl Agent {
             if measure {
                 measured = Some(Instant::now());
             }
-            let pools = examine_pools(&self.config).await;
+            let pools = examine_pools(&self.pools).await;
             let all = store.state();
             let busy = |name: &str| receiver.as_ref().is_some_and(|r| r.busy(name));
             for volume in all.iter().filter(|v| v.data_node() == self.node) {
@@ -572,29 +572,30 @@ impl Agent {
                 }
             }
             let known: HashSet<&str> = all.iter().filter_map(|v| v.metadata.name.as_deref()).collect();
-            let ready: Vec<(&PoolStatus, &Pool)> = pools
+            let ready: Vec<(&PoolStatus, &Arc<dyn Backend>)> = pools
                 .iter()
                 .filter(|p| p.state == PoolState::Ready)
-                .filter_map(|status| Some((status, self.config.pool(&status.name)?)))
+                .filter_map(|status| Some((status, self.pools.get(&status.name)?)))
                 .collect();
             for (_, pool) in &ready {
                 if let Err(e) = self.adopt_orphans(pool, &known, &mut unreadable).await {
                     count(&self.counters.reconcile_errors);
-                    tracing::warn!(pool = %pool.name, error = %e, "cannot look for volumes without a LocalPathVolume");
+                    tracing::warn!(pool = %pool.pool().name, error = %e, "cannot look for volumes without a LocalPathVolume");
                 }
                 // Before copies are started: a copy this node kept of a volume that comes back is
                 // what the new copy starts from.
                 if let Err(e) = self.retire_copies(pool, &all, &mut unreadable).await {
                     count(&self.counters.reconcile_errors);
-                    tracing::warn!(pool = %pool.name, error = %e, "cannot put away the copies of volumes that have moved");
+                    tracing::warn!(pool = %pool.pool().name, error = %e, "cannot put away the copies of volumes that have moved");
                 }
             }
             if let Some(receiver) = receiver.as_mut() {
                 receiver.sync(&all).await;
             }
             let busy = |name: &str| receiver.as_ref().is_some_and(|r| r.busy(name));
-            for (status, pool) in ready {
-                if let Err(e) = self.clear_incoming(pool, &all, &busy).await {
+            for (status, backend) in ready {
+                let pool = backend.pool();
+                if let Err(e) = self.clear_incoming(backend, &all, &busy).await {
                     count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot remove the copies nobody waits for");
                 }
@@ -602,7 +603,7 @@ impl Agent {
                 let mine = all.iter().filter(|v| v.spec.pool == pool.name);
                 let mine = mine.filter(|v| v.data_node() == self.node || wanted(v, &self.node).is_some());
                 let owed = room_owed(pool, mine.map(|v| v.as_ref()));
-                if let Err(e) = self.empty_trash(pool, status.available_bytes, owed).await {
+                if let Err(e) = self.empty_trash(backend, status.available_bytes, owed).await {
                     count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot empty the trash");
                 }
@@ -626,32 +627,33 @@ impl Agent {
     /// this is a pass that reads the usage anew.
     async fn reconcile(&self, volume: &LocalPathVolume, pools: &[PoolStatus], measure: bool) -> Result<(), Error> {
         let name = volume.metadata.name.clone().ok_or(Error::Unnamed)?;
-        let pool = self.config.pool(&volume.spec.pool).filter(|_| volumes::valid_name(&name));
+        let pool = self.pools.get(&volume.spec.pool).filter(|backend| backend.valid_name(&name));
         let pool_state = pools.iter().find(|p| p.name == volume.spec.pool);
-        let mut exists = match pool {
-            Some(pool) => on_disk(pool, &name, volumes::exists).await,
+        let usable = pool.filter(|_| pool_state.is_some_and(|p| p.state == PoolState::Ready));
+        // A pool that cannot be looked at says nothing about the volume: it is not marked lost
+        // for that. A pool that is not ready is never looked at.
+        let mut exists = match usable {
+            Some(pool) => on_disk(pool, with(&name, |b, n| b.exists(n))).await?,
             None => false,
         };
-        let usable = pool.filter(|_| pool_state.is_some_and(|p| p.state == PoolState::Ready));
         if let Some(pool) = usable.filter(|_| !exists && volume.metadata.deletion_timestamp.is_none())
-            && on_disk(pool, &name, volumes::arrived).await
+            && on_disk(pool, with(&name, |b, n| b.arrived(n))).await?
         {
             // The volume was handed over to this node: its copy becomes the volume.
             let read = self.volumes.get_opt(&name).await?;
             if !still_the_same(volume, read.as_ref()) || read.is_some_and(|read| read.data_node() != self.node) {
                 return Ok(());
             }
-            let (owned_pool, volume_name) = (pool.clone(), name.clone());
-            tokio::task::spawn_blocking(move || volumes::accept(&owned_pool, &volume_name)).await??;
+            on_disk(pool, with(&name, |b, n| b.accept(n))).await?;
             count(&self.counters.accepted);
-            tracing::info!(volume = %name, pool = %pool.name, "the copy that arrived is the volume now");
+            tracing::info!(volume = %name, pool = %pool.pool().name, "the copy that arrived is the volume now");
             exists = true;
         }
         let mut action = plan(volume, pool_state.filter(|_| pool.is_some()), exists);
-        let unfinished = |pool: &Pool, name: &str| volumes::incoming(pool).is_ok_and(|i| i.iter().any(|n| n == name));
+        let unfinished = |b: &dyn Backend, name: &str| b.incoming().is_ok_and(|i| i.iter().any(|n| n == name));
         if action == Action::MarkLost
             && let Some(pool) = usable
-            && on_disk(pool, &name, unfinished).await
+            && on_disk(pool, with(&name, unfinished)).await
         {
             // Never seen in practice: the volume was handed over while its copy was being redone.
             action = Action::Wait(format!(
@@ -684,28 +686,24 @@ impl Agent {
         let (phase, message) = match (&action, pool) {
             (Action::Ensure { limits, mode }, Some(pool)) => {
                 let passport = Passport::of(volume).ok_or(Error::Unnamed)?.to_json();
-                let (config, pool, volume_name, limits, mode) =
-                    (self.config.clone(), pool.clone(), name.clone(), *limits, *mode);
-                tokio::task::spawn_blocking(move || {
-                    let params = Params { limits, mode, passport: &passport };
-                    volumes::ensure(&config.pools, config.project_id_base, &pool, &volume_name, &params)
-                })
-                .await??;
+                let (limits, mode) = (*limits, *mode);
+                on_disk(pool, with(&name, move |b, n| b.ensure(n, &Params { limits, mode, passport: &passport })))
+                    .await?;
                 standing(volume)
             }
             (Action::Remove, Some(pool)) => {
-                let (owned_pool, volume_name) = (pool.clone(), name.clone());
-                tokio::task::spawn_blocking(move || volumes::remove(&owned_pool, &volume_name)).await??;
+                on_disk(pool, with(&name, |b, n| b.remove(n))).await?;
                 self.release(volume).await?;
                 count(&self.counters.removed);
-                tracing::info!(volume = %name, pool = %pool.name, "volume removed");
+                tracing::info!(volume = %name, pool = %pool.pool().name, "volume removed");
                 return Ok(());
             }
             (Action::Trash { grace_seconds }, Some(pool)) => {
-                let (owned_pool, volume_name, expires) = (pool.clone(), name.clone(), unix_now() + grace_seconds);
-                tokio::task::spawn_blocking(move || volumes::trash(&owned_pool, &volume_name, expires)).await??;
+                let expires = unix_now() + grace_seconds;
+                on_disk(pool, with(&name, move |b, n| b.trash(n, expires))).await?;
                 self.release(volume).await?;
                 count(&self.counters.trashed);
+                let pool = pool.pool();
                 tracing::info!(volume = %name, pool = %pool.name, grace_seconds, "volume moved to the trash");
                 let until = api::timestamp(expires);
                 let note =
@@ -726,7 +724,9 @@ impl Agent {
         let in_place = matches!(phase, Phase::Ready | Phase::Orphaned);
         let capacity_bytes = if in_place { Some(volume.spec.size_bytes) } else { current.capacity_bytes };
         let used_bytes = match pool.filter(|_| in_place) {
-            Some(pool) if measure || current.used_bytes.is_none() => on_disk(pool, &name, volumes::used_bytes).await?,
+            Some(pool) if measure || current.used_bytes.is_none() => {
+                on_disk(pool, with(&name, |b, n| b.usage(n))).await?.map(|usage| usage.used_bytes)
+            }
             _ => current.used_bytes,
         };
         let waiting = matches!(action, Action::Wait(_));
@@ -770,17 +770,19 @@ impl Agent {
     /// restored from an older backup.
     async fn adopt_orphans(
         &self,
-        pool: &Pool,
+        backend: &Arc<dyn Backend>,
         known: &HashSet<&str>,
         unreadable: &mut HashSet<String>,
     ) -> Result<(), Error> {
-        for name in listed(pool, volumes::list).await?.into_iter().filter(|n| !known.contains(n.as_str())) {
+        let pool = backend.pool();
+        for name in on_disk(backend, |b| b.list()).await?.into_iter().filter(|n| !known.contains(n.as_str())) {
             // The watch may lag behind: only the API server knows that the volume does not exist.
             if self.volumes.get_opt(&name).await?.is_some() {
                 continue;
             }
-            let passport = on_disk(pool, &name, volumes::passport).await.ok().and_then(|json| Passport::parse(&json));
-            let Some(passport) = passport.filter(|p| p.name == name && volumes::valid_name(&name)) else {
+            let passport = on_disk(backend, with(&name, |b, n| b.passport(n))).await;
+            let passport = passport.ok().and_then(|json| Passport::parse(&json));
+            let Some(passport) = passport.filter(|p| p.name == name && backend.valid_name(&name)) else {
                 if unreadable.insert(format!("{}/{name}", pool.name)) {
                     tracing::warn!(volume = %name, pool = %pool.name, "a volume directory has neither a LocalPathVolume nor a readable volume.json: it is left alone");
                 }
@@ -813,15 +815,16 @@ impl Agent {
     /// and as the start of the next copy should the volume return.
     async fn retire_copies(
         &self,
-        pool: &Pool,
+        backend: &Arc<dyn Backend>,
         all: &[Arc<LocalPathVolume>],
         complained: &mut HashSet<String>,
     ) -> Result<(), Error> {
+        let pool = backend.pool();
         let elsewhere = |volume: &LocalPathVolume| {
             let holder = volume.status.as_ref().and_then(|s| s.node.as_deref());
             volume.spec.pool == pool.name && holder.is_some_and(|holder| holder != self.node)
         };
-        for name in listed(pool, volumes::list).await? {
+        for name in on_disk(backend, |b| b.list()).await? {
             let cached = all.iter().find(|v| v.metadata.name.as_deref() == Some(name.as_str()));
             let Some(cached) = cached.filter(|v| elsewhere(v)) else { continue };
             let Some(fresh) = self.volumes.get_opt(&name).await? else { continue };
@@ -831,7 +834,8 @@ impl Agent {
             let holder = fresh.data_node().to_string();
             // Of two copies the one that has seen fewer moves is the older. A copy that is not
             // older than what the cluster believes in is evidence of a rollback: it stays.
-            let passport = on_disk(pool, &name, volumes::passport).await.ok().and_then(|json| Passport::parse(&json));
+            let passport = on_disk(backend, with(&name, |b, n| b.passport(n))).await;
+            let passport = passport.ok().and_then(|json| Passport::parse(&json));
             if passport.is_none_or(|passport| passport.moves >= fresh.moves()) {
                 if complained.insert(format!("copy:{}/{name}", pool.name)) {
                     let note = format!(
@@ -844,12 +848,15 @@ impl Agent {
                 continue;
             }
             let keep = self.config.transfer.keep_source_seconds;
-            let (owned_pool, volume_name, expires) = (pool.clone(), name.clone(), unix_now() + keep);
-            tokio::task::spawn_blocking(move || match keep {
-                0 => volumes::remove(&owned_pool, &volume_name),
-                _ => volumes::trash(&owned_pool, &volume_name, expires),
-            })
-            .await??;
+            let expires = unix_now() + keep;
+            on_disk(
+                backend,
+                with(&name, move |b, n| match keep {
+                    0 => b.remove(n),
+                    _ => b.trash(n, expires),
+                }),
+            )
+            .await?;
             tracing::info!(volume = %name, pool = %pool.name, %holder, keep_seconds = keep, "the volume has moved: its copy here is put away");
             if keep == 0 {
                 count(&self.counters.removed);
@@ -871,17 +878,18 @@ impl Agent {
     /// node it came from, or is gone.
     async fn clear_incoming(
         &self,
-        pool: &Pool,
+        backend: &Arc<dyn Backend>,
         all: &[Arc<LocalPathVolume>],
         busy: &impl Fn(&str) -> bool,
     ) -> Result<(), Error> {
+        let pool = backend.pool();
         // A copy is needed while the volume is on its way here, and from the moment it is handed
         // over until it has become the volume.
         let needed = |volume: &LocalPathVolume| {
             let here = volume.data_node() == self.node && volume.metadata.deletion_timestamp.is_none();
             volume.spec.pool == pool.name && (here || wanted(volume, &self.node).is_some())
         };
-        for name in listed(pool, volumes::incoming).await? {
+        for name in on_disk(backend, |b| b.incoming()).await? {
             if busy(&name) {
                 continue;
             }
@@ -893,39 +901,42 @@ impl Agent {
             if self.volumes.get_opt(&name).await?.is_some_and(|fresh| needed(&fresh)) {
                 continue;
             }
-            let (owned_pool, volume_name) = (pool.clone(), name.clone());
-            tokio::task::spawn_blocking(move || volumes::discard_incoming(&owned_pool, &volume_name)).await??;
+            on_disk(backend, with(&name, |b, n| b.discard_incoming(n))).await?;
             tracing::info!(volume = %name, pool = %pool.name, "a copy nobody waits for is removed");
         }
         Ok(())
     }
 
     /// Removes what has expired in the trash of the pool, and more when the volumes need the room.
-    async fn empty_trash(&self, pool: &Pool, available_bytes: u64, unclaimed_bytes: u64) -> Result<(), Error> {
-        let (pool, counters) = (pool.clone(), self.counters.clone());
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let mut trashed = Vec::new();
-            for entry in volumes::trashed(&pool)? {
-                let bytes = volumes::trashed_bytes(&pool, &entry)?;
-                trashed.push((entry, bytes));
-            }
+    async fn empty_trash(
+        &self,
+        backend: &Arc<dyn Backend>,
+        available_bytes: u64,
+        unclaimed_bytes: u64,
+    ) -> Result<(), Error> {
+        let counters = self.counters.clone();
+        on_disk(backend, move |b| -> std::io::Result<()> {
+            let trashed = b.trashed()?;
             for entry in volumes::purge_candidates(&trashed, unix_now(), available_bytes, unclaimed_bytes) {
-                volumes::purge(&pool, &entry)?;
+                b.purge(&entry)?;
                 count(&counters.purged);
-                tracing::info!(volume = %entry.volume, pool = %pool.name, expires = entry.expires, "removed from the trash");
+                let pool = &b.pool().name;
+                tracing::info!(volume = %entry.volume, pool = %pool, expires = entry.expires, "removed from the trash");
             }
             Ok(())
         })
-        .await??;
+        .await?;
         Ok(())
     }
 }
 
-/// The path of a volume the kubelet asks to publish, or `None` when this node has no such pool
-/// or the name is not a directory name.
-pub fn volume_path(config: &Config, pool: &str, volume: &str) -> Option<std::path::PathBuf> {
-    let pool = config.pool(pool).filter(|_| volumes::valid_name(volume))?;
-    Some(volumes::data_dir(pool, volume)).filter(|path| Path::new(path).is_dir())
+/// A call of `work` with the name of a volume, for [`on_disk`].
+fn with<T>(
+    volume: &str,
+    work: impl FnOnce(&dyn Backend, &str) -> T + Send + 'static,
+) -> impl FnOnce(&dyn Backend) -> T + Send + 'static {
+    let volume = volume.to_string();
+    move |backend| work(backend, &volume)
 }
 
 #[cfg(test)]

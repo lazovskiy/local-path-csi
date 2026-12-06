@@ -19,13 +19,13 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::agent::pool_status;
 use crate::api::{self, LocalPathNode, LocalPathVolume, Mobility, Passport, PoolState, TransferState};
-use crate::config::{Config, Pool};
+use crate::backend::{Backend, Pools};
+use crate::config::Config;
 use crate::metrics::{AgentCounters, count};
 use crate::tls::{self, Identity};
 use crate::transfer::{Gate, Pull, PullError, Source, pull};
-use crate::{blocking, pool, unix_now, volumes};
+use crate::{blocking, unix_now, volumes};
 
 /// How often the receiving node reports how much of a volume has arrived.
 const PROGRESS: Duration = Duration::from_secs(10);
@@ -119,14 +119,14 @@ pub fn known_agents(client: kube::Client) -> tls::Admits {
 /// The serving side: gives the volumes of this node out to the nodes they are sent to.
 pub struct Holder {
     node: String,
-    config: Arc<Config>,
+    pools: Pools,
     volumes: Api<LocalPathVolume>,
     nodes: Api<LocalPathNode>,
 }
 
 impl Holder {
     pub fn new(client: kube::Client, node: String, config: Arc<Config>) -> Self {
-        Self { node, config, volumes: Api::all(client.clone()), nodes: Api::all(client) }
+        Self { node, pools: Pools::new(&config), volumes: Api::all(client.clone()), nodes: Api::all(client) }
     }
 }
 
@@ -146,29 +146,29 @@ impl Gate for Holder {
         let record = self.volumes.get_opt(volume).await.map_err(api_error)?;
         let record = may_fetch(record.as_ref(), volume, &self.node, node)?;
 
-        let (config, holder, pool_name, volume) =
-            (self.config.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
-        blocking(move || directory_at_rest(&config, &holder, &pool_name, &volume)).await
+        let (pools, holder, pool_name, volume) =
+            (self.pools.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
+        blocking(move || directory_at_rest(&pools, &holder, &pool_name, &volume)).await
     }
 }
 
 /// The directory of `volume` on this node, `holder`, when it is there and nothing has it
 /// mounted; `Err` is the refusal. Everything here waits for a disk.
-fn directory_at_rest(config: &Config, holder: &str, pool_name: &str, volume: &str) -> Result<PathBuf, Refusal> {
+fn directory_at_rest(pools: &Pools, holder: &str, pool_name: &str, volume: &str) -> Result<PathBuf, Refusal> {
     let (holder, volume_name) = (holder.to_string(), volume.to_string());
-    let Some(pool) = config.pool(pool_name) else {
+    let Some(pool) = pools.get(pool_name) else {
         return Err(Refusal::NoPool { holder, pool: pool_name.to_string() });
     };
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| Refusal::Mountinfo(e.to_string()))?;
-    let state = pool_status(pool, &mountinfo).state;
+    let state = pool.examine(&mountinfo).state;
     if state != PoolState::Ready {
         return Err(Refusal::PoolNotReady { holder, pool: pool_name.to_string(), state });
     }
-    if !volumes::exists(pool, volume) {
+    // A volume the pool cannot be asked about is not given out.
+    let Some(directory) = pool.source(volume).ok().flatten() else {
         return Err(Refusal::NoDirectory { volume: volume_name, holder });
-    }
-    let directory = volumes::data_dir(pool, volume);
-    if let Some(mounted) = pool::binds_of(&mountinfo, &directory).first() {
+    };
+    if let Some(mounted) = pool.mounted_at(&mountinfo, volume).first() {
         return Err(Refusal::Mounted { volume: volume_name, holder, at: mounted.clone() });
     }
     Ok(directory)
@@ -193,6 +193,7 @@ struct Complete {
 struct Context {
     node: String,
     config: Arc<Config>,
+    pools: Pools,
     volumes: Api<LocalPathVolume>,
     nodes: Api<LocalPathNode>,
     identity: Arc<Identity>,
@@ -225,6 +226,7 @@ impl Receiver {
             volumes: Api::all(client.clone()),
             nodes: Api::all(client),
             node,
+            pools: Pools::new(&config),
             config,
             identity,
             counters,
@@ -276,13 +278,15 @@ impl Receiver {
 
         // Which of the volumes asked for have a complete copy here already: read from the disk.
         let idle = asked.iter().filter(|(name, _)| !self.running.contains_key(**name));
-        let places: Vec<(String, Pool)> = idle
+        let places: Vec<(String, Arc<dyn Backend>)> = idle
             .filter_map(|(name, (volume, _))| {
-                Some((name.to_string(), self.context.config.pool(&volume.spec.pool)?.clone()))
+                Some((name.to_string(), self.context.pools.get(&volume.spec.pool)?.clone()))
             })
             .collect();
+        // A copy that cannot be looked at is made again.
         let arrived: HashSet<String> = blocking(move || {
-            places.into_iter().filter(|(name, pool)| volumes::arrived(pool, name)).map(|(name, _)| name).collect()
+            let arrived = |(name, pool): &(String, Arc<dyn Backend>)| pool.arrived(name).unwrap_or(false);
+            places.into_iter().filter(arrived).map(|(name, _)| name).collect()
         })
         .await;
         for (name, (volume, source)) in asked {
@@ -472,14 +476,14 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
 
     let pool_name = &volume.spec.pool;
     let here = || context.node.clone();
-    let Some(pool) = context.config.pool(pool_name) else {
+    let Some(pool) = context.pools.get(pool_name) else {
         return Err(CopyError::NoPool { node: here(), pool: pool_name.clone() });
     };
     let state = {
         let pool = pool.clone();
         blocking(move || {
             let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
-            std::io::Result::Ok(pool_status(&pool, &mountinfo).state)
+            std::io::Result::Ok(pool.examine(&mountinfo).state)
         })
         .await
         .map_err(CopyError::Mountinfo)?
@@ -499,15 +503,13 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
         .map_err(|e| CopyError::Identity { node: source.to_string(), source: e })?;
 
     let destination = {
-        let (config, pool, name) = (context.config.clone(), pool.clone(), name.to_string());
-        let prepared = tokio::task::spawn_blocking(move || {
-            volumes::prepare_incoming(&config.pools, config.project_id_base, &pool, &name, mode)
-        });
+        let (pool, name) = (pool.clone(), name.to_string());
+        let prepared = tokio::task::spawn_blocking(move || pool.prepare_incoming(&name, mode));
         prepared.await.map_err(task)?.map_err(CopyError::Prepare)?
     };
     let received = || {
         let (pool, name) = (pool.clone(), name.to_string());
-        blocking(move || volumes::received_bytes(&pool, &name).ok().flatten())
+        blocking(move || pool.received_bytes(&name).ok().flatten())
     };
     let copying = |received_bytes| Progress { state: TransferState::Copying, received_bytes, message: None };
     report(context, fetch, generation, copying(received().await)).await?;
@@ -542,7 +544,7 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
     let passport = Passport::of(volume).ok_or(CopyError::Unnamed)?.to_json();
     let sealed = {
         let (pool, name) = (pool.clone(), name.to_string());
-        tokio::task::spawn_blocking(move || volumes::seal_incoming(&pool, &name, &passport))
+        tokio::task::spawn_blocking(move || pool.seal_incoming(&name, &passport))
     };
     sealed.await.map_err(task)?.map_err(CopyError::Seal)?;
     // A report for a generation that is gone would only be ignored, and the controller would
