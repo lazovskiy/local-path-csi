@@ -158,8 +158,8 @@ tests:
               summary: Volume apps/data is not getting from node a to node b (Failed).
               description: >-
                 A pod waits for the volume on b and does not start. Failed: the copy
-                keeps failing; the reason is in the events of the claim and in status.transfer.message
-                of LocalPathVolume pv-1 - the node with the data is down, the
+                keeps failing; the reason is in the events of the claim and in status.message of the
+                LocalCSIAgentOperation of LocalPathVolume pv-1 - the node with the data is down, the
                 volume is still mounted there, or the agents cannot reach each other on the transfer
                 port. Pending: the agent on b has not taken the volume up.
 

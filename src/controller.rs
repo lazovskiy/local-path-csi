@@ -22,7 +22,7 @@ use crate::csi::{
     ValidateVolumeCapabilitiesResponse, validate_volume_capabilities_response,
 };
 use crate::events::Events;
-use crate::store::{Inventory, Store, StoreError};
+use crate::store::{Inventory, Operations, Store, StoreError};
 use crate::topology_node;
 
 mod capacity;
@@ -32,6 +32,9 @@ mod relocation;
 mod request;
 
 pub use self::capacity::{Closed, allocated_in_pool, free_in_pool};
+// The in-memory store plays the agents, and asks for copies as the controller does.
+#[cfg(test)]
+pub(crate) use self::relocation::sync_operation;
 pub use self::request::CONTEXT_POOL;
 pub(crate) use self::request::check_access_type;
 use self::request::{PARAM_POOL, check_capabilities, csi_volume, requested_size};
@@ -156,14 +159,15 @@ fn capability(kind: rpc::Type) -> ControllerServiceCapability {
     ControllerServiceCapability { r#type: Some(Type::Rpc(Rpc { r#type: kind.into() })) }
 }
 
-impl<S: Inventory> ControllerService<S> {
+impl<S: Inventory + Operations> ControllerService<S> {
     /// The metrics page of the controller.
     pub async fn metrics(&self) -> String {
-        match (self.store.volumes().await, self.store.nodes().await) {
-            (Ok(volumes), Ok(nodes)) => {
-                crate::metrics::controller(&volumes, &nodes, crate::unix_now(), self.agent_timeout.as_secs())
+        match (self.store.volumes().await, self.store.nodes().await, self.store.operations().await) {
+            (Ok(volumes), Ok(nodes), Ok(operations)) => {
+                let timeout = self.agent_timeout.as_secs();
+                crate::metrics::controller(&volumes, &nodes, &operations, crate::unix_now(), timeout)
             }
-            (Err(e), _) | (_, Err(e)) => {
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 tracing::warn!(error = %e, "cannot read the custom resources for the metrics");
                 String::new()
             }
@@ -874,6 +878,13 @@ mod tests {
         }
     }
 
+    /// What the node a volume is sent to reports about the copy of the volume as it is now.
+    fn reported(store: &MemoryStore, name: &str) -> Option<TransferState> {
+        let volume = store.get(name)?;
+        let operations = store.operations.lock().unwrap();
+        operations.values().find(|operation| operation.syncs(&volume)).and_then(|operation| operation.state())
+    }
+
     /// Nodes a and b with 100 GiB pools and no agents: the test plays them. A floating volume
     /// of `size` is ready on node a.
     async fn floating_at_rest(size: u64) -> (Arc<ControllerService<MemoryStore>>, Arc<MemoryStore>) {
@@ -1053,7 +1064,8 @@ mod tests {
         store.report_transfer("pv-1", TransferState::Copied, None);
         until(&store, "the volume is handed over to node b", |v| v.data_node() == "b").await;
         let status = store.get("pv-1").unwrap().status.unwrap();
-        assert_eq!((status.moves, status.phase, status.transfer), (1, Some(Phase::Pending), None));
+        assert_eq!((status.moves, status.phase), (1, Some(Phase::Pending)));
+        assert_eq!(reported(&store, "pv-1"), None, "the copy is the volume now");
         assert_eq!(free(&service, "a").await, 100 * GIB, "node a has its room back");
 
         // The agent of the former node writes its last report late: it must not count.
@@ -1118,7 +1130,7 @@ mod tests {
         assert_eq!(to_b.await.unwrap().unwrap_err().code(), Code::Aborted, "the call for node b gives up");
 
         // What node b had reported was about a copy nobody waits for any more.
-        assert_eq!(store.get("pv-1").unwrap().transfer(), None);
+        assert_eq!(reported(&store, "pv-1"), None);
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
         store.report_transfer("pv-1", TransferState::Copied, None);
         until(&store, "the volume is handed over to node c", |v| v.data_node() == "c").await;
@@ -1135,7 +1147,7 @@ mod tests {
         store.report_transfer("pv-1", TransferState::Copied, None);
         service.controller_unpublish_volume(unpublish("pv-1", "b")).await.unwrap();
         assert_eq!(store.get("pv-1").unwrap().spec.node, "a");
-        assert_eq!(store.get("pv-1").unwrap().transfer(), None);
+        assert_eq!(reported(&store, "pv-1"), None);
 
         // The pod comes back to node b: what was copied then is not the volume as it is now.
         let call = publishing(&service, "b");
@@ -1240,19 +1252,18 @@ mod tests {
             used_bytes: Some(3 * GIB),
             ..Default::default()
         });
-        let transfer = |state, received_bytes, message: Option<&str>| crate::api::Transfer {
-            source: "a".into(),
-            target: "b".into(),
-            state,
-            observed_generation: Some(3),
-            received_bytes,
-            started_at: None,
-            message: message.map(str::to_string),
+        let asked = crate::controller::sync_operation(&volume).unwrap();
+        let transfer = |state, received_bytes, message: Option<&str>| {
+            let mut operation = asked.clone();
+            operation.status = Some(crate::api::LocalCSIAgentOperationStatus {
+                state: Some(state),
+                received_bytes,
+                message: message.map(str::to_string),
+                ..Default::default()
+            });
+            operation
         };
-        let mut told = |transfer: Option<crate::api::Transfer>| {
-            volume.status.as_mut().unwrap().transfer = transfer;
-            progress(&volume, "b")
-        };
+        let told = |operation: Option<crate::api::LocalCSIAgentOperation>| progress(&volume, "b", operation.as_ref());
         assert_eq!(
             told(None),
             Notice::normal("VolumeMoving", "waiting for the agent of node b to start copying from node a")
@@ -1275,14 +1286,12 @@ mod tests {
         );
         // A report about a copy from another node is not about this move.
         let mut other = transfer(TransferState::Copied, None, None);
-        other.source = "c".into();
+        other.spec.sync.as_mut().unwrap().source_node = "c".into();
         assert_eq!(told(Some(other)).note, "waiting for the agent of node b to start copying from node a");
         // Nor is one about a copy made before the volume was called back and sent here again.
-        for generation in [Some(2), None] {
-            let mut earlier = transfer(TransferState::Copied, None, None);
-            earlier.observed_generation = generation;
-            assert_eq!(told(Some(earlier)).note, "waiting for the agent of node b to start copying from node a");
-        }
+        let mut earlier = transfer(TransferState::Copied, None, None);
+        earlier.spec.volume_generation = 2;
+        assert_eq!(told(Some(earlier)).note, "waiting for the agent of node b to start copying from node a");
     }
 
     #[test]

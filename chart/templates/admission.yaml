@@ -115,4 +115,41 @@ metadata:
 spec:
   policyName: local-path-csi-agent-localpathvolumes
   validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: local-path-csi-agent-localcsiagentoperations
+  labels: {{- include "local-path-csi.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [{{ .Values.apiGroup }}]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [localcsiagentoperations, localcsiagentoperations/status]
+  matchConditions:
+    - name: agent
+      expression: request.userInfo.username == {{ $agent | squote }}
+  variables:
+    - name: node
+      expression: {{ $node | quote }}
+  validations:
+    # An agent reports on the work given to its node, and gives itself none: what an operation
+    # asks for, the controller says.
+    - expression: >-
+        request.operation == 'UPDATE' && request.subResource == 'status'
+        && variables.node != '' && oldObject.spec.node == variables.node
+      messageExpression: >-
+        'the agent of node "' + variables.node + '" writes only the status of the operations of its own node'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: local-path-csi-agent-localcsiagentoperations
+  labels: {{- include "local-path-csi.labels" . | nindent 4 }}
+spec:
+  policyName: local-path-csi-agent-localcsiagentoperations
+  validationActions: [Deny]
 {{- end }}

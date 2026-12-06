@@ -82,7 +82,7 @@ One step of work for one agent. Short name `agentop`. The controller creates it;
 apiVersion: local-path-csi.domik.fi/v1alpha1
 kind: LocalCSIAgentOperation
 metadata:
-  name: move-db-pvc-1-copy
+  name: pvc-1-sync-7               # <volume>-<type>-<generation of the volume>
   labels:
     local-path-csi.domik.fi/volume: pvc-1
     local-path-csi.domik.fi/client: <uid of clientRef>
@@ -92,21 +92,24 @@ spec:                             # immutable as a whole
   node: node-b                    # the agent that does it
   clientRef: {apiVersion, kind, namespace, name, uid}
   volume: pvc-1                   # not set for Cancel
+  volumeGeneration: 7             # the generation of the volume the work is for
   copy:   {sourceNode, pool, retainFor: 45m}
   sync:   {sourceNode, pool, verify: QuickCheck | Checksum, persistentVolume: {...}}
   cancel: {}
 status:
-  state: Pending | Running | Completed | Failed
-  reason, message, startedAt, completedAt
-  volumeGeneration: 7             # the generation of the volume the agent worked against
-  passes, lastPassSeconds, lastPassBytes, receivedBytes, verifiedAt, token
+  state: Queued | Copying | Copied | Failed
+  message, startedAt, completedAt, receivedBytes
+  passes, lastPassSeconds, lastPassBytes, verifiedAt, token   # with warm copies
 ```
 
-- An operation runs once and ends in `Completed` or `Failed`. A retry is a new object. Finished
-  operations are the history of the volume.
-- The agent retries network errors and a busy source inside the operation, which stays
-  `Running`. `Failed` is for what a retry does not fix: no room, a verification that does not
-  match, a missing base, a volume resized during the copy.
+- An operation is done once. A volume whose spec changes - it is resized, called back, sent
+  elsewhere - gets a new generation, and the work for it is a new operation: a report counts
+  only while `volumeGeneration` is the generation of the volume. Finished operations are the
+  history of the volume.
+- `state` uses the words of a copy: `Queued` while the node receives other volumes, `Copying`,
+  `Copied` when the copy is complete and sealed, `Failed` when the last attempt failed. After
+  `Failed` the agent tries again inside the same operation, and `message` says why it failed.
+  The metric `local_path_csi_volume_moving` and its alert go by these words.
 - `clientRef` names the object the operation is done for: the `LocalVolumeMigration`, or the
   `LocalPathVolume` itself for the move of a `Floating` volume that follows its pod.
 - The owner reference to the `LocalPathVolume` removes the history together with the volume.
@@ -123,7 +126,10 @@ Types:
 | `Sync` | The last pass, when nothing on the source has the volume mounted, then seals the copy. Starts from the copy of the `Copy` of its chain; when that `Copy` exists and its copy is gone, fails with `BaseMissing` instead of copying everything while the pods are down. Without a `Copy` in the chain it copies the whole volume. |
 | `Cancel` | Stops every operation of its `clientRef` on the node and removes their incoming copies. Safe to repeat. |
 
-Deleting an operation cancels nothing: cancelling is a `Cancel`.
+Deleting an operation cancels nothing: cancelling is a `Cancel`. A move of a `Floating` volume
+that nobody waits for any more is called back by setting `spec.node` back; the operation then
+copies nothing the volume is on its way for, and the agent removes the unfinished copy as it
+always has.
 
 ### Chains
 
@@ -207,10 +213,9 @@ do not start until the controller returns. An agent that finished a `Copy` remov
 A `Floating` volume that follows its pod moves as before, on operations:
 
 - `ControllerPublishVolume` sets `spec.node` and creates a `Sync` with `clientRef` pointing at the
-  `LocalPathVolume` and `verify: QuickCheck`, then waits for it.
-- The leader loop hands over a volume whose `Sync` is `Completed`, and cancels a move nobody waits
-  for with a `Cancel` and `spec.node` set back.
-- After a `Failed` `Sync` the controller creates a new one, with a backoff.
+  `LocalPathVolume`, then waits for it.
+- The leader loop creates the `Sync` of a volume on its way when nobody has, hands over a volume
+  whose `Sync` is `Copied`, and calls back a move nobody waits for by setting `spec.node` back.
 
 A migration differs in that the pods are stopped by the controller after the warm copy, and not
 before any copy.

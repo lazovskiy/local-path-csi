@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::api::{LocalPathNode, LocalPathVolume, Mobility, PoolState, PoolStatus};
+use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility, PoolState, PoolStatus};
 use crate::compression::Traffic;
 use crate::controller::{allocated_in_pool, free_in_pool};
 use crate::quota::Usage;
@@ -297,6 +297,7 @@ pub fn agent(
 pub fn controller(
     volumes: &[LocalPathVolume],
     nodes: &[LocalPathNode],
+    operations: &[LocalCSIAgentOperation],
     unix_now: u64,
     agent_timeout_seconds: u64,
 ) -> String {
@@ -370,6 +371,11 @@ pub fn controller(
     );
     // A volume that is sent to another node than the one that holds its data.
     let moving: Vec<(&LocalPathVolume, &str)> = volumes.iter().filter_map(|v| Some((v, v.destination()?))).collect();
+    // What the node a volume is sent to reports about its copy.
+    let report = |volume: &LocalPathVolume| {
+        let sync = operations.iter().find(|operation| operation.syncs(volume));
+        sync.and_then(|sync| sync.status.as_ref())
+    };
     let move_labels = |volume: &LocalPathVolume, target: &str| -> Labels {
         let claim = volume.spec.claim.as_ref();
         vec![
@@ -385,7 +391,7 @@ pub fn controller(
         "gauge",
         "1 for a volume on its way to another node; state is what the receiving node reports: Pending (nothing yet), Queued, Copying, Copied or Failed.",
         moving.iter().map(|(volume, target)| {
-            let state = volume.transfer().map(|t| format!("{:?}", t.state)).unwrap_or_else(|| "Pending".into());
+            let state = report(volume).and_then(|r| r.state).map(|s| format!("{s:?}")).unwrap_or_else(|| "Pending".into());
             let mut labels = move_labels(volume, target);
             labels.push(("state", state));
             (labels, 1)
@@ -397,7 +403,7 @@ pub fn controller(
         "What has arrived of a volume on its way to another node; absent in a pool without quota.",
         moving
             .iter()
-            .filter_map(|(volume, target)| Some((move_labels(volume, target), volume.transfer()?.received_bytes?))),
+            .filter_map(|(volume, target)| Some((move_labels(volume, target), report(volume)?.received_bytes?))),
     );
     page.family(
         "local_path_csi_pool_free_bytes",
@@ -587,7 +593,7 @@ mod tests {
             volume("pv-6", "vanished", GIB, Mobility::Pinned, Some(Phase::Ready)),
         ];
         let nodes = [node("a", Some(10), now), node("silent", Some(500), now), node("idle", Some(1), now)];
-        let page = controller(&volumes, &nodes, now, 120);
+        let page = controller(&volumes, &nodes, &[], now, 120);
 
         has(&page, r#"local_path_csi_volumes{node="a",pool="default",mobility="Pinned",phase="Ready"} 2"#);
         has(&page, r#"local_path_csi_volumes{node="a",pool="default",mobility="Floating",phase="Pending"} 1"#);
