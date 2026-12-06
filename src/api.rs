@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub use compiled::{LocalPathNodeSpec, LocalPathVolumeSpec};
+pub use compiled::{LocalCSIAgentOperationSpec, LocalPathNodeSpec, LocalPathVolumeSpec};
 
 /// Access mode of the claim a volume was created for.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
@@ -38,7 +38,10 @@ mod compiled {
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
-    use super::{AccessMode, Claim, LocalPathNodeStatus, LocalPathVolumeStatus, Mobility};
+    use super::{
+        AccessMode, Claim, ClientRef, LocalCSIAgentOperationStatus, LocalPathNodeStatus, LocalPathVolumeStatus,
+        Mobility, OperationType, SyncSpec,
+    };
 
     /// A volume: a directory in a pool on one node. Named after its PersistentVolume.
     #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
@@ -90,6 +93,35 @@ mod compiled {
     #[kube(printcolumn = r#"{"name":"Allocatable","type":"string","jsonPath":".status.pools[*].allocatableBytes"}"#)]
     #[kube(printcolumn = r#"{"name":"Reported","type":"date","jsonPath":".status.reportedAt"}"#)]
     pub struct LocalPathNodeSpec {}
+
+    /// One step of work for the agent of one node: the controller creates it, the agent does it
+    /// once and reports in the status. The spec does not change.
+    #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
+    #[kube(group = "local-path-csi.domik.fi", version = "v1alpha1", kind = "LocalCSIAgentOperation")]
+    #[kube(status = "LocalCSIAgentOperationStatus", shortname = "agentop")]
+    #[kube(doc = "One step of work for the agent of one node, created by the controller.")]
+    #[kube(printcolumn = r#"{"name":"Type","type":"string","jsonPath":".spec.type"}"#)]
+    #[kube(printcolumn = r#"{"name":"Volume","type":"string","jsonPath":".spec.volume"}"#)]
+    #[kube(printcolumn = r#"{"name":"Node","type":"string","jsonPath":".spec.node"}"#)]
+    #[kube(printcolumn = r#"{"name":"State","type":"string","jsonPath":".status.state"}"#)]
+    #[kube(printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LocalCSIAgentOperationSpec {
+        #[serde(rename = "type")]
+        pub kind: OperationType,
+        /// Node whose agent does the work.
+        pub node: String,
+        /// The object the work is done for.
+        pub client_ref: ClientRef,
+        /// The LocalPathVolume the work is about.
+        pub volume: String,
+        /// `metadata.generation` of the volume the work is for: a volume whose spec has changed
+        /// since is not the one the work was asked for.
+        pub volume_generation: i64,
+        /// What `type: Sync` copies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sync: Option<SyncSpec>,
+    }
 }
 
 /// Declares a resource as the driver reads and writes it: the one `compiled` describes under the
@@ -173,6 +205,96 @@ resource!(
     LocalPathNodeStatus
 );
 
+resource!(
+    /// One step of work for the agent of one node, created by the controller.
+    LocalCSIAgentOperation,
+    LocalCSIAgentOperationSpec,
+    LocalCSIAgentOperationStatus
+);
+
+/// What an operation does.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+pub enum OperationType {
+    /// Copies the volume from the node that holds it while nothing there has it mounted, and
+    /// seals the copy: the controller may then hand the volume over.
+    Sync,
+    /// A type a newer controller knows of: this agent leaves the operation alone.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The object an operation is done for, as it was when the operation was created.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientRef {
+    pub api_version: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub name: String,
+    pub uid: String,
+}
+
+/// Where a copy comes from.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSpec {
+    /// Node that holds the data.
+    pub source_node: String,
+    /// Pool of the volume on both nodes.
+    pub pool: String,
+}
+
+/// What the agent that does an operation reports.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCSIAgentOperationStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<TransferState>,
+    /// Bytes the copy occupies so far, when the pool accounts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_bytes: Option<u64>,
+    /// When the agent started on the operation, RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
+    #[schemars(schema_with = "time_schema")]
+    pub started_at: Option<Time>,
+    /// When the copy was complete, RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
+    #[schemars(schema_with = "time_schema")]
+    pub completed_at: Option<Time>,
+    /// Why the copy is not being made, or why the last attempt failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// What an agent can do, as it declares in the report of its node.
+pub const CAPABILITY_OPERATIONS: &str = "operations";
+
+impl LocalCSIAgentOperation {
+    /// The name of the operation that syncs `volume` at `generation` to `node`. One move of a
+    /// volume, and one generation of it, has one: whoever creates it second finds it there.
+    pub fn sync_name(volume: &str, generation: i64) -> String {
+        format!("{volume}-sync-{generation}")
+    }
+
+    /// Whether this is the sync that takes `volume` where it is sent now: the volume has not
+    /// changed since the sync was asked for.
+    pub fn syncs(&self, volume: &LocalPathVolume) -> bool {
+        let spec = &self.spec;
+        let source = spec.sync.as_ref().map(|sync| sync.source_node.as_str());
+        spec.kind == OperationType::Sync
+            && Some(spec.volume.as_str()) == volume.metadata.name.as_deref()
+            && Some(spec.volume_generation) == volume.metadata.generation
+            && Some(spec.node.as_str()) == volume.destination()
+            && source == Some(volume.data_node())
+    }
+
+    /// What the agent last reported, when it was about this operation.
+    pub fn state(&self) -> Option<TransferState> {
+        self.status.as_ref()?.state
+    }
+}
+
 /// What is written next to the data of a volume: enough to bring the volume back when its
 /// LocalPathVolume and PersistentVolume are gone.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -248,9 +370,6 @@ pub struct LocalPathVolumeStatus {
     /// the volume over, and by an agent that brings a volume back from its directory.
     #[serde(default)]
     pub moves: u64,
-    /// The copy being made on the node the volume was sent to. Written by the agent of that node.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transfer: Option<Transfer>,
     /// What is known of the volume, each condition with the generation of the volume it was
     /// seen at. `Ready` is written by the agent of the node that holds the data, with `phase`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -305,33 +424,9 @@ pub enum TransferState {
     Copied,
     /// The last attempt failed; the agent tries again.
     Failed,
-}
-
-/// A copy of a volume on its way from the node that holds the data to the node the volume was
-/// sent to.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Transfer {
-    /// Node the data is copied from.
-    pub source: String,
-    /// Node that receives the copy.
-    pub target: String,
-    pub state: TransferState,
-    /// `metadata.generation` of the volume as the node read it before it went over the data for
-    /// the last time. Every change of where the volume has to be gives it a new generation: a
-    /// report about another one is about a copy made for a move that is no more.
-    #[serde(default)]
-    pub observed_generation: Option<i64>,
-    /// Bytes the copy occupies so far, when the pool accounts them.
-    #[serde(default)]
-    pub received_bytes: Option<u64>,
-    /// When the node started on this volume, RFC 3339.
-    #[serde(default, deserialize_with = "readable_time")]
-    #[schemars(schema_with = "time_schema")]
-    pub started_at: Option<Time>,
-    /// Why the copy is not being made, or why the last attempt failed.
-    #[serde(default)]
-    pub message: Option<String>,
+    /// A state a newer agent reports: nothing is decided on it.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
@@ -351,6 +446,10 @@ pub struct LocalPathNodeStatus {
     /// their LocalPathNodes say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_certificate: Option<String>,
+    /// What the agent can do: see the `CAPABILITY_` constants. A controller asks nothing of an
+    /// agent that has not said it can.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl LocalPathNodeStatus {
@@ -474,22 +573,6 @@ impl LocalPathVolume {
         ]);
         Some(serde_json::from_value(operations).expect("the operations are a JSON patch"))
     }
-
-    /// The copy the destination reports, when it is a copy of the data as it is now for the
-    /// node the volume is sent to now.
-    ///
-    /// The nodes alone do not tell: a volume sent to a node, called back and sent there again
-    /// still carries the report of the first time, and the data may have changed in between.
-    /// The generation does: it changes with every change of `spec`, and the volume is given to
-    /// a pod only where `spec.node` says.
-    pub fn transfer(&self) -> Option<&Transfer> {
-        let transfer = self.status.as_ref()?.transfer.as_ref()?;
-        let this_move = transfer.source == self.data_node()
-            && Some(transfer.target.as_str()) == self.destination()
-            && transfer.observed_generation.is_some()
-            && transfer.observed_generation == self.metadata.generation;
-        this_move.then_some(transfer)
-    }
 }
 
 /// The CustomResourceDefinitions of the driver in the API group of this process, as
@@ -497,7 +580,7 @@ impl LocalPathVolume {
 /// chart renders the ones in its `files/crds/` with the group of its values.
 pub fn crds() -> Vec<(String, String)> {
     let group = crate::api_group();
-    [volume_crd(group), node_crd(group)]
+    [volume_crd(group), node_crd(group), operation_crd(group)]
         .into_iter()
         .map(|crd| (format!("{}.yaml", crd.metadata.name.as_deref().unwrap_or_default()), render(crd)))
         .collect()
@@ -526,6 +609,24 @@ fn volume_crd(group: &str) -> CustomResourceDefinition {
 
 fn node_crd(group: &str) -> CustomResourceDefinition {
     in_group(compiled::LocalPathNode::crd(), group)
+}
+
+/// The definition of operations: their spec cannot be changed once written.
+fn operation_crd(group: &str) -> CustomResourceDefinition {
+    let mut crd = in_group(compiled::LocalCSIAgentOperation::crd(), group);
+    for version in &mut crd.spec.versions {
+        let schema = version.schema.as_mut().and_then(|s| s.open_api_v3_schema.as_mut());
+        let spec = schema.and_then(|s| s.properties.as_mut()).and_then(|p| p.get_mut("spec"));
+        if let Some(spec) = spec {
+            spec.x_kubernetes_validations =
+                Some(vec![k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::ValidationRule {
+                    rule: "self == oldSelf".into(),
+                    message: Some("the spec of an operation cannot be changed".into()),
+                    ..Default::default()
+                }]);
+        }
+    }
+    crd
 }
 
 #[cfg(test)]
@@ -561,14 +662,14 @@ mod tests {
         assert_eq!(written["reportedAt"], "2026-11-18T11:06:40Z");
         let read: LocalPathNodeStatus = serde_json::from_value(written).unwrap();
         assert_eq!(read, status);
-        // Null, as a merge patch of the controller leaves a field it has taken back.
-        let read: Transfer = serde_json::from_value(serde_json::json!({
-            "source": "a", "target": "b", "state": "Copying", "startedAt": null,
+        // Null, as a merge patch leaves a field that is taken back.
+        let read: LocalCSIAgentOperationStatus = serde_json::from_value(serde_json::json!({
+            "state": "Copying", "startedAt": null,
         }))
         .unwrap();
         assert_eq!(read.started_at, None);
-        let read: Transfer = serde_json::from_value(serde_json::json!({
-            "source": "a", "target": "b", "state": "Copying", "startedAt": "2026-11-18T11:06:40Z",
+        let read: LocalCSIAgentOperationStatus = serde_json::from_value(serde_json::json!({
+            "state": "Copying", "startedAt": "2026-11-18T11:06:40Z",
         }))
         .unwrap();
         assert_eq!(read.started_at, Some(time(1_795_000_000)));
@@ -650,30 +751,35 @@ mod tests {
             storage_class: None,
             claim: None,
         };
-        let report = |observed_generation| Transfer {
-            source: "a".into(),
-            target: "b".into(),
-            state: TransferState::Copied,
-            observed_generation,
-            received_bytes: None,
-            started_at: None,
-            message: None,
+        let asked = |volume_generation, source: &str, node: &str| {
+            let spec = LocalCSIAgentOperationSpec {
+                kind: OperationType::Sync,
+                node: node.into(),
+                client_ref: ClientRef {
+                    api_version: "v1alpha1".into(),
+                    kind: "LocalPathVolume".into(),
+                    namespace: None,
+                    name: "pv-1".into(),
+                    uid: "u".into(),
+                },
+                volume: "pv-1".into(),
+                volume_generation,
+                sync: Some(SyncSpec { source_node: source.into(), pool: "default".into() }),
+            };
+            LocalCSIAgentOperation::new("pv-1-sync", spec)
         };
         let mut volume = LocalPathVolume::new("pv-1", spec);
         volume.metadata.generation = Some(4);
-        let mut reported = |transfer: Transfer, generation: i64| {
+        let mut reported = |operation: LocalCSIAgentOperation, generation: i64| {
             volume.metadata.generation = Some(generation);
-            volume.status =
-                Some(LocalPathVolumeStatus { node: Some("a".into()), transfer: Some(transfer), ..Default::default() });
-            volume.transfer().is_some()
+            volume.status = Some(LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
+            operation.syncs(&volume)
         };
-        assert!(reported(report(Some(4)), 4));
+        assert!(reported(asked(4, "a", "b"), 4));
         // Sent to node b, called back and sent to node b again: the spec has changed twice.
-        assert!(!reported(report(Some(4)), 6));
-        // An agent that does not say what it has copied has copied nothing that counts.
-        assert!(!reported(report(None), 4));
-        assert!(!reported(Transfer { source: "c".into(), ..report(Some(4)) }, 4));
-        assert!(!reported(Transfer { target: "c".into(), ..report(Some(4)) }, 4));
+        assert!(!reported(asked(4, "a", "b"), 6));
+        assert!(!reported(asked(4, "c", "b"), 4));
+        assert!(!reported(asked(4, "a", "c"), 4));
     }
 
     #[test]
