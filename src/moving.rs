@@ -1,9 +1,10 @@
 //! The part of the agents in moving a volume to another node.
 //!
-//! The controller only says where a volume has to be (`spec.node`) and, once a complete copy is
-//! there, where it is (`status.node`). The agent of the node a volume was sent to fetches it into
-//! `incoming` and reports in `status.transfer`; the agent of the node that holds the data gives
-//! it out, to that node only and only while nothing uses the volume.
+//! The controller says where a volume has to be (`spec.node`), asks the agent of that node for
+//! the copy in a `LocalCSIAgentOperation`, and, once the copy is complete, says where the volume
+//! is (`status.node`). The agent of the node a volume was sent to fetches it into `incoming` and
+//! reports in the status of the operation; the agent of the node that holds the data gives it
+//! out, to that node only and only while nothing uses the volume.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,7 +20,9 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::api::{self, LocalPathNode, LocalPathVolume, Mobility, Passport, PoolState, TransferState};
+use crate::api::{
+    self, LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility, Passport, PoolState, TransferState,
+};
 use crate::backend::{Backend, Pools};
 use crate::config::Config;
 use crate::metrics::{AgentCounters, count};
@@ -196,6 +199,7 @@ struct Context {
     pools: Pools,
     volumes: Api<LocalPathVolume>,
     nodes: Api<LocalPathNode>,
+    operations: Api<LocalCSIAgentOperation>,
     identity: Arc<Identity>,
     counters: Arc<AgentCounters>,
     slots: Arc<Semaphore>,
@@ -224,7 +228,8 @@ impl Receiver {
             slots: Arc::new(Semaphore::new(config.transfer.concurrency)),
             rsh: std::env::current_exe()?,
             volumes: Api::all(client.clone()),
-            nodes: Api::all(client),
+            nodes: Api::all(client.clone()),
+            operations: Api::all(client),
             node,
             pools: Pools::new(&config),
             config,
@@ -243,11 +248,14 @@ impl Receiver {
     }
 
     /// Starts the copies this node is asked for, and stops the ones nobody waits for any more.
-    /// `volumes` is everything the agent knows of.
-    pub async fn sync(&mut self, volumes: &[Arc<LocalPathVolume>]) {
+    /// `volumes` and `operations` are everything the agent knows of: a volume sent here is
+    /// copied once the controller has asked this node for the copy.
+    pub async fn sync(&mut self, volumes: &[Arc<LocalPathVolume>], operations: &[Arc<LocalCSIAgentOperation>]) {
         let node = self.context.node.clone();
+        let sync = |volume: &LocalPathVolume| operations.iter().find(|operation| operation.syncs(volume)).cloned();
         let asked: HashMap<&str, (&LocalPathVolume, &str)> = volumes
             .iter()
+            .filter(|v| sync(v).is_some())
             .filter_map(|v| Some((v.metadata.name.as_deref()?, (v.as_ref(), wanted(v, &node)?))))
             .collect();
         let same = |name: &str, source: &str, uid: &Option<String>| {
@@ -294,7 +302,7 @@ impl Receiver {
                 continue;
             }
             let complete = arrived.contains(name);
-            let reported = volume.transfer().is_some_and(|t| t.state == TransferState::Copied);
+            let reported = sync(volume).is_some_and(|sync| sync.state() == Some(TransferState::Copied));
             if complete && (reported || self.copied.contains_key(name)) {
                 continue;
             }
@@ -426,17 +434,20 @@ async fn report(
     generation: Option<i64>,
     progress: Progress,
 ) -> Result<(), kube::Error> {
+    // The report goes to the operation that asked for the copy of this generation of the volume:
+    // a report about another one would be about a copy made for a move that is no more.
+    let Some(generation) = generation else { return Ok(()) };
+    let operation = LocalCSIAgentOperation::sync_name(&fetch.name, generation);
+    let completed = (progress.state == TransferState::Copied).then(|| api::time(unix_now()));
     // All the fields, also the empty ones: a merge patch keeps what it does not mention.
-    let patch = json!({"status": {"transfer": {
-        "source": fetch.source,
-        "target": context.node,
+    let patch = json!({"status": {
         "state": progress.state,
-        "observedGeneration": generation,
         "receivedBytes": progress.received_bytes,
         "startedAt": fetch.started,
+        "completedAt": completed,
         "message": progress.message,
-    }}});
-    let written = context.volumes.patch_status(&fetch.name, &PatchParams::default(), &Patch::Merge(&patch)).await;
+    }});
+    let written = context.operations.patch_status(&operation, &PatchParams::default(), &Patch::Merge(&patch)).await;
     written.map(|_| ())
 }
 

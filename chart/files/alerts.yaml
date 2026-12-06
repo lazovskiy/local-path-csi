@@ -137,7 +137,7 @@ groups:
           summary: Volume {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} is not getting from node {{ $labels.source }} to node {{ $labels.target }} ({{ $labels.state }}).
           description: >-
             A pod waits for the volume on {{ $labels.target }} and does not start. Failed: the copy
-            keeps failing; the reason is in the events of the claim and in status.transfer.message
-            of LocalPathVolume {{ $labels.persistentvolume }} - the node with the data is down, the
+            keeps failing; the reason is in the events of the claim and in status.message of the
+            LocalCSIAgentOperation of LocalPathVolume {{ $labels.persistentvolume }} - the node with the data is down, the
             volume is still mounted there, or the agents cannot reach each other on the transfer
             port. Pending: the agent on {{ $labels.target }} has not taken the volume up.

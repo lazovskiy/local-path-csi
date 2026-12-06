@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
@@ -20,7 +20,8 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::api::{
-    LocalPathNode, LocalPathNodeStatus, LocalPathVolume, Passport, Phase, PoolState, PoolStatus, TransferState,
+    CAPABILITY_OPERATIONS, LocalCSIAgentOperation, LocalPathNode, LocalPathNodeStatus, LocalPathVolume, Passport,
+    Phase, PoolState, PoolStatus,
 };
 use crate::backend::{Backend, Pools};
 use crate::config::{Config, Pool};
@@ -169,9 +170,9 @@ pub fn readiness(
     }
 }
 
-/// What of a volume the agents act on: where it has to be and where it is, whether it is being
-/// deleted, and how far its copy has come. What an agent reports of its own volumes - the
-/// phase, the applied size, the usage - is not among it.
+/// What of a volume the agents act on: where it has to be and where it is, and whether it is
+/// being deleted. What an agent reports of its own volumes - the phase, the applied size, the
+/// usage - is not among it, and neither is a copy: that is reported in its operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Concern {
     uid: Option<String>,
@@ -182,13 +183,11 @@ pub struct Concern {
     orphaned: bool,
     node: Option<String>,
     moves: u64,
-    transfer: Option<(String, String, TransferState, Option<i64>)>,
 }
 
 impl Concern {
     pub fn of(volume: &LocalPathVolume) -> Self {
         let status = volume.status.as_ref();
-        let transfer = status.and_then(|s| s.transfer.as_ref());
         Self {
             uid: volume.metadata.uid.clone(),
             generation: volume.metadata.generation,
@@ -196,8 +195,6 @@ impl Concern {
             orphaned: volume.brought_back(),
             node: status.and_then(|s| s.node.clone()),
             moves: volume.moves(),
-            // Not the bytes received so far: they change all the time a copy is made.
-            transfer: transfer.map(|t| (t.source.clone(), t.target.clone(), t.state, t.observed_generation)),
         }
     }
 }
@@ -373,6 +370,7 @@ async fn report_node(
                     .address
                     .as_ref()
                     .map(|_| transport.identity.certificate_pem().to_string()),
+                capabilities: vec![CAPABILITY_OPERATIONS.to_string()],
             };
             match report(&node, &nodes, &cluster_nodes, &status).await {
                 Ok(()) => {
@@ -431,6 +429,7 @@ fn report_patch(status: &LocalPathNodeStatus) -> serde_json::Value {
         "reportedAt": status.reported_at,
         "transferAddress": status.transfer_address,
         "transferCertificate": status.transfer_certificate,
+        "capabilities": status.capabilities,
     }})
 }
 
@@ -520,8 +519,35 @@ impl Agent {
                 }
             }
         });
-        // The writer lives in a task that never ends.
+        // The operations of this node: the controller asks for a copy there.
+        let (operations, operations_writer) = reflector::store();
+        tokio::spawn({
+            let api: Api<LocalCSIAgentOperation> = Api::all(self.client.clone());
+            let (changed, node) = (changed.clone(), self.node.clone());
+            async move {
+                let stream = watcher(api, watcher::Config::default()).default_backoff();
+                let mine = move |operation: &LocalCSIAgentOperation| operation.spec.node == node;
+                let stream = stream.try_filter(move |event| {
+                    std::future::ready(match event {
+                        watcher::Event::Apply(o) | watcher::Event::InitApply(o) | watcher::Event::Delete(o) => mine(o),
+                        watcher::Event::Init | watcher::Event::InitDone => true,
+                    })
+                });
+                let stream = reflector(operations_writer, stream);
+                let mut stream = std::pin::pin!(stream);
+                while let Some(event) = stream.next().await {
+                    match event {
+                        // A report of this agent changes the status only: not a reason for a pass.
+                        Ok(watcher::Event::Apply(o)) if o.status.is_some() => {}
+                        Ok(_) => changed.notify_one(),
+                        Err(e) => tracing::warn!(error = %e, "watch of LocalCSIAgentOperations failed, retrying"),
+                    }
+                }
+            }
+        });
+        // The writers live in tasks that never end.
         let _ = store.wait_until_ready().await;
+        let _ = operations.wait_until_ready().await;
         // On its own task: a long removal of a volume must not make the node look dead.
         tokio::spawn(report_node(
             self.node.clone(),
@@ -590,7 +616,7 @@ impl Agent {
                 }
             }
             if let Some(receiver) = receiver.as_mut() {
-                receiver.sync(&all).await;
+                receiver.sync(&all, &operations.state()).await;
             }
             let busy = |name: &str| receiver.as_ref().is_some_and(|r| r.busy(name));
             for (status, backend) in ready {
@@ -1030,7 +1056,6 @@ mod tests {
 
     #[test]
     fn agent_makes_a_pass_for_what_it_acts_on_and_not_for_reports_of_usage() {
-        use crate::api::Transfer;
         let mut seen = HashMap::new();
         let mut volume = volume(Some(Phase::Ready));
         (volume.metadata.uid, volume.metadata.generation) = (Some("one".into()), Some(1));
@@ -1053,23 +1078,8 @@ mod tests {
         // The spec has changed: a resize, or the volume is sent to another node.
         volume.metadata.generation = Some(2);
         assert!(news(&volume));
-        let report = |state, received_bytes| Transfer {
-            source: "a".into(),
-            target: "b".into(),
-            state,
-            observed_generation: Some(2),
-            received_bytes,
-            started_at: None,
-            message: None,
-        };
-        volume.status.as_mut().unwrap().transfer = Some(report(TransferState::Copying, Some(GIB)));
-        assert!(news(&volume), "a copy has started");
-        volume.status.as_mut().unwrap().transfer = Some(report(TransferState::Copying, Some(2 * GIB)));
-        assert!(!news(&volume), "the progress of a copy");
-        volume.status.as_mut().unwrap().transfer = Some(report(TransferState::Copied, Some(3 * GIB)));
-        assert!(news(&volume), "the copy is complete");
         let status = volume.status.as_mut().unwrap();
-        (status.node, status.moves, status.transfer) = (Some("b".into()), 1, None);
+        (status.node, status.moves) = (Some("b".into()), 1);
         assert!(news(&volume), "the volume is handed over");
         let volume = deleted(volume);
         assert!(news(&volume), "the volume is marked for deletion");
@@ -1151,6 +1161,7 @@ mod tests {
             reported_at: Some(api::time(1_795_000_000)),
             transfer_address: Some("10.0.0.7:9754".into()),
             transfer_certificate: Some("-----BEGIN CERTIFICATE-----".into()),
+            capabilities: vec![CAPABILITY_OPERATIONS.into()],
         };
         // Every field the status has is in the patch: one that is added and forgotten here
         // would be reported once and never taken back.
