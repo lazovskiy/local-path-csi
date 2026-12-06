@@ -280,6 +280,7 @@ async fn run(options: Options) -> Result<(), Error> {
                 }
             };
             let transport = Arc::new(Transport { address, identity, rsync: options.rsync.clone() });
+            let node_client = client.clone();
             let agent = Agent::new(client, node_name.clone(), config.clone(), counters.clone(), transport);
             tokio::spawn(agent.run());
             let render: Render = Arc::new({
@@ -299,7 +300,7 @@ async fn run(options: Options) -> Result<(), Error> {
             tokio::spawn(serve_metrics(options.metrics_address, render));
             let router = Server::builder()
                 .add_service(IdentityServer::new(IdentityService))
-                .add_service(NodeServer::new(NodeService::new(node_name, config)));
+                .add_service(NodeServer::new(NodeService::new(node_name, config).fenced(kube::Api::all(node_client))));
             Ok(serve(router, &options.endpoint).await?)
         }
         "crds" => {

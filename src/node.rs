@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
+use crate::api::LocalPathVolume;
 use crate::backend::Pools;
 use crate::config::Config;
 use crate::controller::{CONTEXT_POOL, check_access_type};
@@ -25,12 +26,41 @@ use crate::{blocking, mount, pool, topology_node, topology_storage};
 pub struct NodeService {
     node_name: String,
     pools: Pools,
+    /// Where the volumes are read from before one is published; `None` publishes whatever
+    /// volume the pool has, without asking where it belongs.
+    records: Option<kube::Api<LocalPathVolume>>,
 }
 
 impl NodeService {
     pub fn new(node_name: String, config: Arc<Config>) -> Self {
-        Self { node_name, pools: Pools::new(&config) }
+        Self { node_name, pools: Pools::new(&config), records: None }
     }
+
+    /// Publishes a volume only where the cluster says it is and has to be: see [`fence`].
+    pub fn fenced(self, records: kube::Api<LocalPathVolume>) -> Self {
+        Self { records: Some(records), ..self }
+    }
+}
+
+/// The pool of the volume `name` when this node, `node`, may give it to a pod: the data of the
+/// volume is here, and the volume is not sent to another node. `record` is the volume as the API
+/// server has it now.
+///
+/// The cache of the agent is not asked: a volume that has just been sent elsewhere must not be
+/// mounted here while its last copy is read, or the copy would miss what the pod writes. A pod
+/// that comes back to a node the volume has left does not start, whatever placed it there.
+pub fn fence<'a>(record: Option<&'a LocalPathVolume>, name: &str, node: &str) -> Result<&'a str, Status> {
+    let Some(volume) = record else {
+        return Err(Status::not_found(format!("volume {name} does not exist")));
+    };
+    let holder = volume.data_node();
+    if holder != node {
+        return Err(Status::failed_precondition(format!("volume {name} is on node {holder}, not on {node}")));
+    }
+    if let Some(destination) = volume.destination() {
+        return Err(Status::failed_precondition(format!("volume {name} is being moved to node {destination}")));
+    }
+    Ok(&volume.spec.pool)
 }
 
 fn internal(what: &str, path: &str, error: std::io::Error) -> Status {
@@ -102,8 +132,7 @@ fn statistics(pools: &Pools, request: &NodeGetVolumeStatsRequest) -> Result<pool
 }
 
 /// Makes the volume of `request` appear at its target path. Everything here waits for a disk.
-fn publish(pools: &Pools, node_name: &str, request: &NodePublishVolumeRequest) -> Result<(), Status> {
-    let pool_name = request.volume_context.get(CONTEXT_POOL).map(String::as_str).unwrap_or_default();
+fn publish(pools: &Pools, node_name: &str, pool_name: &str, request: &NodePublishVolumeRequest) -> Result<(), Status> {
     let volume = &request.volume_id;
     let pool = pools.get(pool_name).filter(|pool| pool.valid_name(volume));
     let source = pool.map(|pool| pool.source(volume)).transpose().map_err(|e| internal("look for", volume, e))?;
@@ -184,8 +213,18 @@ impl Node for NodeService {
         if let Some(capability) = &request.volume_capability {
             check_access_type(capability)?;
         }
+        let context = request.volume_context.get(CONTEXT_POOL).cloned().unwrap_or_default();
+        let pool = match &self.records {
+            None => context,
+            Some(records) => {
+                // An API server that cannot be asked gives no permission: the kubelet asks again.
+                let read = records.get_opt(&request.volume_id).await;
+                let record = read.map_err(|e| Status::unavailable(format!("Kubernetes API: {e}")))?;
+                fence(record.as_ref(), &request.volume_id, &self.node_name)?.to_string()
+            }
+        };
         let (pools, node_name) = (self.pools.clone(), self.node_name.clone());
-        blocking(move || publish(&pools, &node_name, &request)).await?;
+        blocking(move || publish(&pools, &node_name, &pool, &request)).await?;
         Ok(Response::new(NodePublishVolumeResponse {}))
     }
 
@@ -364,6 +403,37 @@ mod tests {
         let error = service().node_publish_volume(Request::new(request)).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument, "{}", error.message());
         assert!(error.message().contains("Block"), "{}", error.message());
+    }
+
+    /// A volume of pool `fast` whose data is on `holder` and that has to be on `node`.
+    fn record(holder: Option<&str>, node: &str) -> LocalPathVolume {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1alpha1", "kind": "LocalPathVolume",
+            "metadata": {"name": "pv-1"},
+            "spec": {"pool": "fast", "sizeBytes": 1, "mobility": "Floating", "node": node, "dirMode": "0777"},
+            "status": {"node": holder},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn volume_is_given_to_a_pod_only_where_its_data_is_and_stays() {
+        let allowed =
+            |record: &LocalPathVolume| fence(Some(record), "pv-1", "a").map(str::to_string).map_err(|e| e.to_string());
+        assert_eq!(allowed(&record(Some("a"), "a")), Ok("fast".to_string()), "the pool comes from the record");
+        // Created, and not handed over anywhere yet: the data is where the volume has to be.
+        assert_eq!(allowed(&record(None, "a")), Ok("fast".to_string()));
+
+        let refused = |record: Option<&LocalPathVolume>| fence(record, "pv-1", "a").unwrap_err();
+        let sent = refused(Some(&record(Some("a"), "b")));
+        assert_eq!(sent.code(), tonic::Code::FailedPrecondition);
+        assert!(sent.message().contains("moved to node b"), "{}", sent.message());
+        let gone = refused(Some(&record(Some("b"), "b")));
+        assert_eq!(gone.code(), tonic::Code::FailedPrecondition);
+        assert!(gone.message().contains("is on node b"), "{}", gone.message());
+        // On its way back here: the data is still on the other node.
+        assert_eq!(refused(Some(&record(Some("b"), "a"))).code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refused(None).code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
