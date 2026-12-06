@@ -44,6 +44,12 @@ A move happens during the attach of the volume, the same way as for network disk
    the volume returns to this node, the next copy starts from it, so only the changed files
    travel. A changed file is sent whole.
 
+Before it mounts a volume into a pod, the agent reads the `LocalPathVolume` from the API server.
+It refuses when the data of the volume is on another node or the volume is being moved, and when
+the API server cannot be reached; the kubelet then tries again. A pod on a node the volume is
+leaving does not get the volume until the move is cancelled, whatever placed the pod there. The
+pool of the volume is taken from the same record.
+
 The agent reads the generation of the `LocalPathVolume` before the first pass of an attempt. After
 the flush it reads the volume again. If the generation has changed, for example because the move
 was cancelled, the agent does not report the copy and goes over it again.
