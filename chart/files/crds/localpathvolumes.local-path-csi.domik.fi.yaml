@@ -239,59 +239,6 @@
                     "nullable": true,
                     "type": "string"
                   },
-                  "transfer": {
-                    "description": "The copy being made on the node the volume was sent to. Written by the agent of that node.",
-                    "nullable": true,
-                    "properties": {
-                      "message": {
-                        "description": "Why the copy is not being made, or why the last attempt failed.",
-                        "nullable": true,
-                        "type": "string"
-                      },
-                      "observedGeneration": {
-                        "description": "`metadata.generation` of the volume as the node read it before it went over the data for\nthe last time. Every change of where the volume has to be gives it a new generation: a\nreport about another one is about a copy made for a move that is no more.",
-                        "format": "int64",
-                        "nullable": true,
-                        "type": "integer"
-                      },
-                      "receivedBytes": {
-                        "description": "Bytes the copy occupies so far, when the pool accounts them.",
-                        "format": "uint64",
-                        "minimum": 0.0,
-                        "nullable": true,
-                        "type": "integer"
-                      },
-                      "source": {
-                        "description": "Node the data is copied from.",
-                        "type": "string"
-                      },
-                      "startedAt": {
-                        "description": "When the node started on this volume, RFC 3339.",
-                        "format": "date-time",
-                        "nullable": true,
-                        "type": "string"
-                      },
-                      "state": {
-                        "enum": [
-                          "Copying",
-                          "Queued",
-                          "Copied",
-                          "Failed"
-                        ],
-                        "type": "string"
-                      },
-                      "target": {
-                        "description": "Node that receives the copy.",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "source",
-                      "state",
-                      "target"
-                    ],
-                    "type": "object"
-                  },
                   "usedBytes": {
                     "format": "uint64",
                     "minimum": 0.0,

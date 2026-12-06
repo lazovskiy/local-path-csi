@@ -401,6 +401,8 @@ fingerprint() {
     find . -type f | sort | while read -r f; do stat -c "%s" "$f"; md5sum "$f"; done; }' | md5sum | cut -d" " -f1
 }
 lv() { jp "$1" localpathvolume "$2"; }
+# copy_of <pv> <jsonpath>: the operation that copies the volume as it is now; empty when none does.
+copy_of() { jp "$2" localcsiagentoperation "$1-sync-$(lv '{.metadata.generation}' "$1")"; }
 agent_of() { kubectl -n local-path-csi get pods -l app.kubernetes.io/component=agent --field-selector "spec.nodeName=$1" -o jsonpath='{.items[0].metadata.name}'; }
 claim_and_pod roam local-floating "$A"
 check "pod with a floating volume starts" kubectl wait pod/roam --for=condition=Ready --timeout=180s
@@ -418,7 +420,8 @@ claim_and_pod roam local-floating
 check "the webhook makes a new pod prefer the node that holds the data" \
   is = "In/$A" jp '{.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchFields[0].operator}/{.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchFields[0].values[0]}' pod roam
 check "so the pod comes back to that node" sh -c "kubectl wait pod/roam --for=condition=Ready --timeout=120s && test \"\$(kubectl get pod roam -o jsonpath='{.spec.nodeName}')\" = $A"
-check "and nothing travels" is = "$A/" lv '{.status.node}/{.status.transfer.state}' "$PV"
+check "and nothing travels" is = "$A" lv '{.status.node}' "$PV"
+check "and no copy is asked for" is = "" copy_of "$PV" '{.metadata.name}'
 check "the data is as it was left" is = "$BEFORE" fingerprint roam
 kubectl delete pod roam --wait=true >/dev/null
 
@@ -522,6 +525,14 @@ check "no such volume is there" gone localpathvolume pvc-of-a-stranger
 check "the volume is where it was" is = "$A/$A" lv '{.spec.node}/{.status.node}' "$PV"
 check "what belongs to its node, an agent writes" \
   answers '"kind": *"LocalPathVolume"' "$A" "localpathvolumes/$PV/status" "{\"status\":{\"reportedBy\":\"$A\"}}"
+# The copy the volume took to node B and back: an operation of each of the two nodes.
+OP_B="$(kubectl get localcsiagentoperations -l "$API_GROUP/volume=$PV" -o jsonpath="{.items[?(@.spec.node==\"$B\")].metadata.name}" | cut -d' ' -f1)"
+OP_B_STATE="$(jp '{.status.state}' localcsiagentoperation "$OP_B")"
+check "it cannot report the copy of another node" \
+  answers "writes only the status of the operations of its own node" "$A" "localcsiagentoperations/$OP_B/status" '{"status":{"state":"Failed"}}'
+check "nor change what its own node is asked for: that is for the controller" \
+  answers "forbidden" "$B" "localcsiagentoperations/$OP_B" "{\"spec\":{\"node\":\"$A\"}}"
+check "the operation is as it was" is = "$B/$OP_B_STATE" jp '{.spec.node}/{.status.state}' localcsiagentoperation "$OP_B"
 
 echo "== API server"
 check "it refuses a write based on an outdated view of a volume: the controller relies on that" \
@@ -563,10 +574,10 @@ kubectl wait pod/heavy --for=condition=Ready --timeout=180s >/dev/null
 pod_sh heavy 'umask 002 && dd if=/dev/urandom of=/data/blob bs=1M count=250 2>/dev/null'
 HEAVY="$(fingerprint heavy)"; HEAVY_PV="$(jp '{.spec.volumeName}' pvc heavy)"
 # shellcheck disable=SC2283 # "is" is a function, and "=" is its first argument, not an assignment.
-copying() { is = "Copying/$1" lv '{.status.transfer.state}/{.status.transfer.target}' "$HEAVY_PV"; }
+copying() { is = "Copying/$1" copy_of "$HEAVY_PV" '{.status.state}/{.spec.node}'; }
 kubectl delete pod heavy --wait=true >/dev/null
 claim_and_pod heavy local-floating "$B" 400Mi
-check "a copy in progress is reported in the LocalPathVolume" eventually 90 copying "$B"
+check "a copy in progress is reported in its operation" eventually 90 copying "$B"
 kubectl delete pod heavy --wait=true >/dev/null
 check "when the pod is gone the move is cancelled: the volume stays" eventually 90 is = "$A/$A/" lv '{.spec.node}/{.status.node}/{.status.attachedNode}' "$HEAVY_PV"
 check "the unfinished copy is removed" eventually 90 node_sh "$B" "test ! -e /mnt/local-path-csi/incoming/$HEAVY_PV"
@@ -613,7 +624,7 @@ kubectl delete pod heavy roam --wait=true >/dev/null
 claim_and_pod heavy local-floating "$B" 400Mi
 claim_and_pod roam local-floating "$B"
 check "a node receives one volume at a time, the other waits for its turn" \
-  eventually 90 sh -c "kubectl get localpathvolumes -o jsonpath='{.items[*].status.transfer.state}' | grep -q Queued"
+  eventually 90 sh -c "kubectl get localcsiagentoperations -o jsonpath='{.items[*].status.state}' | grep -q Queued"
 check "both arrive" kubectl wait pod/heavy pod/roam --for=condition=Ready --timeout=400s
 check "the first whole" is = "$HEAVY" fingerprint heavy
 check "the second whole" is = "$CHANGED" fingerprint roam
@@ -665,7 +676,8 @@ claim_and_pod stay local
 # The wording of the scheduler differs between Kubernetes versions; it always names the node affinity of the volume.
 check "a pod of a pinned volume waits for the node of the volume" eventually 90 sh -c "kubectl get pod stay -o jsonpath='{.status.conditions[?(@.type==\"PodScheduled\")].reason} {.status.conditions[?(@.type==\"PodScheduled\")].message}' | grep -q 'Unschedulable .*node affinity'"
 check "the webhook has nothing to add to it" is = "" jp '{.spec.affinity}' pod stay
-check "and nothing is copied anywhere" is = "$A/$A/" lv '{.spec.node}/{.status.node}/{.status.transfer.state}' "$STAY_PV"
+check "and nothing is copied anywhere" is = "$A/$A" lv '{.spec.node}/{.status.node}' "$STAY_PV"
+check "nor asked to be" is = "" copy_of "$STAY_PV" '{.metadata.name}'
 kubectl uncordon "$A" >/dev/null
 check "when the node opens the pod starts there" kubectl wait pod/stay --for=condition=Ready --timeout=180s
 kubectl delete pod stay --wait=true >/dev/null; kubectl delete pvc stay --wait=true >/dev/null

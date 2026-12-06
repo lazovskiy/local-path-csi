@@ -64,6 +64,8 @@ struct Names {
     finalizer: String,
     restore_label: String,
     restore_approval: String,
+    volume_label: String,
+    client_label: String,
 }
 
 impl Names {
@@ -80,6 +82,8 @@ impl Names {
             finalizer: format!("{api_group}/data"),
             restore_label: format!("{api_group}/restore-pv"),
             restore_approval: format!("{api_group}/restore-approved"),
+            volume_label: format!("{api_group}/volume"),
+            client_label: format!("{api_group}/client"),
         })
     }
 }
@@ -142,6 +146,16 @@ pub fn finalizer() -> &'static str {
 /// approved the volume.
 pub fn restore_label() -> &'static str {
     &names().restore_label
+}
+
+/// Label of an operation: the volume it is about.
+pub fn volume_label() -> &'static str {
+    &names().volume_label
+}
+
+/// Label of an operation: the uid of the object it is done for.
+pub fn client_label() -> &'static str {
+    &names().client_label
 }
 
 /// Annotation of such a LocalPathVolume, with the value `true`: an administrator agrees that the

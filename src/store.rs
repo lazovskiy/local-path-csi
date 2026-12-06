@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::api::{LocalPathNode, LocalPathVolume, LocalPathVolumeSpec};
+use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, LocalPathVolumeSpec};
 use crate::sightings::Sightings;
 
 /// Why the store could not do what it was asked. What whoever asked is to do about it differs
@@ -128,10 +128,24 @@ pub trait Cluster: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
 }
 
-/// All of the above: what the CSI controller works with.
-pub trait Store: Inventory + Volumes + Cluster {}
+/// The work the controller gives the agents.
+pub trait Operations: Send + Sync + 'static {
+    /// Every operation there is.
+    fn operations(&self) -> impl Future<Output = Result<Vec<LocalCSIAgentOperation>, StoreError>> + Send;
+    /// Creates the operation. One of its name that is there already counts as created: the
+    /// name says what it is for. Returns when what is read next shows it.
+    fn create_operation(
+        &self,
+        operation: &LocalCSIAgentOperation,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Deletes the operation; one that is not there is deleted already.
+    fn delete_operation(&self, name: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
 
-impl<T: Inventory + Volumes + Cluster> Store for T {}
+/// All of the above: what the CSI controller works with.
+pub trait Store: Inventory + Volumes + Cluster + Operations {}
+
+impl<T: Inventory + Volumes + Cluster + Operations> Store for T {}
 
 /// Whether `pod` is alive and mounts the claim `claim` of its namespace.
 pub fn pod_waits_for(pod: &k8s_openapi::api::core::v1::Pod, claim: &str) -> bool {
@@ -156,6 +170,7 @@ pub struct Caches {
     pub nodes: reflector::Store<LocalPathNode>,
     /// The attachments of this driver only.
     pub attachments: reflector::Store<VolumeAttachment>,
+    pub operations: reflector::Store<LocalCSIAgentOperation>,
     /// When the agents of the nodes were seen to report.
     sightings: Arc<Sightings>,
 }
@@ -165,6 +180,7 @@ pub struct Feeds {
     pub volumes: Writer<LocalPathVolume>,
     pub nodes: Writer<LocalPathNode>,
     pub attachments: Writer<VolumeAttachment>,
+    pub operations: Writer<LocalCSIAgentOperation>,
     /// Told of every node before the node is put into the cache.
     pub sightings: Arc<Sightings>,
 }
@@ -173,10 +189,16 @@ pub fn caches() -> (Caches, Feeds) {
     let (volumes, volume_feed) = reflector::store();
     let (nodes, node_feed) = reflector::store();
     let (attachments, attachment_feed) = reflector::store();
+    let (operations, operation_feed) = reflector::store();
     let sightings = Arc::new(Sightings::default());
-    let feeds =
-        Feeds { volumes: volume_feed, nodes: node_feed, attachments: attachment_feed, sightings: sightings.clone() };
-    (Caches { volumes, nodes, attachments, sightings }, feeds)
+    let feeds = Feeds {
+        volumes: volume_feed,
+        nodes: node_feed,
+        attachments: attachment_feed,
+        operations: operation_feed,
+        sightings: sightings.clone(),
+    };
+    (Caches { volumes, nodes, attachments, operations, sightings }, feeds)
 }
 
 /// Watches the objects of `api` into the cache behind `feed`, until the process is stopped.
@@ -274,10 +296,13 @@ impl KubeStore {
         // Every driver of the cluster has its attachments among them.
         let own = |attachment: &VolumeAttachment| attachment.spec.attacher == crate::driver_name();
         follow(Api::<VolumeAttachment>::all(client.clone()), feeds.attachments, "VolumeAttachments", own, |_| {});
+        let operations = Api::<LocalCSIAgentOperation>::all(client.clone());
+        follow(operations, feeds.operations, "LocalCSIAgentOperations", |_| true, |_| {});
         // The feeds live in tasks that never end.
         let _ = caches.volumes.wait_until_ready().await;
         let _ = caches.nodes.wait_until_ready().await;
         let _ = caches.attachments.wait_until_ready().await;
+        let _ = caches.operations.wait_until_ready().await;
         Self::new(client, caches)
     }
 
@@ -415,6 +440,39 @@ impl Inventory for KubeStore {
     }
 }
 
+impl Operations for KubeStore {
+    async fn operations(&self) -> Result<Vec<LocalCSIAgentOperation>, StoreError> {
+        Ok(self.caches.operations.state().iter().map(|operation| operation.as_ref().clone()).collect())
+    }
+
+    async fn create_operation(&self, operation: &LocalCSIAgentOperation) -> Result<(), StoreError> {
+        let name = operation.metadata.name.as_deref().ok_or(StoreError::Unnamed)?;
+        let api = Api::<LocalCSIAgentOperation>::all(self.client.clone());
+        match api.create(&PostParams::default(), operation).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(response)) if response.code == 409 => {}
+            Err(e) => return Err(e.into()),
+        }
+        let deadline = Instant::now() + self.shown_within;
+        while self.caches.operations.get(&ObjectRef::new(name)).is_none() {
+            if Instant::now() >= deadline {
+                return Err(StoreError::NotShown { volume: name.to_string(), waited: self.shown_within });
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
+    async fn delete_operation(&self, name: &str) -> Result<(), StoreError> {
+        let api = Api::<LocalCSIAgentOperation>::all(self.client.clone());
+        match api.delete(name, &DeleteParams::default()).await {
+            Ok(_) => Ok(()),
+            Err(e) if not_found(&e) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 impl Volumes for KubeStore {
     async fn create_volume(&self, name: &str, spec: LocalPathVolumeSpec) -> Result<(), StoreError> {
         let mut volume = LocalPathVolume::new(name, spec);
@@ -458,6 +516,7 @@ impl Volumes for KubeStore {
 
     async fn commit_move(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
         // What the agent of the former node reported does not describe the copy on the new one.
+        // `transfer` is where agents of earlier versions reported a copy.
         let status = json!({
             "node": node, "moves": volume.moves() + 1, "transfer": null,
             "phase": "Pending", "capacityBytes": null, "usedBytes": null, "message": null, "reportedBy": null,
@@ -596,7 +655,8 @@ pub mod memory {
 
     use super::*;
     use crate::api::{
-        LocalPathNodeStatus, LocalPathVolumeStatus, Phase, PoolState, PoolStatus, Transfer, TransferState,
+        CAPABILITY_OPERATIONS, LocalCSIAgentOperationStatus, LocalPathNodeStatus, LocalPathVolumeStatus, Phase,
+        PoolState, PoolStatus, TransferState,
     };
 
     /// A refusal as the API server words one.
@@ -617,6 +677,7 @@ pub mod memory {
         pub bound: Mutex<BTreeMap<(String, String), String>>,
         /// Attachments the cluster has given up on, as (volume, node).
         pub unwanted: Mutex<BTreeSet<(String, String)>>,
+        pub operations: Mutex<BTreeMap<String, LocalCSIAgentOperation>>,
         /// Counts the changes: every one gives the volume a new resource version.
         pub version: Mutex<u64>,
         /// What somebody else does between a read of a call and the write that follows it: run
@@ -642,6 +703,7 @@ pub mod memory {
             let entry = nodes.entry(node.to_string()).or_insert_with(|| LocalPathNode::new(node, Default::default()));
             let status = entry.status.get_or_insert_with(LocalPathNodeStatus::default);
             status.reported_at = Some(crate::api::time(crate::unix_now()));
+            status.capabilities = vec![CAPABILITY_OPERATIONS.to_string()];
             status.pools.push(PoolStatus {
                 name: pool.to_string(),
                 path: format!("/mnt/{pool}"),
@@ -700,20 +762,10 @@ pub mod memory {
             }
             if self.agent {
                 let (size, holder) = (volume.spec.size_bytes, volume.data_node().to_string());
-                let transfer = volume.destination().map(|target| Transfer {
-                    source: holder.clone(),
-                    target: target.to_string(),
-                    state: TransferState::Copied,
-                    observed_generation: volume.metadata.generation,
-                    received_bytes: None,
-                    started_at: None,
-                    message: None,
-                });
                 let status = volume.status.get_or_insert_with(LocalPathVolumeStatus::default);
                 status.phase = Some(Phase::Ready);
                 status.capacity_bytes = Some(size);
                 status.reported_by = Some(holder);
-                status.transfer = transfer;
             }
             self.stamp(volume);
             Ok(())
@@ -741,24 +793,16 @@ pub mod memory {
             self.update_held(&mut volumes, name, change).map(|()| true)
         }
 
-        /// What the agent of the node a volume is sent to reports about its copy.
+        /// What the agent of the node a volume is sent to reports about its copy, in the
+        /// operation that asks for the copy of the volume as it is now.
         pub fn report_transfer(&self, name: &str, state: TransferState, message: Option<&str>) {
-            let mut volumes = self.volumes.lock().unwrap();
-            let volume = volumes.get_mut(name).expect("the volume");
-            let (source, target) = (volume.data_node().to_string(), volume.spec.node.clone());
+            let volume = self.get(name).expect("the volume");
+            let asked = crate::controller::sync_operation(&volume).expect("the volume is on its way");
+            let mut operations = self.operations.lock().unwrap();
+            let key = asked.metadata.name.clone().unwrap_or_default();
+            let operation = operations.entry(key).or_insert(asked);
             let message = message.map(str::to_string);
-            let observed_generation = volume.metadata.generation;
-            let transfer = Transfer {
-                source,
-                target,
-                state,
-                observed_generation,
-                received_bytes: None,
-                started_at: None,
-                message,
-            };
-            volume.status.get_or_insert_with(LocalPathVolumeStatus::default).transfer = Some(transfer);
-            self.stamp(volume);
+            operation.status = Some(LocalCSIAgentOperationStatus { state: Some(state), message, ..Default::default() });
         }
 
         /// What an agent of today writes with the phase: the condition `Ready`, about the
@@ -919,6 +963,32 @@ pub mod memory {
             self.interfere();
             let node = Some(node.to_string());
             self.update_unchanged(volume, |v| v.status.get_or_insert_with(LocalPathVolumeStatus::default).node = node)
+        }
+    }
+
+    impl Operations for MemoryStore {
+        async fn operations(&self) -> Result<Vec<LocalCSIAgentOperation>, StoreError> {
+            round_trip().await;
+            Ok(self.operations.lock().unwrap().values().cloned().collect())
+        }
+
+        async fn create_operation(&self, operation: &LocalCSIAgentOperation) -> Result<(), StoreError> {
+            round_trip().await;
+            let mut operation = operation.clone();
+            if self.agent {
+                // The agent of the node copies at once.
+                let state = Some(TransferState::Copied);
+                operation.status = Some(LocalCSIAgentOperationStatus { state, ..Default::default() });
+            }
+            let name = operation.metadata.name.clone().ok_or(StoreError::Unnamed)?;
+            self.operations.lock().unwrap().entry(name).or_insert(operation);
+            Ok(())
+        }
+
+        async fn delete_operation(&self, name: &str) -> Result<(), StoreError> {
+            round_trip().await;
+            self.operations.lock().unwrap().remove(name);
+            Ok(())
         }
     }
 

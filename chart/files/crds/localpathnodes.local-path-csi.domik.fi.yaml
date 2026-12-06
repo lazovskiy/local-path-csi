@@ -54,6 +54,13 @@
               "status": {
                 "nullable": true,
                 "properties": {
+                  "capabilities": {
+                    "description": "What the agent can do: see the `CAPABILITY_` constants. A controller asks nothing of an\nagent that has not said it can.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
                   "pools": {
                     "default": [],
                     "items": {

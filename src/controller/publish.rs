@@ -6,7 +6,7 @@ use tonic::Status;
 
 use super::ControllerService;
 use super::provision::ready;
-use super::relocation::{copied, progress};
+use super::relocation::{copied, outdated, progress};
 use crate::api::{LocalPathVolume, Mobility, Phase};
 use crate::events::Notice;
 use crate::store::Store;
@@ -148,12 +148,17 @@ impl<S: Store> ControllerService<S> {
                     self.tell(&volume, node, &Notice::normal("VolumeMoved", &note)).await;
                     return Ok(());
                 }
-            } else if copied(&volume) {
-                // A lost race with another change only means another look at the volume.
-                self.hand_over(&volume, node).await?;
-                continue;
             } else {
-                let notice = progress(&volume, node);
+                let sync = self.request_sync(&volume).await?;
+                if copied(sync.as_ref()) {
+                    // A lost race with another change only means another look at the volume.
+                    self.hand_over(&volume, node).await?;
+                    continue;
+                }
+                let notice = match &sync {
+                    Some(_) => progress(&volume, node, sync.as_ref()),
+                    None => outdated(node),
+                };
                 let news = notice.is_warning() && told_failure.as_ref() != Some(&notice.note);
                 if news || Instant::now() >= next_note {
                     self.tell(&volume, node, &notice).await;

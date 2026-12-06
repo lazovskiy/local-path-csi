@@ -28,6 +28,10 @@ rules:
   - apiGroups: [{{ .Values.apiGroup }}]
     resources: [localpathnodes]
     verbs: [get, list, watch]
+  # The work it gives the agents, and the record of it.
+  - apiGroups: [{{ .Values.apiGroup }}]
+    resources: [localcsiagentoperations]
+    verbs: [get, list, watch, create, delete]
   # Events on volumes, claims, pods and nodes.
   - apiGroups: [events.k8s.io]
     resources: [events]
@@ -147,6 +151,13 @@ rules:
   - apiGroups: [{{ .Values.apiGroup }}]
     resources: [localpathnodes]
     verbs: [get, list, watch, create, patch]
+  # The work the controller gives the node; the agent reports in the status of it.
+  - apiGroups: [{{ .Values.apiGroup }}]
+    resources: [localcsiagentoperations]
+    verbs: [get, list, watch]
+  - apiGroups: [{{ .Values.apiGroup }}]
+    resources: [localcsiagentoperations/status]
+    verbs: [patch]
   - apiGroups: [{{ .Values.apiGroup }}]
     resources: [localpathnodes/status]
     verbs: [patch]

@@ -19,7 +19,8 @@ mentioned here, see the [chart README](../chart/README.md#values).
 - The pod shows `ContainerCreating`. Every two minutes the kubelet reports "timed out waiting for
   external-attacher". This is expected.
 - Progress is reported in the `VolumeMoving` events of the pod, its claim and the
-  `LocalPathVolume`, and in `status.transfer` of the `LocalPathVolume`.
+  `LocalPathVolume`, and in the status of the `LocalCSIAgentOperation` that asks for the copy:
+  `kubectl get localcsiagentoperations -l local-path-csi.domik.fi/volume=<pv>`.
 - If you delete the pod, or it is scheduled elsewhere during the move, the move is cancelled. The
   volume stays where it was, and the unfinished copy is removed.
 - If the node that holds the data is down, a pod on another node waits. No data is lost, and
@@ -32,11 +33,13 @@ A move happens during the attach of the volume, the same way as for network disk
 
 1. The old pod is gone, and its node has released the volume.
 2. The scheduler picks a new node for the pod.
-3. The controller sends the volume to the new node: it sets `spec.node` of the `LocalPathVolume`.
+3. The controller sends the volume to the new node: it sets `spec.node` of the `LocalPathVolume`,
+   and asks the agent there for the copy with a `LocalCSIAgentOperation` of type `Sync`. An agent
+   of an older version is not asked: the volume waits until it is upgraded.
 4. The agent of the new node copies the data into `incoming/` with rsync. The copy keeps numeric
    owners, hard links, ACLs, extended attributes and sparse files.
 5. The agent repeats rsync passes until a pass finds nothing left to transfer. Then it flushes the
-   filesystem and reports the copy complete. If five passes in a row each find something new, the
+   filesystem and reports the copy complete in the operation. If five passes in a row each find something new, the
    data keeps changing: the attempt fails and is retried after 15 seconds.
 6. The controller hands the volume over: it sets `status.node`.
 7. The agent turns the copy into the volume and sets its limit. The pod starts.

@@ -34,13 +34,22 @@ fn configured_names_are_the_ones_the_process_uses() {
     assert_eq!(local_path_csi::api_group(), "example.com");
     assert_eq!(local_path_csi::finalizer(), "example.com/data");
     assert_eq!(local_path_csi::restore_label(), "example.com/restore-pv");
+    assert_eq!(local_path_csi::volume_label(), "example.com/volume");
+    assert_eq!(local_path_csi::client_label(), "example.com/client");
     assert_eq!(local_path_csi::driver_name(), "path.csi.example.com");
     assert_eq!(local_path_csi::topology_node(), "path.csi.example.com/node");
     assert_eq!(local_path_csi::topology_storage(), "path.csi.example.com/storage");
 
     // The definitions follow the group.
     let files: Vec<String> = local_path_csi::api::crds().into_iter().map(|(file, _)| file).collect();
-    assert_eq!(files, ["localpathvolumes.example.com.yaml", "localpathnodes.example.com.yaml"]);
+    assert_eq!(
+        files,
+        [
+            "localpathvolumes.example.com.yaml",
+            "localpathnodes.example.com.yaml",
+            "localcsiagentoperations.example.com.yaml"
+        ]
+    );
 
     // The names of a running process do not change.
     assert!(local_path_csi::configure("other.example.com", "path.csi.example.com").is_err());
