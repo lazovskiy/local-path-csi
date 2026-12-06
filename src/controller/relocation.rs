@@ -49,7 +49,12 @@ pub(crate) fn sync_operation(volume: &LocalPathVolume) -> Option<LocalCSIAgentOp
         client_ref,
         volume: name.clone(),
         volume_generation: generation,
-        sync: Some(SyncSpec { source_node: volume.data_node().to_string(), pool: volume.spec.pool.clone() }),
+        sync: Some(SyncSpec {
+            source_node: volume.data_node().to_string(),
+            pool: volume.spec.pool.clone(),
+            verify: None,
+        }),
+        copy: None,
     };
     let mut operation = LocalCSIAgentOperation::new(&LocalCSIAgentOperation::sync_name(&name, generation), spec);
     operation.metadata.labels = Some(
@@ -69,10 +74,23 @@ pub(crate) fn sync_operation(volume: &LocalPathVolume) -> Option<LocalCSIAgentOp
     Some(operation)
 }
 
-/// Whether `operation` is kept no more: it copies nothing any volume is on its way for, and it
-/// is older than [`KEEP_OPERATIONS`].
-fn expired(operation: &LocalCSIAgentOperation, volumes: &[LocalPathVolume], unix_now: u64) -> bool {
+/// Whether `operation` is kept no more: it copies nothing any volume is on its way for, its
+/// chain is closed, and it is older than [`KEEP_OPERATIONS`]. An open chain is kept whatever its
+/// age while its volume exists: it is what reserves the room of a volume on its way.
+fn expired(
+    operation: &LocalCSIAgentOperation,
+    volumes: &[LocalPathVolume],
+    operations: &[LocalCSIAgentOperation],
+    unix_now: u64,
+) -> bool {
     if volumes.iter().any(|volume| operation.syncs(volume)) {
+        return false;
+    }
+    let reserving = |other: &LocalCSIAgentOperation| {
+        other.spec.kind == OperationType::Copy && other.same_chain(operation) && other.chain_open(operations)
+    };
+    let exists = volumes.iter().any(|volume| volume.metadata.name.as_deref() == Some(operation.spec.volume.as_str()));
+    if exists && operations.iter().any(reserving) {
         return false;
     }
     let created = operation.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second());
@@ -115,7 +133,9 @@ pub(super) fn progress(volume: &LocalPathVolume, node: &str, sync: Option<&Local
     };
     let detail = transfer.message.as_deref().unwrap_or_default();
     match state {
-        TransferState::Unknown => moving(format!("node {node} reports a state this controller does not know")),
+        TransferState::Unknown | TransferState::Completed => {
+            moving(format!("node {node} reports a state this controller does not know"))
+        }
         TransferState::Queued => moving(format!("waiting for its turn: {detail}")),
         TransferState::Failed => Notice::warning("VolumeMoveFailed", format!("{detail}; node {node} tries again")),
         TransferState::Copied => moving(format!("the copy on node {node} is complete")),
@@ -203,8 +223,9 @@ impl<S: Store> ControllerService<S> {
     async fn forget_old_operations(&self) -> Result<(), Status> {
         let volumes = self.store.volumes().await?;
         let now = crate::unix_now();
-        for operation in self.store.operations().await? {
-            if expired(&operation, &volumes, now) {
+        let operations = self.store.operations().await?;
+        for operation in &operations {
+            if expired(operation, &volumes, &operations, now) {
                 let name = operation.metadata.name.as_deref().unwrap_or_default();
                 self.store.delete_operation(name).await?;
                 tracing::info!(operation = %name, "an old operation is removed");
@@ -251,5 +272,43 @@ impl<S: Store> ControllerService<S> {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::testing::{operation, reported};
+
+    fn volume(name: &str) -> LocalPathVolume {
+        let spec = serde_json::json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"});
+        LocalPathVolume::new(name, serde_json::from_value(spec).unwrap())
+    }
+
+    /// `operation`, created at the Unix epoch.
+    fn old(mut operation: LocalCSIAgentOperation) -> LocalCSIAgentOperation {
+        operation.metadata.creation_timestamp = Some(crate::api::time(0));
+        operation
+    }
+
+    #[test]
+    fn open_chain_is_kept_however_old_while_its_volume_exists() {
+        let now = KEEP_OPERATIONS.as_secs() + 1;
+        let copy = old(operation("c", OperationType::Copy, "b", "m-1", "pv-1", 1, "a"));
+        let complete = reported(copy.clone(), TransferState::Copied, Some(0));
+        let cancel = old(operation("x", OperationType::Cancel, "b", "m-1", "pv-1", 1, ""));
+        let volumes = [volume("pv-1")];
+
+        let open = [complete.clone(), cancel.clone()];
+        assert!(!expired(&complete, &volumes, &open, now));
+        assert!(!expired(&cancel, &volumes, &open, now), "the cancel that is not done belongs to it");
+
+        let done = reported(cancel, TransferState::Completed, Some(0));
+        let closed = [complete.clone(), done.clone()];
+        assert!(expired(&complete, &volumes, &closed, now));
+        assert!(expired(&done, &volumes, &closed, now));
+        assert!(!expired(&complete, &volumes, &closed, KEEP_OPERATIONS.as_secs() - 1), "a closed one is kept a while");
+
+        assert!(expired(&complete, &[], &open, now), "the volume is gone");
     }
 }

@@ -93,6 +93,9 @@ struct Request {
     /// The ways of compression the receiving agent can unpack.
     #[serde(default)]
     compression: Vec<String>,
+    /// The LocalCSIAgentOperation the copy is made for. An agent before operations names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -124,11 +127,11 @@ async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -
 }
 
 /// The short options a receiver of this driver sends to the far side: what `-aHAXS --whole-file`
-/// of [`fetch_options`] come to there. None of them takes a value, and none of them makes the
-/// sender read anything but the directory it is given. Not among them, and never to be:
+/// and `--checksum` of [`fetch_options`] come to there. None of them takes a value, and none of
+/// them makes the sender read anything but the directory it is given. Not among them, and never to be:
 /// `s` (the sender would read its real arguments, the path included, from the connection),
 /// `L`, `k` and `K` (it would follow symbolic links out of the volume).
-pub const SENDER_FLAGS: &str = "lWHogDtpAXrS";
+pub const SENDER_FLAGS: &str = "lWHogDtpAXrcS";
 
 /// Whether `option` is a cluster of short options a volume is fetched with. `e` takes the rest
 /// of the cluster as its value: the capabilities of the receiver, which are not options.
@@ -198,6 +201,20 @@ pub trait Gate: Send + Sync + 'static {
         certificate: &[u8],
         volume: &str,
     ) -> impl Future<Output = Result<PathBuf, Self::Refusal>> + Send;
+
+    /// The same for a copy `node` makes for `operation`, a LocalCSIAgentOperation: what is given
+    /// out may depend on what the operation asks for. Goes by [`Gate::admit`] unless a gate knows
+    /// better.
+    fn admit_operation(
+        &self,
+        node: &str,
+        certificate: &[u8],
+        volume: &str,
+        operation: &str,
+    ) -> impl Future<Output = Result<PathBuf, Self::Refusal>> + Send {
+        let _ = operation;
+        self.admit(node, certificate, volume)
+    }
 }
 
 /// Serves volumes to the agents of other nodes, until the process is stopped. `zstd_level` is
@@ -250,7 +267,11 @@ async fn give_out<G: Gate>(
     let certificate = certificate.ok_or("the peer presented no certificate")?;
 
     // A refusal crosses the wire as a text, whatever it was here.
-    let admitted = match gate.admit(&request.node, &certificate, &request.volume).await {
+    let decided = match request.operation.as_deref() {
+        Some(operation) => gate.admit_operation(&request.node, &certificate, &request.volume, operation).await,
+        None => gate.admit(&request.node, &certificate, &request.volume).await,
+    };
+    let admitted = match decided {
         Ok(directory) => sender_command(&request.args, &directory).map_err(|bad| bad.to_string()),
         Err(refusal) => Err(refusal.to_string()),
     };
@@ -438,6 +459,7 @@ async fn bridge(
     source: Source,
     node: String,
     volume: String,
+    operation: Option<String>,
     traffic: Arc<Traffic>,
 ) -> Result<(), PullError> {
     let (mut local, _) = listener.accept().await.map_err(PullError::NoTransport)?;
@@ -457,7 +479,7 @@ async fn bridge(
             .connect(name, stream)
             .await
             .map_err(|source| PullError::Stranger { address: at(), source })?;
-        let request = Request { node, volume: volume.clone(), args, compression: vec![ZSTD.to_string()] };
+        let request = Request { node, volume: volume.clone(), args, compression: vec![ZSTD.to_string()], operation };
         let exchange = |source| PullError::Exchange { address: at(), source };
         write_frame(&mut stream, &request).await.map_err(exchange)?;
         let reply: Reply = read_frame(&mut stream).await.map_err(exchange)?;
@@ -497,6 +519,11 @@ async fn bridge(
 /// The options the receiving rsync is run with. What it asks of the far side for them is what
 /// [`sender_command`] lets through, and nothing else.
 pub fn fetch_options(bwlimit_kib: u64) -> Vec<String> {
+    checking_options(bwlimit_kib, false)
+}
+
+/// [`fetch_options`], with `--checksum` when `checksum`: files are told apart by their contents.
+pub fn checking_options(bwlimit_kib: u64, checksum: bool) -> Vec<String> {
     // Everything of the files: owners by number, hard links, ACLs, extended attributes, holes.
     // Whole files: on a local network the delta algorithm only costs CPU.
     let mut options: Vec<String> =
@@ -504,6 +531,9 @@ pub fn fetch_options(bwlimit_kib: u64) -> Vec<String> {
     options.push(format!("--timeout={IO_TIMEOUT_SECONDS}"));
     if bwlimit_kib > 0 {
         options.push(format!("--bwlimit={bwlimit_kib}"));
+    }
+    if checksum {
+        options.push("--checksum".into());
     }
     options
 }
@@ -544,8 +574,18 @@ impl Drop for Group {
     }
 }
 
+/// What a copy is made for, besides the volume: told to the agent that holds the data, and how
+/// files are compared.
+#[derive(Clone, Debug, Default)]
+pub struct Purpose {
+    /// The LocalCSIAgentOperation the copy is made for.
+    pub operation: Option<String>,
+    /// Tell files apart by their contents on the first pass: see [`crate::api::Verify`].
+    pub checksum: bool,
+}
+
 /// One run of rsync over the volume; returns how many entries it had to bring in line.
-async fn pass(pull: &Pull, source: &Source) -> Result<u64, PullError> {
+async fn pass(pull: &Pull, source: &Source, purpose: &Purpose, checksum: bool) -> Result<u64, PullError> {
     let socket = random_name().map_err(PullError::SocketName)?;
     let listener = listen(&socket).map_err(PullError::Socket)?;
     let mut remote_shell = pull.rsh.as_os_str().to_os_string();
@@ -554,7 +594,7 @@ async fn pass(pull: &Pull, source: &Source) -> Result<u64, PullError> {
     destination.push("/");
     let mut command = Command::new(&pull.rsync);
     command
-        .args(fetch_options(pull.bwlimit_kib))
+        .args(checking_options(pull.bwlimit_kib, checksum))
         .arg("-e")
         .arg(remote_shell)
         // The far side decides what it gives out: host and path are placeholders.
@@ -575,9 +615,9 @@ async fn pass(pull: &Pull, source: &Source) -> Result<u64, PullError> {
     let refusal: Arc<Mutex<Option<PullError>>> = Arc::default();
     let transport = tokio::spawn({
         let (source, node, volume, refusal) = (source.clone(), pull.node.clone(), pull.volume.clone(), refusal.clone());
-        let traffic = pull.traffic.clone();
+        let (operation, traffic) = (purpose.operation.clone(), pull.traffic.clone());
         async move {
-            if let Err(e) = bridge(listener, source, node, volume, traffic).await {
+            if let Err(e) = bridge(listener, source, node, volume, operation, traffic).await {
                 *refusal.lock().unwrap() = Some(e);
             }
         }
@@ -607,14 +647,33 @@ async fn pass(pull: &Pull, source: &Source) -> Result<u64, PullError> {
 ///
 /// Stops when the future is dropped: the rsync it started is killed.
 pub async fn pull(pull: &Pull, source: &Source) -> Result<u32, PullError> {
+    finish(pull, source, &Purpose::default()).await
+}
+
+/// [`pull`] for `purpose`. Only the first pass compares contents when asked to: it brings every
+/// file in line, and a later one finds a file changed only if something writes to the volume,
+/// which then shows in its size or time of change as well as anywhere.
+pub async fn finish(pull: &Pull, source: &Source, purpose: &Purpose) -> Result<u32, PullError> {
     for number in 1..=PASSES {
-        let changed = pass(pull, source).await?;
+        let changed = pass(pull, source, purpose, purpose.checksum && number == 1).await?;
         tracing::info!(volume = %pull.volume, pass = number, changed, "pass over the volume");
         if changed == 0 {
             return Ok(number);
         }
     }
     Err(PullError::KeepsChanging(PASSES))
+}
+
+/// Copies the volume into `pull.destination` while it is in use: `passes` passes, each bringing
+/// over what changed during the one before, and none required to find nothing. Files that
+/// vanish meanwhile are no failure. The copy is the start of a later [`finish`], not a copy of
+/// the volume.
+pub async fn warm(pull: &Pull, source: &Source, purpose: &Purpose, passes: u32) -> Result<(), PullError> {
+    for number in 1..=passes {
+        let changed = pass(pull, source, purpose, false).await?;
+        tracing::info!(volume = %pull.volume, pass = number, changed, "warm pass over the volume");
+    }
+    Ok(())
 }
 
 /// `local-path-csi rsh <host> <command...>`: what rsync runs as its remote shell. Hands the command

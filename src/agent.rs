@@ -111,6 +111,23 @@ pub fn room_owed<'a>(pool: &Pool, volumes: impl IntoIterator<Item = &'a LocalPat
     if pool.quota { unclaimed_bytes(volumes) } else { 0 }
 }
 
+/// Whether a `Copy` keeps a copy of `volume` on `node`: one of the volume as it is now, not
+/// called off, and either not complete or completed less than its `retainForSeconds` ago.
+pub fn kept_copy(
+    volume: &LocalPathVolume,
+    node: &str,
+    operations: &[Arc<LocalCSIAgentOperation>],
+    unix_now: u64,
+) -> bool {
+    let all = || operations.iter().map(AsRef::as_ref);
+    all().any(|operation| {
+        operation.spec.node == node
+            && operation.copies(volume)
+            && operation.retained(unix_now)
+            && !operation.cancelled(all())
+    })
+}
+
 /// The phase of a volume whose directory is in place with its limits, and what is said with
 /// it. A volume an agent brought back from a directory is `Orphaned` for as long as it carries
 /// the mark of that: until an administrator has approved it.
@@ -615,19 +632,22 @@ impl Agent {
                     tracing::warn!(pool = %pool.pool().name, error = %e, "cannot put away the copies of volumes that have moved");
                 }
             }
+            let asked = operations.state();
             if let Some(receiver) = receiver.as_mut() {
-                receiver.sync(&all, &operations.state()).await;
+                receiver.sync(&all, &asked).await;
             }
             let busy = |name: &str| receiver.as_ref().is_some_and(|r| r.busy(name));
+            let kept = |volume: &LocalPathVolume| kept_copy(volume, &self.node, &asked, unix_now());
             for (status, backend) in ready {
                 let pool = backend.pool();
-                if let Err(e) = self.clear_incoming(backend, &all, &busy).await {
+                if let Err(e) = self.clear_incoming(backend, &all, &busy, &kept).await {
                     count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot remove the copies nobody waits for");
                 }
-                // Room for the volumes that live here and for the ones on their way here.
+                // Room for the volumes that live here, for the ones on their way here, and for the
+                // copies kept here.
                 let mine = all.iter().filter(|v| v.spec.pool == pool.name);
-                let mine = mine.filter(|v| v.data_node() == self.node || wanted(v, &self.node).is_some());
+                let mine = mine.filter(|v| v.data_node() == self.node || wanted(v, &self.node).is_some() || kept(v));
                 let owed = room_owed(pool, mine.map(|v| v.as_ref()));
                 if let Err(e) = self.empty_trash(backend, status.available_bytes, owed).await {
                     count(&self.counters.reconcile_errors);
@@ -901,19 +921,20 @@ impl Agent {
     }
 
     /// Removes received copies nobody waits for: the volume was sent elsewhere, went back to the
-    /// node it came from, or is gone.
+    /// node it came from, or is gone, and no `Copy` keeps the copy (see [`kept_copy`]).
     async fn clear_incoming(
         &self,
         backend: &Arc<dyn Backend>,
         all: &[Arc<LocalPathVolume>],
         busy: &impl Fn(&str) -> bool,
+        kept: &impl Fn(&LocalPathVolume) -> bool,
     ) -> Result<(), Error> {
         let pool = backend.pool();
-        // A copy is needed while the volume is on its way here, and from the moment it is handed
-        // over until it has become the volume.
+        // A copy is needed while the volume is on its way here, from the moment it is handed
+        // over until it has become the volume, and while a `Copy` keeps it.
         let needed = |volume: &LocalPathVolume| {
             let here = volume.data_node() == self.node && volume.metadata.deletion_timestamp.is_none();
-            volume.spec.pool == pool.name && (here || wanted(volume, &self.node).is_some())
+            volume.spec.pool == pool.name && (here || wanted(volume, &self.node).is_some() || kept(volume))
         };
         for name in on_disk(backend, |b| b.incoming()).await? {
             if busy(&name) {
@@ -1421,5 +1442,29 @@ mod tests {
 
         let lost = report(&seen, Phase::Lost, false, &much_later);
         assert_eq!((lost.status.as_str(), &lost.last_transition_time), ("False", &much_later));
+    }
+
+    #[test]
+    fn copy_is_kept_on_the_node_a_copy_operation_made_it_for_its_time() {
+        use crate::api::testing::{operation, reported};
+        use crate::api::{OperationType, TransferState};
+        let spec = serde_json::json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"});
+        let mut volume = LocalPathVolume::new("pv-1", serde_json::from_value(spec).unwrap());
+        volume.metadata.generation = Some(3);
+        volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
+        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
+        let kept = |operations: Vec<LocalCSIAgentOperation>, node: &str, now: u64| {
+            let operations: Vec<Arc<LocalCSIAgentOperation>> = operations.into_iter().map(Arc::new).collect();
+            kept_copy(&volume, node, &operations, now)
+        };
+        assert!(kept(vec![copy.clone()], "b", 0), "while it is made");
+        assert!(!kept(vec![copy.clone()], "c", 0), "on another node");
+        let complete = reported(copy.clone(), TransferState::Copied, Some(1_000));
+        assert!(kept(vec![complete.clone()], "b", 1_599));
+        assert!(!kept(vec![complete.clone()], "b", 1_600), "it has waited its time");
+        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", 3, "");
+        assert!(!kept(vec![complete, cancel], "b", 1_100), "called off");
+        let resized = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 2, "a");
+        assert!(!kept(vec![resized], "b", 0), "a copy of the volume before it changed");
     }
 }

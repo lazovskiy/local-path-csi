@@ -44,7 +44,7 @@ Every agent metric has the `node` label.
 | `local_path_csi_volume_moving` | `1` for a volume on its way to another node. Labels: `persistentvolume`, `namespace`, `persistentvolumeclaim`, `source`, `target` and `state` (`Pending`, `Queued`, `Copying`, `Copied`, `Failed`). |
 | `local_path_csi_volume_moving_received_bytes` | What has arrived of a volume on its way. The same labels without `state`. Absent in a pool without quota. |
 | `local_path_csi_volumes` | Volumes by `node`, `pool`, `mobility` and `phase`. |
-| `local_path_csi_pool_allocated_bytes` | Total size of the volumes of a pool, including the volumes on their way to the node. |
+| `local_path_csi_pool_allocated_bytes` | Total size of the volumes of a pool, including the volumes on their way to the node and the ones a warm copy (`LocalCSIAgentOperation` of type `Copy`) is made of on the node. |
 | `local_path_csi_pool_free_bytes` | Free space of a pool as reported to the scheduler. |
 | `local_path_csi_node_agent_alive`, `local_path_csi_node_report_age_seconds` | Whether the agent of a node reports, and the age of its last report. |
 | `local_path_csi_node_volumes_without_agent` | Volumes on a node whose agent does not report. They cannot be created, resized, deleted or attached to a pod. |

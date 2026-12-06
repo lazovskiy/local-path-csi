@@ -83,6 +83,32 @@
                     ],
                     "type": "object"
                   },
+                  "copy": {
+                    "description": "What `type: Copy` copies.",
+                    "nullable": true,
+                    "properties": {
+                      "pool": {
+                        "description": "Pool of the volume on both nodes.",
+                        "type": "string"
+                      },
+                      "retainForSeconds": {
+                        "description": "How long the copy is kept after it is complete, waiting for the `Sync` of its chain.\nThe room it takes stays reserved until the chain is closed.",
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "sourceNode": {
+                        "description": "Node that holds the data.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "pool",
+                      "retainForSeconds",
+                      "sourceNode"
+                    ],
+                    "type": "object"
+                  },
                   "node": {
                     "description": "Node whose agent does the work.",
                     "type": "string"
@@ -98,6 +124,16 @@
                       "sourceNode": {
                         "description": "Node that holds the data.",
                         "type": "string"
+                      },
+                      "verify": {
+                        "description": "How a copy tells a file that differs from the one at the source.",
+                        "enum": [
+                          "QuickCheck",
+                          "Checksum",
+                          "Unknown"
+                        ],
+                        "nullable": true,
+                        "type": "string"
                       }
                     },
                     "required": [
@@ -107,9 +143,11 @@
                     "type": "object"
                   },
                   "type": {
-                    "description": "What an operation does.",
+                    "description": "What an operation does.\n\nThe operations done for one client on one volume at one node are a chain: see\n[`LocalCSIAgentOperation::chain_open`].",
                     "enum": [
                       "Sync",
+                      "Copy",
+                      "Cancel",
                       "Unknown"
                     ],
                     "type": "string"
@@ -173,6 +211,7 @@
                       "Queued",
                       "Copied",
                       "Failed",
+                      "Completed",
                       "Unknown"
                     ],
                     "nullable": true,

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility, PoolState, PoolStatus};
 use crate::compression::Traffic;
-use crate::controller::{allocated_in_pool, free_in_pool};
+use crate::controller::{room_in_pool, taken_in_pool};
 use crate::quota::Usage;
 
 type Labels = Vec<(&'static str, String)>;
@@ -366,8 +366,8 @@ pub fn controller(
     page.family(
         "local_path_csi_pool_allocated_bytes",
         "gauge",
-        "Sum of the sizes of the volumes of the pool, the ones on their way to the node included.",
-        pools.iter().map(|(node, pool)| (pool_label(node, pool), allocated_in_pool(volumes, node, pool))),
+        "Sum of the sizes of the volumes of the pool, the ones on their way to the node and the ones copied there included.",
+        pools.iter().map(|(node, pool)| (pool_label(node, pool), taken_in_pool(volumes, operations, node, pool))),
     );
     // A volume that is sent to another node than the one that holds its data.
     let moving: Vec<(&LocalPathVolume, &str)> = volumes.iter().filter_map(|v| Some((v, v.destination()?))).collect();
@@ -410,7 +410,9 @@ pub fn controller(
         "gauge",
         "What new volumes and resizes may still take in the pool, as the scheduler is told: 0 for a pool that is not ready or whose agent is not reporting.",
         pools.iter().map(|(node, pool)| {
-            let free = free_in_pool(reports.get(node).copied(), volumes, node, pool, unix_now, agent_timeout_seconds).unwrap_or(0);
+            let report = reports.get(node).copied();
+            let free = room_in_pool(report, volumes, operations, node, pool, unix_now, agent_timeout_seconds);
+            let free = free.unwrap_or(0);
             (pool_label(node, pool), free)
         }),
     );

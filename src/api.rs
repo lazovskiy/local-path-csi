@@ -39,8 +39,8 @@ mod compiled {
     use serde::{Deserialize, Serialize};
 
     use super::{
-        AccessMode, Claim, ClientRef, LocalCSIAgentOperationStatus, LocalPathNodeStatus, LocalPathVolumeStatus,
-        Mobility, OperationType, SyncSpec,
+        AccessMode, Claim, ClientRef, CopySpec, LocalCSIAgentOperationStatus, LocalPathNodeStatus,
+        LocalPathVolumeStatus, Mobility, OperationType, SyncSpec,
     };
 
     /// A volume: a directory in a pool on one node. Named after its PersistentVolume.
@@ -121,6 +121,9 @@ mod compiled {
         /// What `type: Sync` copies.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub sync: Option<SyncSpec>,
+        /// What `type: Copy` copies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub copy: Option<CopySpec>,
     }
 }
 
@@ -213,11 +216,21 @@ resource!(
 );
 
 /// What an operation does.
+///
+/// The operations done for one client on one volume at one node are a chain: see
+/// [`LocalCSIAgentOperation::chain_open`].
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 pub enum OperationType {
     /// Copies the volume from the node that holds it while nothing there has it mounted, and
-    /// seals the copy: the controller may then hand the volume over.
+    /// seals the copy: the controller may then hand the volume over. A copy an earlier `Copy`
+    /// left on the node is where it starts from.
     Sync,
+    /// Copies the volume from the node that holds it while pods there go on writing: two
+    /// passes, and the copy is kept unsealed for `copy.retainForSeconds` as the start of a
+    /// `Sync`. What a pod changes meanwhile the `Sync` brings over.
+    Copy,
+    /// Stops what the chain it belongs to is doing on the node and removes the copy it made.
+    Cancel,
     /// A type a newer controller knows of: this agent leaves the operation alone.
     #[serde(other)]
     Unknown,
@@ -243,6 +256,37 @@ pub struct SyncSpec {
     pub source_node: String,
     /// Pool of the volume on both nodes.
     pub pool: String,
+    /// How the copy tells a file that differs; `QuickCheck` when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<Verify>,
+}
+
+/// How a copy tells a file that differs from the one at the source.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
+pub enum Verify {
+    /// By size and time of change: what a copy of a volume nobody writes to needs.
+    #[default]
+    QuickCheck,
+    /// By the contents of every file. A file written through a mapping of it into memory may
+    /// change without a new time of change, and a copy taken while a pod wrote may have missed
+    /// that: the final copy after such one reads the whole volume on both nodes.
+    Checksum,
+    /// A way a newer controller knows of: this agent goes by contents.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where a copy made while the volume is in use comes from, and how long it is kept.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CopySpec {
+    /// Node that holds the data.
+    pub source_node: String,
+    /// Pool of the volume on both nodes.
+    pub pool: String,
+    /// How long the copy is kept after it is complete, waiting for the `Sync` of its chain.
+    /// The room it takes stays reserved until the chain is closed.
+    pub retain_for_seconds: u64,
 }
 
 /// What the agent that does an operation reports.
@@ -292,6 +336,74 @@ impl LocalCSIAgentOperation {
     /// What the agent last reported, when it was about this operation.
     pub fn state(&self) -> Option<TransferState> {
         self.status.as_ref()?.state
+    }
+
+    /// The node the data is copied from: of a `Copy` or a `Sync`.
+    pub fn source_node(&self) -> Option<&str> {
+        match self.spec.kind {
+            OperationType::Copy => self.spec.copy.as_ref().map(|copy| copy.source_node.as_str()),
+            OperationType::Sync => self.spec.sync.as_ref().map(|sync| sync.source_node.as_str()),
+            OperationType::Cancel | OperationType::Unknown => None,
+        }
+    }
+
+    /// Whether this is a `Copy` of `volume` as it is now: the volume has neither changed nor
+    /// moved since the copy was asked for, and is not being deleted.
+    pub fn copies(&self, volume: &LocalPathVolume) -> bool {
+        let spec = &self.spec;
+        spec.kind == OperationType::Copy
+            && Some(spec.volume.as_str()) == volume.metadata.name.as_deref()
+            && Some(spec.volume_generation) == volume.metadata.generation
+            && self.source_node() == Some(volume.data_node())
+            && spec.node != volume.data_node()
+            && volume.metadata.deletion_timestamp.is_none()
+    }
+
+    /// Whether `other` belongs to the same chain: done for the same client, on the same volume,
+    /// by the agent of the same node.
+    pub fn same_chain(&self, other: &LocalCSIAgentOperation) -> bool {
+        self.spec.client_ref.uid == other.spec.client_ref.uid
+            && self.spec.volume == other.spec.volume
+            && self.spec.node == other.spec.node
+    }
+
+    /// Whether the chain of this operation has been told to stop: it has a `Cancel`.
+    pub fn cancelled<'a>(&self, all: impl IntoIterator<Item = &'a LocalCSIAgentOperation>) -> bool {
+        all.into_iter().any(|other| other.spec.kind == OperationType::Cancel && self.same_chain(other))
+    }
+
+    /// Whether the chain of this operation is open. It is closed by a `Sync` that has copied the
+    /// volume - from then on the volume counts on that node as sent there or as its own - or by
+    /// a `Cancel` that is done. While it is open, the volume is on its way to the node: room for
+    /// it is reserved there, whatever has become of the copy.
+    pub fn chain_open<'a>(&self, all: impl IntoIterator<Item = &'a LocalCSIAgentOperation>) -> bool {
+        let closes = |other: &LocalCSIAgentOperation| match other.spec.kind {
+            OperationType::Sync => other.state() == Some(TransferState::Copied),
+            OperationType::Cancel => other.state() == Some(TransferState::Completed),
+            OperationType::Copy | OperationType::Unknown => false,
+        };
+        !all.into_iter().any(|other| self.same_chain(other) && closes(other))
+    }
+
+    /// Whether this operation reserves room for `volume` on its node: a `Copy` of the volume
+    /// whose chain is open.
+    pub fn reserves<'a>(&self, volume: &str, all: impl IntoIterator<Item = &'a LocalCSIAgentOperation>) -> bool {
+        self.spec.kind == OperationType::Copy && self.spec.volume == volume && self.chain_open(all)
+    }
+
+    /// Whether the copy a `Copy` made is still kept at `unix_now`: it is not complete yet, or
+    /// was completed less than `retainForSeconds` ago.
+    pub fn retained(&self, unix_now: u64) -> bool {
+        let Some(copy) = self.spec.copy.as_ref().filter(|_| self.spec.kind == OperationType::Copy) else {
+            return false;
+        };
+        let completed = self.status.as_ref().and_then(|s| s.completed_at.as_ref());
+        let completed = completed.and_then(|t| u64::try_from(t.0.as_second()).ok());
+        match (self.state(), completed) {
+            (Some(TransferState::Copied), Some(at)) => unix_now < at.saturating_add(copy.retain_for_seconds),
+            (Some(TransferState::Copied), None) => false,
+            _ => true,
+        }
     }
 }
 
@@ -424,6 +536,8 @@ pub enum TransferState {
     Copied,
     /// The last attempt failed; the agent tries again.
     Failed,
+    /// An operation that copies nothing is done.
+    Completed,
     /// A state a newer agent reports: nothing is decided on it.
     #[serde(other)]
     Unknown,
@@ -629,6 +743,59 @@ fn operation_crd(group: &str) -> CustomResourceDefinition {
     crd
 }
 
+/// Operations as a controller would write them, for the tests of every module.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// An operation `name` of `kind`, done by `node` for the client with `client_uid` on
+    /// `volume` at `generation`, copying from `source`.
+    pub fn operation(
+        name: &str,
+        kind: OperationType,
+        node: &str,
+        client_uid: &str,
+        volume: &str,
+        generation: i64,
+        source: &str,
+    ) -> LocalCSIAgentOperation {
+        let spec = serde_json::json!({
+            "type": kind,
+            "node": node,
+            "clientRef": {"apiVersion": "example.com/v1", "kind": "Client", "name": "client", "uid": client_uid},
+            "volume": volume,
+            "volumeGeneration": generation,
+        });
+        let mut spec: LocalCSIAgentOperationSpec = serde_json::from_value(spec).unwrap();
+        match kind {
+            OperationType::Copy => {
+                spec.copy =
+                    Some(CopySpec { source_node: source.into(), pool: "default".into(), retain_for_seconds: 600 })
+            }
+            OperationType::Sync => {
+                spec.sync = Some(SyncSpec { source_node: source.into(), pool: "default".into(), verify: None })
+            }
+            OperationType::Cancel | OperationType::Unknown => {}
+        }
+        LocalCSIAgentOperation::new(name, spec)
+    }
+
+    /// `operation` as its agent reported it: in `state`, completed at `completed_at`.
+    pub fn reported(
+        mut operation: LocalCSIAgentOperation,
+        state: TransferState,
+        completed_at: Option<u64>,
+    ) -> LocalCSIAgentOperation {
+        let status = LocalCSIAgentOperationStatus {
+            state: Some(state),
+            completed_at: completed_at.map(time),
+            ..Default::default()
+        };
+        operation.status = Some(status);
+        operation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,7 +931,8 @@ mod tests {
                 },
                 volume: "pv-1".into(),
                 volume_generation,
-                sync: Some(SyncSpec { source_node: source.into(), pool: "default".into() }),
+                sync: Some(SyncSpec { source_node: source.into(), pool: "default".into(), verify: None }),
+                copy: None,
             };
             LocalCSIAgentOperation::new("pv-1-sync", spec)
         };
@@ -851,5 +1019,94 @@ mod tests {
         let text = serde_json::to_value(LocalPathVolume::new("pv-1", spec)).unwrap();
         assert_eq!(text["apiVersion"], "local-path-csi.domik.fi/v1alpha1");
         assert_eq!(text["kind"], "LocalPathVolume");
+    }
+
+    mod chains {
+        use super::super::testing::{operation, reported};
+        use super::*;
+        use OperationType::{Cancel, Copy, Sync};
+
+        /// Volume `pv-1` at generation 3, with its data on node `a`.
+        fn volume() -> LocalPathVolume {
+            let spec = serde_json::json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"});
+            let mut volume = LocalPathVolume::new("pv-1", serde_json::from_value(spec).unwrap());
+            volume.metadata.generation = Some(3);
+            volume.status = Some(LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
+            volume
+        }
+
+        #[test]
+        fn copy_is_of_the_volume_only_as_it_was_asked_for() {
+            let copy = operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
+            assert!(copy.copies(&volume()));
+            assert_eq!(copy.source_node(), Some("a"));
+            assert!(!operation("c", Copy, "b", "m-1", "pv-1", 2, "a").copies(&volume()), "resized since");
+            assert!(!operation("c", Copy, "b", "m-1", "pv-1", 3, "c").copies(&volume()), "moved since");
+            assert!(!operation("c", Copy, "a", "m-1", "pv-1", 3, "a").copies(&volume()), "onto its own node");
+            assert!(!operation("c", Copy, "b", "m-1", "pv-2", 3, "a").copies(&volume()), "another volume");
+            assert!(!operation("s", Sync, "b", "m-1", "pv-1", 3, "a").copies(&volume()), "a sync");
+            let mut deleted = volume();
+            deleted.metadata.deletion_timestamp = Some(time(1));
+            assert!(!copy.copies(&deleted));
+        }
+
+        #[test]
+        fn chain_is_closed_by_a_sync_that_copied_or_a_cancel_that_is_done() {
+            let copy = operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
+            let open = |others: Vec<LocalCSIAgentOperation>| {
+                let all: Vec<_> = [copy.clone()].into_iter().chain(others).collect();
+                copy.chain_open(&all)
+            };
+            assert!(open(vec![]));
+            assert!(open(vec![reported(copy.clone(), TransferState::Copied, Some(10))]), "a complete copy stays open");
+            let sync = operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
+            assert!(open(vec![reported(sync.clone(), TransferState::Copying, None)]));
+            assert!(!open(vec![reported(sync, TransferState::Copied, Some(10))]));
+            let cancel = operation("x", Cancel, "b", "m-1", "pv-1", 3, "");
+            assert!(open(vec![cancel.clone()]), "a cancel not done yet");
+            assert!(copy.cancelled(std::slice::from_ref(&cancel)));
+            assert!(!open(vec![reported(cancel, TransferState::Completed, Some(10))]));
+            // Of other chains: another client, another volume, another node.
+            for (client, volume, node) in [("m-2", "pv-1", "b"), ("m-1", "pv-2", "b"), ("m-1", "pv-1", "c")] {
+                let other =
+                    reported(operation("x", Cancel, node, client, volume, 3, ""), TransferState::Completed, None);
+                assert!(open(vec![other.clone()]), "{client} {volume} {node}");
+                assert!(!copy.cancelled(&[other]));
+            }
+        }
+
+        #[test]
+        fn room_is_reserved_by_a_copy_of_an_open_chain() {
+            let copy = operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
+            assert!(copy.reserves("pv-1", [&copy]));
+            assert!(!copy.reserves("pv-2", [&copy]));
+            let sync = operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
+            assert!(!sync.reserves("pv-1", [&sync]), "a sync goes by where the volume is sent");
+            let done = reported(operation("x", Cancel, "b", "m-1", "pv-1", 3, ""), TransferState::Completed, None);
+            assert!(!copy.reserves("pv-1", [&copy, &done]));
+        }
+
+        #[test]
+        fn copy_is_kept_until_it_has_waited_its_time_after_it_was_complete() {
+            let copy = operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
+            assert!(copy.retained(1_000_000), "not started");
+            assert!(reported(copy.clone(), TransferState::Copying, None).retained(1_000_000));
+            assert!(reported(copy.clone(), TransferState::Failed, None).retained(1_000_000), "tried again");
+            let complete = reported(copy, TransferState::Copied, Some(1_000));
+            assert!(complete.retained(1_599));
+            assert!(!complete.retained(1_600), "600 seconds after");
+            let sync = operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
+            assert!(!sync.retained(0), "only a copy is kept");
+        }
+
+        #[test]
+        fn verify_that_a_newer_controller_asks_for_is_read() {
+            let read: SyncSpec =
+                serde_json::from_value(serde_json::json!({"sourceNode": "a", "pool": "p", "verify": "Blocks"}))
+                    .unwrap();
+            assert_eq!(read.verify, Some(Verify::Unknown));
+            let read: SyncSpec = serde_json::from_value(serde_json::json!({"sourceNode": "a", "pool": "p"})).unwrap();
+            assert_eq!(read.verify, None);
+        }
     }
 }

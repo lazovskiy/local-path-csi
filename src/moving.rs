@@ -5,6 +5,10 @@
 //! is (`status.node`). The agent of the node a volume was sent to fetches it into `incoming` and
 //! reports in the status of the operation; the agent of the node that holds the data gives it
 //! out, to that node only and only while nothing uses the volume.
+//!
+//! A `Copy` fetches a volume that pods still write to, into the same place: the `Sync` that
+//! follows it has only what changed since to bring over. A `Cancel` stops the chain it belongs
+//! to on the node and removes the copy.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,13 +25,14 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::api::{
-    self, LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility, Passport, PoolState, TransferState,
+    self, LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility, OperationType, Passport, PoolState,
+    TransferState, Verify,
 };
 use crate::backend::{Backend, Pools};
 use crate::config::Config;
 use crate::metrics::{AgentCounters, count};
 use crate::tls::{self, Identity};
-use crate::transfer::{Gate, Pull, PullError, Source, pull};
+use crate::transfer::{Gate, Pull, PullError, Purpose, Source, finish, warm};
 use crate::{blocking, unix_now, volumes};
 
 /// How often the receiving node reports how much of a volume has arrived.
@@ -35,6 +40,14 @@ const PROGRESS: Duration = Duration::from_secs(10);
 
 /// How long the receiving node waits after a failed attempt.
 const RETRY: Duration = Duration::from_secs(15);
+
+/// Passes over a volume in use that a `Copy` makes: the first brings the volume, the second
+/// what changed during the first, which leaves the `Sync` little to do.
+const WARM_PASSES: u32 = 2;
+
+/// `Copy` operations a node makes at a time. They wait for nobody, and have slots of their own:
+/// a move a pod waits for is not held up by them.
+const WARM_CONCURRENCY: usize = 1;
 
 /// The node `volume` has to be fetched from, when it is on its way to `node`.
 pub fn wanted<'a>(volume: &'a LocalPathVolume, node: &str) -> Option<&'a str> {
@@ -71,6 +84,45 @@ pub enum Refusal {
     NoDirectory { volume: String, holder: String },
     #[error("volume {volume} is still mounted on node {holder} at {}", .at.display())]
     Mounted { volume: String, holder: String, at: PathBuf },
+    #[error("operation {0} does not exist")]
+    NoOperation(String),
+    #[error("operation {operation} does not ask node {asker} to copy volume {volume} from node {holder}")]
+    NotAsked { operation: String, asker: String, volume: String, holder: String },
+    #[error("volume {volume} has changed or moved since operation {operation} was asked for")]
+    Outdated { operation: String, volume: String },
+}
+
+/// The volume, when the node `holder` may give it out to the node `asker` for `operation`, a
+/// `Copy`; `Err` is the refusal. A pod may go on writing to the volume.
+pub fn may_copy<'a>(
+    volume: Option<&'a LocalPathVolume>,
+    operation: &LocalCSIAgentOperation,
+    name: &str,
+    holder: &str,
+    asker: &str,
+) -> Result<&'a LocalPathVolume, Refusal> {
+    let operation_name = operation.metadata.name.clone().unwrap_or_default();
+    let spec = &operation.spec;
+    if spec.kind != OperationType::Copy
+        || spec.node != asker
+        || spec.volume != name
+        || operation.source_node() != Some(holder)
+    {
+        return Err(Refusal::NotAsked {
+            operation: operation_name,
+            asker: asker.to_string(),
+            volume: name.to_string(),
+            holder: holder.to_string(),
+        });
+    }
+    let Some(volume) = volume else { return Err(Refusal::NoVolume(name.to_string())) };
+    if volume.data_node() != holder {
+        return Err(Refusal::NotHere { volume: name.to_string(), holder: holder.to_string() });
+    }
+    if !operation.copies(volume) {
+        return Err(Refusal::Outdated { operation: operation_name, volume: name.to_string() });
+    }
+    Ok(volume)
 }
 
 /// The volume, when the node `holder` may give it out to the node `asker`; `Err` is the refusal.
@@ -125,11 +177,34 @@ pub struct Holder {
     pools: Pools,
     volumes: Api<LocalPathVolume>,
     nodes: Api<LocalPathNode>,
+    operations: Api<LocalCSIAgentOperation>,
 }
 
 impl Holder {
     pub fn new(client: kube::Client, node: String, config: Arc<Config>) -> Self {
-        Self { node, pools: Pools::new(&config), volumes: Api::all(client.clone()), nodes: Api::all(client) }
+        Self {
+            node,
+            pools: Pools::new(&config),
+            volumes: Api::all(client.clone()),
+            nodes: Api::all(client.clone()),
+            operations: Api::all(client),
+        }
+    }
+
+    fn api_error(&self) -> impl Fn(kube::Error) -> Refusal + '_ {
+        |e: kube::Error| Refusal::Api { holder: self.node.clone(), error: e.to_string() }
+    }
+
+    /// Whether `certificate` is the one of the agent of `node`, read anew.
+    async fn known(&self, node: &str, certificate: &[u8], volume: &str) -> Result<(), Refusal> {
+        if !volumes::valid_name(volume) {
+            return Err(Refusal::NotAName(volume.to_string()));
+        }
+        let asker = self.nodes.get_opt(node).await.map_err(self.api_error())?;
+        if !asker.is_some_and(|asker| presents(&asker, certificate)) {
+            return Err(Refusal::Stranger(node.to_string()));
+        }
+        Ok(())
     }
 }
 
@@ -137,27 +212,49 @@ impl Gate for Holder {
     type Refusal = Refusal;
 
     async fn admit(&self, node: &str, certificate: &[u8], volume: &str) -> Result<PathBuf, Refusal> {
-        if !volumes::valid_name(volume) {
-            return Err(Refusal::NotAName(volume.to_string()));
-        }
-        let api_error = |e: kube::Error| Refusal::Api { holder: self.node.clone(), error: e.to_string() };
         // Read anew: who may have the volume is decided by what the cluster says now.
-        let asker = self.nodes.get_opt(node).await.map_err(api_error)?;
-        if !asker.is_some_and(|asker| presents(&asker, certificate)) {
-            return Err(Refusal::Stranger(node.to_string()));
+        self.known(node, certificate, volume).await?;
+        self.at_rest(node, volume).await
+    }
+
+    async fn admit_operation(
+        &self,
+        node: &str,
+        certificate: &[u8],
+        volume: &str,
+        operation: &str,
+    ) -> Result<PathBuf, Refusal> {
+        self.known(node, certificate, volume).await?;
+        let asked = self.operations.get_opt(operation).await.map_err(self.api_error())?;
+        let Some(asked) = asked else { return Err(Refusal::NoOperation(operation.to_string())) };
+        // A `Sync` is given out as every move is: only at rest.
+        if asked.spec.kind != OperationType::Copy {
+            return self.at_rest(node, volume).await;
         }
-        let record = self.volumes.get_opt(volume).await.map_err(api_error)?;
+        let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
+        let record = may_copy(record.as_ref(), &asked, volume, &self.node, node)?;
+
+        let (pools, holder, pool_name, volume) =
+            (self.pools.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
+        blocking(move || directory(&pools, &holder, &pool_name, &volume, false)).await
+    }
+}
+
+impl Holder {
+    /// The directory of `volume`, when it is sent to `node` and nothing uses it.
+    async fn at_rest(&self, node: &str, volume: &str) -> Result<PathBuf, Refusal> {
+        let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
         let record = may_fetch(record.as_ref(), volume, &self.node, node)?;
 
         let (pools, holder, pool_name, volume) =
             (self.pools.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
-        blocking(move || directory_at_rest(&pools, &holder, &pool_name, &volume)).await
+        blocking(move || directory(&pools, &holder, &pool_name, &volume, true)).await
     }
 }
 
-/// The directory of `volume` on this node, `holder`, when it is there and nothing has it
-/// mounted; `Err` is the refusal. Everything here waits for a disk.
-fn directory_at_rest(pools: &Pools, holder: &str, pool_name: &str, volume: &str) -> Result<PathBuf, Refusal> {
+/// The directory of `volume` on this node, `holder`, when it is there and, if `at_rest`, nothing
+/// has it mounted; `Err` is the refusal. Everything here waits for a disk.
+fn directory(pools: &Pools, holder: &str, pool_name: &str, volume: &str, at_rest: bool) -> Result<PathBuf, Refusal> {
     let (holder, volume_name) = (holder.to_string(), volume.to_string());
     let Some(pool) = pools.get(pool_name) else {
         return Err(Refusal::NoPool { holder, pool: pool_name.to_string() });
@@ -171,15 +268,71 @@ fn directory_at_rest(pools: &Pools, holder: &str, pool_name: &str, volume: &str)
     let Some(directory) = pool.source(volume).ok().flatten() else {
         return Err(Refusal::NoDirectory { volume: volume_name, holder });
     };
-    if let Some(mounted) = pool.mounted_at(&mountinfo, volume).first() {
+    if at_rest && let Some(mounted) = pool.mounted_at(&mountinfo, volume).first() {
         return Err(Refusal::Mounted { volume: volume_name, holder, at: mounted.clone() });
     }
     Ok(directory)
 }
 
+/// What a volume is fetched for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work {
+    /// A `Sync`: passes until one finds nothing to bring over, and the copy is sealed.
+    Sync { checksum: bool },
+    /// A `Copy`: [`WARM_PASSES`] passes over the volume in use, and the copy is kept unsealed.
+    Copy,
+}
+
+/// A volume this node is asked to fetch, and what for.
+struct Asked<'a> {
+    volume: &'a LocalPathVolume,
+    /// The node that holds the data.
+    source: &'a str,
+    operation: &'a LocalCSIAgentOperation,
+    work: Work,
+}
+
+impl Asked<'_> {
+    /// What tells this work from other work on the same volume. A `Sync` goes on across a change
+    /// of the volume - its operation is named after the generation, and the copy finds out
+    /// itself that it has to be gone over again - a `Copy` is one operation.
+    fn key(&self) -> String {
+        match self.work {
+            Work::Sync { .. } => "Sync".to_string(),
+            Work::Copy => self.operation.metadata.name.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// What `operations` ask this node, `node`, to fetch `volume` for: the `Sync` of the move that
+/// takes the volume here, or else a `Copy` of it that is neither complete nor called off.
+fn asked<'a>(
+    volume: &'a LocalPathVolume,
+    node: &str,
+    operations: &'a [Arc<LocalCSIAgentOperation>],
+) -> Option<Asked<'a>> {
+    let all = || operations.iter().map(AsRef::as_ref);
+    if let Some(source) = wanted(volume, node)
+        && let Some(sync) = all().find(|operation| operation.syncs(volume))
+    {
+        let verify = sync.spec.sync.as_ref().and_then(|sync| sync.verify).unwrap_or_default();
+        let work = Work::Sync { checksum: verify != Verify::QuickCheck };
+        return Some(Asked { volume, source, operation: sync, work });
+    }
+    let copy = all().find(|operation| {
+        operation.spec.node == node
+            && operation.copies(volume)
+            && operation.state() != Some(TransferState::Copied)
+            && !operation.cancelled(all())
+    })?;
+    Some(Asked { volume, source: volume.data_node(), operation: copy, work: Work::Copy })
+}
+
 struct Running {
     source: String,
     uid: Option<String>,
+    /// See [`Asked::key`].
+    key: String,
     /// Returns the generation of the volume its complete copy was reported for.
     task: JoinHandle<Option<i64>>,
 }
@@ -188,6 +341,7 @@ struct Running {
 struct Complete {
     source: String,
     uid: Option<String>,
+    key: String,
     /// The generation of the volume the copy was reported for.
     generation: i64,
 }
@@ -203,6 +357,8 @@ struct Context {
     identity: Arc<Identity>,
     counters: Arc<AgentCounters>,
     slots: Arc<Semaphore>,
+    /// Slots of the `Copy` operations.
+    warm_slots: Arc<Semaphore>,
     rsync: PathBuf,
     rsh: PathBuf,
 }
@@ -226,6 +382,7 @@ impl Receiver {
     ) -> std::io::Result<Self> {
         let context = Context {
             slots: Arc::new(Semaphore::new(config.transfer.concurrency)),
+            warm_slots: Arc::new(Semaphore::new(WARM_CONCURRENCY)),
             rsh: std::env::current_exe()?,
             volumes: Api::all(client.clone()),
             nodes: Api::all(client.clone()),
@@ -247,48 +404,56 @@ impl Receiver {
         self.running.get(volume).is_some_and(|running| !running.task.is_finished())
     }
 
-    /// Starts the copies this node is asked for, and stops the ones nobody waits for any more.
-    /// `volumes` and `operations` are everything the agent knows of: a volume sent here is
-    /// copied once the controller has asked this node for the copy.
+    /// Starts the copies this node is asked for, stops the ones nobody asks for any more, and
+    /// does the `Cancel`s. `volumes` and `operations` are everything the agent knows of: a volume
+    /// is copied once the controller has asked this node for the copy.
     pub async fn sync(&mut self, volumes: &[Arc<LocalPathVolume>], operations: &[Arc<LocalCSIAgentOperation>]) {
         let node = self.context.node.clone();
-        let sync = |volume: &LocalPathVolume| operations.iter().find(|operation| operation.syncs(volume)).cloned();
-        let asked: HashMap<&str, (&LocalPathVolume, &str)> = volumes
-            .iter()
-            .filter(|v| sync(v).is_some())
-            .filter_map(|v| Some((v.metadata.name.as_deref()?, (v.as_ref(), wanted(v, &node)?))))
-            .collect();
-        let same = |name: &str, source: &str, uid: &Option<String>| {
-            asked.get(name).is_some_and(|(volume, from)| *from == source && volume.metadata.uid == *uid)
+        let asked: HashMap<&str, Asked> =
+            volumes.iter().filter_map(|v| Some((v.metadata.name.as_deref()?, asked(v, &node, operations)?))).collect();
+        let same = |name: &str, source: &str, uid: &Option<String>, key: &str| {
+            asked.get(name).is_some_and(|a| a.source == source && a.volume.metadata.uid == *uid && a.key() == key)
         };
+        let mut stopped = Vec::new();
         for (name, running) in &self.running {
-            if !running.task.is_finished() && !same(name, &running.source, &running.uid) {
-                tracing::info!(volume = %name, "the volume is not sent to this node any more: the copy is stopped");
+            if !running.task.is_finished() && !same(name, &running.source, &running.uid, &running.key) {
+                tracing::info!(volume = %name, work = %running.key, "nothing asks for the copy any more: it is stopped");
                 // Dropping the task kills its rsync.
                 running.task.abort();
+                stopped.push(name.clone());
+            }
+        }
+        // Waited for: what the copy wrote is not touched while it may still be writing.
+        for name in stopped {
+            if let Some(running) = self.running.get_mut(&name) {
+                let _ = (&mut running.task).await;
             }
         }
         for (name, running) in self.running.extract_if(|_, running| running.task.is_finished()) {
             let reported = running.task.now_or_never().and_then(Result::ok).flatten();
             if let Some(generation) = reported
-                && same(&name, &running.source, &running.uid)
+                && same(&name, &running.source, &running.uid, &running.key)
             {
-                self.copied.insert(name, Complete { source: running.source, uid: running.uid, generation });
+                let complete = Complete { source: running.source, uid: running.uid, key: running.key, generation };
+                self.copied.insert(name, complete);
             }
         }
         // A volume with a newer generation was called back or resized since: the report about
         // the copy does not count any more, and the copy is gone over once again. An older one
         // is the cache lagging behind what the task has read.
         self.copied.retain(|name, copy| {
-            let newer = |(volume, _): &(&LocalPathVolume, &str)| volume.metadata.generation > Some(copy.generation);
-            same(name, &copy.source, &copy.uid) && !asked.get(name.as_str()).is_some_and(newer)
+            let newer = |asked: &Asked| asked.volume.metadata.generation > Some(copy.generation);
+            same(name, &copy.source, &copy.uid, &copy.key) && !asked.get(name.as_str()).is_some_and(newer)
         });
 
-        // Which of the volumes asked for have a complete copy here already: read from the disk.
-        let idle = asked.iter().filter(|(name, _)| !self.running.contains_key(**name));
+        // Which of the volumes asked to be synced have a complete copy here already: read from
+        // the disk. The copy a `Copy` makes is not sealed, and never complete.
+        let idle = asked
+            .iter()
+            .filter(|(name, asked)| !self.running.contains_key(**name) && matches!(asked.work, Work::Sync { .. }));
         let places: Vec<(String, Arc<dyn Backend>)> = idle
-            .filter_map(|(name, (volume, _))| {
-                Some((name.to_string(), self.context.pools.get(&volume.spec.pool)?.clone()))
+            .filter_map(|(name, asked)| {
+                Some((name.to_string(), self.context.pools.get(&asked.volume.spec.pool)?.clone()))
             })
             .collect();
         // A copy that cannot be looked at is made again.
@@ -297,37 +462,106 @@ impl Receiver {
             places.into_iter().filter(arrived).map(|(name, _)| name).collect()
         })
         .await;
-        for (name, (volume, source)) in asked {
-            if self.running.contains_key(name) {
+        for (name, asked) in &asked {
+            if self.running.contains_key(*name) {
                 continue;
             }
-            let complete = arrived.contains(name);
-            let reported = sync(volume).is_some_and(|sync| sync.state() == Some(TransferState::Copied));
-            if complete && (reported || self.copied.contains_key(name)) {
+            let done = match asked.work {
+                Work::Sync { .. } => {
+                    let reported = asked.operation.state() == Some(TransferState::Copied);
+                    arrived.contains(*name) && (reported || self.copied.contains_key(*name))
+                }
+                Work::Copy => self.copied.contains_key(*name),
+            };
+            if done {
                 continue;
             }
             let fetch = Fetch {
                 name: name.to_string(),
-                source: source.to_string(),
-                uid: volume.metadata.uid.clone(),
+                source: asked.source.to_string(),
+                uid: asked.volume.metadata.uid.clone(),
+                operation: asked.operation.metadata.name.clone().unwrap_or_default(),
+                generation: asked.operation.spec.volume_generation,
+                work: asked.work,
                 started: api::time(unix_now()),
             };
             let running = Running {
                 source: fetch.source.clone(),
                 uid: fetch.uid.clone(),
+                key: asked.key(),
                 task: tokio::spawn(receive(self.context.clone(), fetch)),
             };
             self.running.insert(name.to_string(), running);
         }
         self.context.counters.transfers_running.store(self.running.len() as u64, Ordering::Relaxed);
+        self.cancel(volumes, operations, &asked).await;
         // The traffic of a volume is shown for as long as the volume is here or on its way here.
         let here: HashSet<&str> = volumes
             .iter()
             .filter(|v| v.data_node() == node || v.destination() == Some(node.as_str()))
             .filter_map(|v| v.metadata.name.as_deref())
+            .chain(asked.keys().copied())
             .collect();
         self.context.counters.retain_traffic(|volume| here.contains(volume));
     }
+
+    /// Does the `Cancel`s of this node that are not done: what their chains copied here is
+    /// removed, and each is reported `Completed`. The copy stays when it is the volume, or is
+    /// about to become it, and when another operation asks for it now. The copy is not touched
+    /// while it is being written: the `Cancel` waits for the next pass.
+    async fn cancel(
+        &self,
+        volumes: &[Arc<LocalPathVolume>],
+        operations: &[Arc<LocalCSIAgentOperation>],
+        asked: &HashMap<&str, Asked<'_>>,
+    ) {
+        let node = self.context.node.as_str();
+        let pending = operations.iter().filter(|operation| {
+            operation.spec.kind == OperationType::Cancel
+                && operation.spec.node == node
+                && operation.state() != Some(TransferState::Completed)
+        });
+        for cancel in pending {
+            let (name, volume) = (cancel.metadata.name.as_deref().unwrap_or_default(), cancel.spec.volume.as_str());
+            if self.busy(volume) {
+                continue;
+            }
+            let holds = volumes.iter().any(|v| v.metadata.name.as_deref() == Some(volume) && v.data_node() == node);
+            let removed = if holds || asked.contains_key(volume) {
+                Ok(())
+            } else {
+                let (pools, volume) = (self.context.pools.clone(), volume.to_string());
+                blocking(move || discard_everywhere(&pools, &volume)).await
+            };
+            let now = api::time(unix_now());
+            let status = match &removed {
+                Ok(()) => json!({"status": {
+                    "state": TransferState::Completed, "startedAt": now, "completedAt": now, "message": null,
+                }}),
+                Err(e) => json!({"status": {
+                    "state": TransferState::Failed, "startedAt": now, "completedAt": null,
+                    "message": format!("cannot remove the copy of volume {volume}: {e}"),
+                }}),
+            };
+            let written =
+                self.context.operations.patch_status(name, &PatchParams::default(), &Patch::Merge(&status)).await;
+            match (removed, written) {
+                (Ok(()), Ok(_)) => tracing::info!(operation = %name, %volume, "the chain is cancelled on this node"),
+                (Err(e), _) => tracing::warn!(operation = %name, %volume, error = %e, "cannot cancel the chain"),
+                (_, Err(e)) => tracing::warn!(operation = %name, %volume, error = %e, "cannot report the cancel"),
+            }
+        }
+    }
+}
+
+/// Removes the received copy of `volume` from every pool of the node that has one.
+fn discard_everywhere(pools: &Pools, volume: &str) -> std::io::Result<()> {
+    for pool in pools.iter() {
+        if pool.incoming()?.iter().any(|name| name == volume) {
+            pool.discard_incoming(volume)?;
+        }
+    }
+    Ok(())
 }
 
 /// A volume this node fetches.
@@ -337,6 +571,11 @@ struct Fetch {
     source: String,
     /// The volume the copy is made of: another one may get its name.
     uid: Option<String>,
+    /// The operation that asked for the copy.
+    operation: String,
+    /// The generation of the volume the operation was asked for.
+    generation: i64,
+    work: Work,
     /// When the node started on the volume.
     started: Time,
 }
@@ -434,10 +673,15 @@ async fn report(
     generation: Option<i64>,
     progress: Progress,
 ) -> Result<(), kube::Error> {
-    // The report goes to the operation that asked for the copy of this generation of the volume:
-    // a report about another one would be about a copy made for a move that is no more.
-    let Some(generation) = generation else { return Ok(()) };
-    let operation = LocalCSIAgentOperation::sync_name(&fetch.name, generation);
+    let operation = match fetch.work {
+        // The report goes to the operation that asked for the copy of this generation of the
+        // volume: a report about another one would be about a copy made for a move that is no more.
+        Work::Sync { .. } => {
+            let Some(generation) = generation else { return Ok(()) };
+            LocalCSIAgentOperation::sync_name(&fetch.name, generation)
+        }
+        Work::Copy => fetch.operation.clone(),
+    };
     let completed = (progress.state == TransferState::Copied).then(|| api::time(unix_now()));
     // All the fields, also the empty ones: a merge patch keeps what it does not mention.
     let patch = json!({"status": {
@@ -455,7 +699,15 @@ async fn report(
 async fn still_wanted(context: &Context, fetch: &Fetch) -> Result<Option<LocalPathVolume>, kube::Error> {
     let volume = context.volumes.get_opt(&fetch.name).await?;
     let wanted = |volume: &LocalPathVolume| {
-        volume.metadata.uid == fetch.uid && wanted(volume, &context.node) == Some(fetch.source.as_str())
+        let asked = match fetch.work {
+            Work::Sync { .. } => wanted(volume, &context.node) == Some(fetch.source.as_str()),
+            Work::Copy => {
+                volume.data_node() == fetch.source
+                    && volume.metadata.generation == Some(fetch.generation)
+                    && volume.metadata.deletion_timestamp.is_none()
+            }
+        };
+        volume.metadata.uid == fetch.uid && asked
     };
     Ok(volume.filter(wanted))
 }
@@ -475,13 +727,17 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
     let (name, source) = (fetch.name.as_str(), fetch.source.as_str());
     let generation = volume.metadata.generation;
     let task = |e: tokio::task::JoinError| CopyError::Task(e.to_string());
-    let _slot = match context.slots.clone().try_acquire_owned() {
+    let slots = match fetch.work {
+        Work::Sync { .. } => &context.slots,
+        Work::Copy => &context.warm_slots,
+    };
+    let _slot = match slots.clone().try_acquire_owned() {
         Ok(slot) => slot,
         Err(_) => {
             let message = format!("node {} is receiving other volumes", context.node);
             let queued = Progress { state: TransferState::Queued, received_bytes: None, message: Some(message) };
             report(context, fetch, generation, queued).await?;
-            context.slots.clone().acquire_owned().await.map_err(|e| CopyError::Task(e.to_string()))?
+            slots.clone().acquire_owned().await.map_err(|e| CopyError::Task(e.to_string()))?
         }
     };
 
@@ -535,7 +791,18 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
         traffic: context.counters.traffic(name),
     };
     let from = Source { address, tls };
-    let copy = pull(&request, &from);
+    let copy = async {
+        match fetch.work {
+            Work::Sync { checksum } => {
+                let purpose = Purpose { operation: Some(fetch.operation.clone()), checksum };
+                finish(&request, &from, &purpose).await.map(|_| ())
+            }
+            Work::Copy => {
+                let purpose = Purpose { operation: Some(fetch.operation.clone()), checksum: false };
+                warm(&request, &from, &purpose, WARM_PASSES).await
+            }
+        }
+    };
     tokio::pin!(copy);
     let mut tick = tokio::time::interval(PROGRESS);
     tick.tick().await;
@@ -550,6 +817,17 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
                 let _ = report(context, fetch, generation, copying(received().await)).await;
             }
         }
+    }
+
+    if fetch.work == Work::Copy {
+        // Left unsealed: what it holds is the start of a copy, not the volume.
+        if still_wanted(context, fetch).await?.is_none() {
+            return Ok(Outcome::Unwanted);
+        }
+        let received_bytes = received().await;
+        let copied = Progress { state: TransferState::Copied, received_bytes, message: None };
+        report(context, fetch, generation, copied).await?;
+        return Ok(Outcome::Copied { generation, received_bytes });
     }
 
     let passport = Passport::of(volume).ok_or(CopyError::Unnamed)?.to_json();
@@ -639,5 +917,88 @@ mod tests {
         let mut attached = moving.clone();
         attached.status.as_mut().unwrap().attached_node = Some("a".into());
         assert_eq!(refusal(Some(&attached), "a", "b"), "volume pv-1 is still attached to node a");
+    }
+
+    /// `volume` at generation 3.
+    fn at_generation_3(mut volume: LocalPathVolume) -> LocalPathVolume {
+        volume.metadata.generation = Some(3);
+        volume
+    }
+
+    #[test]
+    fn copy_of_a_volume_in_use_is_given_only_to_the_node_its_operation_names() {
+        use crate::api::testing::operation;
+        let pinned = at_generation_3(volume(Mobility::Pinned, "a"));
+        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
+        let mut attached = pinned.clone();
+        attached.status.as_mut().unwrap().attached_node = Some("a".into());
+        assert_eq!(may_copy(Some(&attached), &copy, "pv-1", "a", "b"), Ok(&attached), "a pod may write to it");
+
+        let refusal =
+            |volume: Option<&LocalPathVolume>, operation: &LocalCSIAgentOperation, holder: &str, asker: &str| {
+                may_copy(volume, operation, "pv-1", holder, asker).unwrap_err().to_string()
+            };
+        let not_asked = "operation pv-1-copy does not ask node c to copy volume pv-1 from node a";
+        assert_eq!(refusal(Some(&pinned), &copy, "a", "c"), not_asked);
+        let not_from_here = "operation pv-1-copy does not ask node b to copy volume pv-1 from node c";
+        assert_eq!(refusal(Some(&pinned), &copy, "c", "b"), not_from_here);
+        let sync = operation("pv-1-copy", OperationType::Sync, "b", "m-1", "pv-1", 3, "a");
+        assert_eq!(
+            refusal(Some(&pinned), &sync, "a", "b"),
+            "operation pv-1-copy does not ask node b to copy volume pv-1 from node a"
+        );
+        let other = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-2", 3, "a");
+        assert_eq!(
+            refusal(Some(&pinned), &other, "a", "b"),
+            "operation pv-1-copy does not ask node b to copy volume pv-1 from node a"
+        );
+        assert_eq!(refusal(None, &copy, "a", "b"), "volume pv-1 does not exist");
+        let resized = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 2, "a");
+        assert_eq!(
+            refusal(Some(&pinned), &resized, "a", "b"),
+            "volume pv-1 has changed or moved since operation pv-1-copy was asked for"
+        );
+        let mut moved = pinned.clone();
+        moved.status.as_mut().unwrap().node = Some("c".into());
+        assert_eq!(refusal(Some(&moved), &copy, "a", "b"), "volume pv-1 is not on node a");
+    }
+
+    #[test]
+    fn node_fetches_a_volume_for_its_sync_before_a_copy_and_not_for_a_copy_done_or_cancelled() {
+        use crate::api::testing::{operation, reported};
+        let pinned = at_generation_3(volume(Mobility::Pinned, "a"));
+        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
+        let work = |volume: &LocalPathVolume, operations: Vec<LocalCSIAgentOperation>| {
+            let operations: Vec<Arc<LocalCSIAgentOperation>> = operations.into_iter().map(Arc::new).collect();
+            asked(volume, "b", &operations)
+                .map(|asked| (asked.operation.metadata.name.clone().unwrap(), asked.work, asked.source.to_string()))
+        };
+        assert_eq!(work(&pinned, vec![copy.clone()]), Some(("pv-1-copy".into(), Work::Copy, "a".into())));
+        assert_eq!(
+            work(&pinned, vec![reported(copy.clone(), TransferState::Copying, None)]).map(|w| w.1),
+            Some(Work::Copy)
+        );
+        assert_eq!(work(&pinned, vec![reported(copy.clone(), TransferState::Copied, Some(1))]), None, "done");
+        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", 3, "");
+        assert_eq!(work(&pinned, vec![copy.clone(), cancel]), None, "called off");
+        let elsewhere = operation("pv-1-copy", OperationType::Copy, "c", "m-1", "pv-1", 3, "a");
+        assert_eq!(work(&pinned, vec![elsewhere]), None, "another node's");
+
+        // A floating volume sent here is synced: the copy made before is where the sync starts.
+        let sent = at_generation_3(volume(Mobility::Floating, "b"));
+        let mut sync = operation("pv-1-sync-3", OperationType::Sync, "b", "pv-uid", "pv-1", 3, "a");
+        assert_eq!(work(&sent, vec![copy.clone()]).map(|w| w.1), Some(Work::Copy), "no sync asked for yet");
+        assert_eq!(
+            work(&sent, vec![copy.clone(), sync.clone()]),
+            Some(("pv-1-sync-3".into(), Work::Sync { checksum: false }, "a".into()))
+        );
+        sync.spec.sync.as_mut().unwrap().verify = Some(Verify::Checksum);
+        assert_eq!(work(&sent, vec![sync.clone()]).map(|w| w.1), Some(Work::Sync { checksum: true }));
+        sync.spec.sync.as_mut().unwrap().verify = Some(Verify::Unknown);
+        assert_eq!(
+            work(&sent, vec![sync]).map(|w| w.1),
+            Some(Work::Sync { checksum: true }),
+            "what is not known is checked"
+        );
     }
 }

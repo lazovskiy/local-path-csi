@@ -683,6 +683,47 @@ check "when the node opens the pod starts there" kubectl wait pod/stay --for=con
 kubectl delete pod stay --wait=true >/dev/null; kubectl delete pvc stay --wait=true >/dev/null
 check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$STAY_PV"
 
+echo "== copy of a volume in use"
+claim_and_pod warm local "$A"
+kubectl wait pod/warm --for=condition=Ready --timeout=180s >/dev/null
+WARM_PV="$(jp '{.spec.volumeName}' pvc warm)"
+pod_sh warm 'echo first > /data/file && mkdir /data/dir && echo deep > /data/dir/file'
+allocated_on_b() { metric controller "" "local_path_csi_pool_allocated_bytes{node=\"$B\",pool=\"default\"}"; }
+ALLOCATED_B="$(allocated_on_b)"
+reserved_on_b() { test "$(( $(allocated_on_b) - ALLOCATED_B ))" -eq "$1"; }
+# operation <name> <type> [extra spec]: an operation for the agent of node B on the warm volume,
+# done for a client of these tests.
+operation() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: $API_GROUP/v1alpha1
+kind: LocalCSIAgentOperation
+metadata: {name: $1, labels: {$API_GROUP/volume: $WARM_PV, $API_GROUP/client: e2e-warm}}
+spec:
+  type: $2
+  node: $B
+  clientRef: {apiVersion: v1, kind: ConfigMap, namespace: default, name: e2e-warm, uid: e2e-warm}
+  volume: $WARM_PV
+  volumeGeneration: $(lv '{.metadata.generation}' "$WARM_PV")
+  ${3:-}
+YAML
+}
+operation "$WARM_PV-copy" Copy "copy: {sourceNode: $A, pool: default, retainForSeconds: 3600}"
+check "a copy of a volume a pod writes to is made" eventually 120 is = Copied jp '{.status.state}' localcsiagentoperation "$WARM_PV-copy"
+check "it holds what the volume held" node_sh "$B" "test \"\$(cat /mnt/local-path-csi/incoming/$WARM_PV/data/dir/file)\" = deep"
+check "it is not sealed: it is not the volume" node_sh "$B" "test ! -e /mnt/local-path-csi/incoming/$WARM_PV/volume.json"
+check "the pod goes on writing" pod_sh warm 'echo second >> /data/file'
+check "and the volume stays where it is" is = "$A/$A/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$WARM_PV"
+check "the node the copy is made on keeps room for the whole volume" eventually 30 reserved_on_b 104857600
+check "and the copy is kept there" sh -c "sleep 20; docker exec $B test -d /mnt/local-path-csi/incoming/$WARM_PV/data"
+operation "$WARM_PV-cancel" Cancel
+check "a cancel of the copy is done" eventually 60 is = Completed jp '{.status.state}' localcsiagentoperation "$WARM_PV-cancel"
+check "the copy is removed" node_sh "$B" "test ! -e /mnt/local-path-csi/incoming/$WARM_PV"
+check "and the room is given back" eventually 30 reserved_on_b 0
+check "the volume never noticed" pod_sh warm 'test "$(cat /data/file)" = "$(printf "first\nsecond")"'
+kubectl delete localcsiagentoperation "$WARM_PV-copy" "$WARM_PV-cancel" --wait=true >/dev/null
+kubectl delete pod warm --wait=true >/dev/null; kubectl delete pvc warm --wait=true >/dev/null
+check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$WARM_PV"
+
 echo "== events where kubectl describe shows them"
 check "pool events on the LocalPathNode" sh -c "kubectl describe localpathnode $A | grep -q PoolReady"
 
