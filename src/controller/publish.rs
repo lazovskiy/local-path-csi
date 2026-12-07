@@ -46,6 +46,12 @@ impl<S: Store> ControllerService<S> {
                 return Err(Status::aborted(format!("volume {name} was handed over to node {}", volume.data_node())));
             }
             if let Some(other) = volume.destination() {
+                // A migration is called back by itself only: the pod waits until it is over.
+                if self.migration_of(&volume).await?.is_some() {
+                    return Err(Status::failed_precondition(format!(
+                        "volume {name} is being migrated to node {other}"
+                    )));
+                }
                 // The volume was sent to another node and the pod came back before it left.
                 tracing::info!(volume = %name, %node, abandoned = %other, "the volume stays where it is");
                 self.store.set_target(&volume, node).await?;
@@ -148,9 +154,21 @@ impl<S: Store> ControllerService<S> {
                     self.tell(&volume, node, &Notice::normal("VolumeMoved", &note)).await;
                     return Ok(());
                 }
+            } else if let Some(migration) = self.migration_of(&volume).await? {
+                // The migration hands the volume over; the pod waits for it.
+                if Instant::now() >= next_note {
+                    let client = &migration.spec.client_ref;
+                    let namespace = client.namespace.as_deref().map(|ns| format!("{ns}/")).unwrap_or_default();
+                    let note = format!(
+                        "{} {namespace}{} migrates the volume from node {source} to node {node}: the pod starts when it is handed over",
+                        client.kind, client.name
+                    );
+                    self.tell(&volume, node, &Notice::normal("VolumeMoving", &note)).await;
+                    next_note = Instant::now() + self.progress_note;
+                }
             } else {
                 let sync = self.request_sync(&volume).await?;
-                if copied(sync.as_ref()) {
+                if copied(sync.as_ref(), &volume) {
                     // A lost race with another change only means another look at the volume.
                     self.hand_over(&volume, node).await?;
                     continue;
@@ -232,6 +250,10 @@ impl<S: Store> ControllerService<S> {
                     return Ok(());
                 }
             } else if volume.destination() == Some(node_id) {
+                // A migration goes on without the pod.
+                if self.migration_of(&volume).await?.is_some() {
+                    return Ok(());
+                }
                 // The volume was on its way to a node that needs it no more: it stays where it is.
                 let source = volume.data_node().to_string();
                 if self.store.set_target(&volume, &source).await? {

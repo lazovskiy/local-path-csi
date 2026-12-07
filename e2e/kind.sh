@@ -724,6 +724,62 @@ kubectl delete localcsiagentoperation "$WARM_PV-copy" "$WARM_PV-cancel" --wait=t
 kubectl delete pod warm --wait=true >/dev/null; kubectl delete pvc warm --wait=true >/dev/null
 check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$WARM_PV"
 
+echo "== migration of a pinned volume, called back after its last pass"
+# The steps of a migration are taken by hand: its warm copy, the fence, the last pass, the cancel.
+claim_and_pod mig local "$A"
+kubectl wait pod/mig --for=condition=Ready --timeout=180s >/dev/null
+MIG_PV="$(jp '{.spec.volumeName}' pvc mig)"
+pod_sh mig 'echo before > /data/file'
+# migration_op <name> <type> [extra spec]: an operation for the agent of node B on the volume of
+# the migration, done for a client of these tests.
+migration_op() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: $API_GROUP/v1alpha1
+kind: LocalCSIAgentOperation
+metadata: {name: $1, labels: {$API_GROUP/volume: $MIG_PV, $API_GROUP/client: e2e-mig}}
+spec:
+  type: $2
+  node: $B
+  clientRef: {apiVersion: v1, kind: ConfigMap, namespace: default, name: e2e-mig, uid: e2e-mig}
+  volume: $MIG_PV
+  volumeGeneration: $(lv '{.metadata.generation}' "$MIG_PV")
+  ${3:-}
+YAML
+}
+# still <seconds> <expected> <jsonpath>: the field of the volume of the migration keeps the value
+# for that long, while the controller goes over the volumes on their way every 2 s.
+still() { sleep "$1"; is = "$2" lv "$3" "$MIG_PV"; }
+migration_op "$MIG_PV-copy" Copy "copy: {sourceNode: $A, pool: default, retainForSeconds: 3600}"
+check "the warm copy of the migration is made" eventually 120 is = Copied jp '{.status.state}' localcsiagentoperation "$MIG_PV-copy"
+kubectl patch localpathvolume "$MIG_PV" --type merge -p "{\"spec\":{\"node\":\"$B\"}}" >/dev/null
+check "a pinned volume a migration sends away stays sent, though no pod waits for it there" still 10 "$B" '{.spec.node}'
+check "and its warm copy is kept for the last pass" node_sh "$B" "test \"\$(cat /mnt/local-path-csi/incoming/$MIG_PV/data/file)\" = before"
+kubectl delete pod mig --wait=true >/dev/null
+claim_and_pod mig local "$A"
+# Refused by ControllerPublishVolume when the attachment on node A was gone, by NodePublishVolume
+# when the new pod took it over before.
+refused_on_source() {
+  event FailedAttachVolume "volume $MIG_PV is being migrated to node $B" \
+    || event FailedMount "volume $MIG_PV is being moved to node $B"
+}
+check "a pod that comes back to the source does not get the volume" eventually 120 refused_on_source
+check "and does not start" is = Pending jp '{.status.phase}' pod mig
+MIG_SYNC="$MIG_PV-sync-$(lv '{.metadata.generation}' "$MIG_PV")"
+migration_op "$MIG_SYNC" Sync "sync: {sourceNode: $A, pool: default, verify: Checksum}"
+check "the last pass of the migration runs" eventually 120 is = Copied jp '{.status.state}' localcsiagentoperation "$MIG_SYNC"
+check "and seals a copy of what the volume held" node_sh "$B" \
+  "test -e /mnt/local-path-csi/incoming/$MIG_PV/volume.json && test \"\$(cat /mnt/local-path-csi/incoming/$MIG_PV/data/file)\" = before"
+check "the controller leaves the handover to the migration" still 10 "$A" '{.status.node}'
+migration_op "$MIG_PV-cancel" Cancel
+check "a cancel of the migration is done" eventually 60 is = Completed jp '{.status.state}' localcsiagentoperation "$MIG_PV-cancel"
+check "then the move nobody waits for is called back" eventually 60 is = "$A" lv '{.spec.node}' "$MIG_PV"
+check "and the copy on the target is removed" eventually 120 node_sh "$B" "test ! -e /mnt/local-path-csi/incoming/$MIG_PV"
+check "the pod on the source gets its volume" kubectl wait pod/mig --for=condition=Ready --timeout=300s
+check "with what it held" pod_sh mig 'test "$(cat /data/file)" = before'
+kubectl delete localcsiagentoperation -l "$API_GROUP/client=e2e-mig" --wait=true >/dev/null
+kubectl delete pod mig --wait=true >/dev/null; kubectl delete pvc mig --wait=true >/dev/null
+check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$MIG_PV"
+
 echo "== events where kubectl describe shows them"
 check "pool events on the LocalPathNode" sh -c "kubectl describe localpathnode $A | grep -q PoolReady"
 

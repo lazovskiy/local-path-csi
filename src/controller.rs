@@ -1590,4 +1590,44 @@ mod tests {
         store.operations.lock().unwrap().insert("pv-1-cancel".into(), done);
         assert_eq!(free(&service, "b").await, 15 * GIB);
     }
+
+    /// A migration has sent the volume to node b after its warm copy. The move is the migration's:
+    /// no pod calls it back, nothing else copies the volume or hands it over, and the volume is
+    /// not deleted under it. Once the migration is cancelled, the move is an ordinary one again.
+    #[tokio::test(start_paused = true)]
+    async fn volume_a_migration_sends_away_goes_whatever_its_pods_do() {
+        use crate::api::testing::{operation, reported};
+        use crate::api::{OperationType, TransferState};
+        let (service, store) = floating_at_rest(GIB).await;
+        let before = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
+        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", before, "a");
+        store.operations.lock().unwrap().insert("pv-1-copy".into(), reported(copy, TransferState::Copied, Some(0)));
+        store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
+        let sent = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
+        // No pod waits for the volume on node b.
+        store.unwanted.lock().unwrap().insert(("pv-1".into(), "b".into()));
+        let _reconciler = relocating(&service, true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let volume = store.get("pv-1").unwrap();
+        assert_eq!((volume.spec.node.as_str(), volume.data_node()), ("b", "a"), "the move goes on");
+        assert_eq!(store.operations.lock().unwrap().len(), 1, "the migration asks for its own sync");
+
+        let error = service.publish("pv-1", "a").await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{}", error.message());
+        assert!(error.message().contains("being migrated to node b"), "{}", error.message());
+        service.unpublish("pv-1", "b").await.unwrap();
+        let error = service.delete("pv-1").await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{}", error.message());
+        assert_eq!(store.get("pv-1").unwrap().spec.node, "b", "neither a pod back on node a nor one gone from b");
+
+        let sync = operation(&format!("pv-1-sync-{sent}"), OperationType::Sync, "b", "m-1", "pv-1", sent, "a");
+        store.operations.lock().unwrap().insert("pv-1-sync".into(), reported(sync, TransferState::Copied, Some(0)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.get("pv-1").unwrap().data_node(), "a", "the migration hands its volumes over");
+
+        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", sent, "");
+        store.operations.lock().unwrap().insert("pv-1-cancel".into(), reported(cancel, TransferState::Completed, None));
+        until(&store, "the move nobody waits for is called back", |v| v.spec.node == "a").await;
+        assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
+    }
 }

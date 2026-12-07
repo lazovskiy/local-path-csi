@@ -55,6 +55,55 @@ pub fn wanted<'a>(volume: &'a LocalPathVolume, node: &str) -> Option<&'a str> {
     (moving && volume.destination() == Some(node)).then(|| volume.data_node())
 }
 
+/// The node `volume` has to be fetched from, when it is on its way to `node`: it follows its pod
+/// there ([`wanted`]), or a migration takes it there, whatever its mobility.
+pub fn sent<'a>(
+    volume: &'a LocalPathVolume,
+    node: &str,
+    operations: &[Arc<LocalCSIAgentOperation>],
+) -> Option<&'a str> {
+    wanted(volume, node).or_else(|| {
+        let migration = volume.migration(operations.iter().map(AsRef::as_ref));
+        migration.filter(|operation| operation.spec.node == node).map(|_| volume.data_node())
+    })
+}
+
+/// The volume, when the node `holder` may give it out to the node `asker` for the last pass of
+/// a migration, `operation`; `Err` is the refusal. Unlike [`may_fetch`] this does not wait for the
+/// volume to be detached from `holder`: a pod that came back there keeps the attachment, and
+/// gets no volume, since `NodePublishVolume` refuses a volume sent elsewhere. Whether anything
+/// has the volume mounted is for the caller to look at.
+pub fn may_finish<'a>(
+    volume: Option<&'a LocalPathVolume>,
+    operation: &LocalCSIAgentOperation,
+    name: &str,
+    holder: &str,
+    asker: &str,
+) -> Result<&'a LocalPathVolume, Refusal> {
+    let operation_name = operation.metadata.name.clone().unwrap_or_default();
+    let spec = &operation.spec;
+    if spec.kind != OperationType::Sync
+        || spec.node != asker
+        || spec.volume != name
+        || operation.source_node() != Some(holder)
+    {
+        return Err(Refusal::NotAsked {
+            operation: operation_name,
+            asker: asker.to_string(),
+            volume: name.to_string(),
+            holder: holder.to_string(),
+        });
+    }
+    let Some(volume) = volume else { return Err(Refusal::NoVolume(name.to_string())) };
+    if volume.data_node() != holder {
+        return Err(Refusal::NotHere { volume: name.to_string(), holder: holder.to_string() });
+    }
+    if !operation.syncs(volume) || volume.metadata.deletion_timestamp.is_some() {
+        return Err(Refusal::Outdated { operation: operation_name, volume: name.to_string() });
+    }
+    Ok(volume)
+}
+
 /// Why a node does not give a volume out. The node that asked is told it as a text, and
 /// writes it into the status of the volume.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -227,16 +276,20 @@ impl Gate for Holder {
         self.known(node, certificate, volume).await?;
         let asked = self.operations.get_opt(operation).await.map_err(self.api_error())?;
         let Some(asked) = asked else { return Err(Refusal::NoOperation(operation.to_string())) };
-        // A `Sync` is given out as every move is: only at rest.
-        if asked.spec.kind != OperationType::Copy {
-            return self.at_rest(node, volume).await;
-        }
         let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
-        let record = may_copy(record.as_ref(), &asked, volume, &self.node, node)?;
+        let (record, at_rest) = match asked.spec.kind {
+            OperationType::Copy => (may_copy(record.as_ref(), &asked, volume, &self.node, node)?, false),
+            // The last pass of a migration: at rest, but maybe still attached here.
+            OperationType::Sync if record.as_ref().is_some_and(|record| asked.for_migration(record)) => {
+                (may_finish(record.as_ref(), &asked, volume, &self.node, node)?, true)
+            }
+            // A `Sync` of a volume that follows its pod is given out as every move is.
+            _ => return self.at_rest(node, volume).await,
+        };
 
         let (pools, holder, pool_name, volume) =
             (self.pools.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
-        blocking(move || directory(&pools, &holder, &pool_name, &volume, false)).await
+        blocking(move || directory(&pools, &holder, &pool_name, &volume, at_rest)).await
     }
 }
 
@@ -312,7 +365,7 @@ fn asked<'a>(
     operations: &'a [Arc<LocalCSIAgentOperation>],
 ) -> Option<Asked<'a>> {
     let all = || operations.iter().map(AsRef::as_ref);
-    if let Some(source) = wanted(volume, node)
+    if let Some(source) = sent(volume, node, operations)
         && let Some(sync) = all().find(|operation| operation.syncs(volume))
     {
         let verify = sync.spec.sync.as_ref().and_then(|sync| sync.verify).unwrap_or_default();
@@ -482,6 +535,7 @@ impl Receiver {
                 uid: asked.volume.metadata.uid.clone(),
                 operation: asked.operation.metadata.name.clone().unwrap_or_default(),
                 generation: asked.operation.spec.volume_generation,
+                migration: asked.operation.for_migration(asked.volume),
                 work: asked.work,
                 started: api::time(unix_now()),
             };
@@ -575,6 +629,9 @@ struct Fetch {
     operation: String,
     /// The generation of the volume the operation was asked for.
     generation: i64,
+    /// Whether the operation is done for a migration, which takes the volume whatever its
+    /// mobility.
+    migration: bool,
     work: Work,
     /// When the node started on the volume.
     started: Time,
@@ -700,6 +757,12 @@ async fn still_wanted(context: &Context, fetch: &Fetch) -> Result<Option<LocalPa
     let volume = context.volumes.get_opt(&fetch.name).await?;
     let wanted = |volume: &LocalPathVolume| {
         let asked = match fetch.work {
+            // Called back by sending the volume elsewhere, a migration too.
+            Work::Sync { .. } if fetch.migration => {
+                volume.destination() == Some(context.node.as_str())
+                    && volume.data_node() == fetch.source
+                    && volume.metadata.deletion_timestamp.is_none()
+            }
             Work::Sync { .. } => wanted(volume, &context.node) == Some(fetch.source.as_str()),
             Work::Copy => {
                 volume.data_node() == fetch.source
@@ -923,6 +986,54 @@ mod tests {
     fn at_generation_3(mut volume: LocalPathVolume) -> LocalPathVolume {
         volume.metadata.generation = Some(3);
         volume
+    }
+
+    #[test]
+    fn migration_takes_a_pinned_volume_to_where_its_chain_goes() {
+        use crate::api::testing::operation;
+        let sent_away = at_generation_3(volume(Mobility::Pinned, "b"));
+        let copy = Arc::new(operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 2, "a"));
+        assert_eq!(sent(&sent_away, "b", std::slice::from_ref(&copy)), Some("a"));
+        assert_eq!(sent(&sent_away, "c", std::slice::from_ref(&copy)), None, "another node");
+        assert_eq!(sent(&sent_away, "b", &[]), None, "a pinned volume goes nowhere by itself");
+        let floating = volume(Mobility::Floating, "b");
+        assert_eq!(sent(&floating, "b", &[]), Some("a"), "one that follows its pod does");
+    }
+
+    #[test]
+    fn last_pass_of_a_migration_waits_for_no_detach() {
+        use crate::api::testing::operation;
+        let mut sent_away = at_generation_3(volume(Mobility::Pinned, "b"));
+        // A pod came back to node a: the attachment stays there.
+        sent_away.status.as_mut().unwrap().attached_node = Some("a".into());
+        let sync = operation("pv-1-sync-3", OperationType::Sync, "b", "m-1", "pv-1", 3, "a");
+        assert!(sync.for_migration(&sent_away));
+        assert_eq!(may_finish(Some(&sent_away), &sync, "pv-1", "a", "b"), Ok(&sent_away));
+
+        let refusal = |volume: &LocalPathVolume, operation: &LocalCSIAgentOperation, holder: &str, asker: &str| {
+            may_finish(Some(volume), operation, "pv-1", holder, asker).unwrap_err().to_string()
+        };
+        assert_eq!(
+            refusal(&sent_away, &sync, "a", "c"),
+            "operation pv-1-sync-3 does not ask node c to copy volume pv-1 from node a"
+        );
+        let copy = operation("pv-1-sync-3", OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
+        assert_eq!(
+            refusal(&sent_away, &copy, "a", "b"),
+            "operation pv-1-sync-3 does not ask node b to copy volume pv-1 from node a"
+        );
+        let mut handed_over = sent_away.clone();
+        handed_over.status.as_mut().unwrap().node = Some("b".into());
+        assert_eq!(refusal(&handed_over, &sync, "a", "b"), "volume pv-1 is not on node a");
+        let earlier = operation("pv-1-sync-2", OperationType::Sync, "b", "m-1", "pv-1", 2, "a");
+        let outdated = "volume pv-1 has changed or moved since operation pv-1-sync-2 was asked for";
+        assert_eq!(refusal(&sent_away, &earlier, "a", "b"), outdated);
+        let called_back = at_generation_3(volume(Mobility::Pinned, "a"));
+        assert_eq!(
+            refusal(&called_back, &sync, "a", "b"),
+            "volume pv-1 has changed or moved since operation pv-1-sync-3 was asked for"
+        );
+        assert_eq!(may_finish(None, &sync, "pv-1", "a", "b").unwrap_err().to_string(), "volume pv-1 does not exist");
     }
 
     #[test]

@@ -333,6 +333,13 @@ impl LocalCSIAgentOperation {
             && source == Some(volume.data_node())
     }
 
+    /// Whether the operation is done for a migration of `volume`: for a client other than the
+    /// volume itself, which is the client of the move of a volume that follows its pod.
+    pub fn for_migration(&self, volume: &LocalPathVolume) -> bool {
+        let client = &self.spec.client_ref;
+        client.kind != LocalPathVolume::kind(&()) || Some(client.name.as_str()) != volume.metadata.name.as_deref()
+    }
+
     /// What the agent last reported, when it was about this operation.
     pub fn state(&self) -> Option<TransferState> {
         self.status.as_ref()?.state
@@ -669,6 +676,34 @@ impl LocalPathVolume {
     /// The node the volume is on its way to, when it is not where its data is.
     pub fn destination(&self) -> Option<&str> {
         Some(self.spec.node.as_str()).filter(|node| *node != self.data_node())
+    }
+
+    /// An operation of the migration that takes the volume where it is sent now, while that
+    /// migration is under way. A migration is a client other than the volume itself: its chain on
+    /// the node the volume is sent to decides the move, not the pods. It is over when its
+    /// `Cancel` is done, or when its `Sync` has copied an earlier generation of the volume: the
+    /// volume has been sent somewhere since.
+    pub fn migration<'a, I>(&self, all: I) -> Option<&'a LocalCSIAgentOperation>
+    where
+        I: IntoIterator<Item = &'a LocalCSIAgentOperation> + Clone,
+    {
+        let (name, node) = (self.metadata.name.as_deref()?, self.destination()?);
+        if self.metadata.deletion_timestamp.is_some() {
+            return None;
+        }
+        let ours =
+            |op: &LocalCSIAgentOperation| op.spec.volume == name && op.spec.node == node && op.for_migration(self);
+        let over = |op: &LocalCSIAgentOperation| match op.spec.kind {
+            OperationType::Cancel => op.state() == Some(TransferState::Completed),
+            OperationType::Sync => {
+                op.state() == Some(TransferState::Copied) && self.metadata.generation != Some(op.spec.volume_generation)
+            }
+            OperationType::Copy | OperationType::Unknown => false,
+        };
+        let ended =
+            |op: &LocalCSIAgentOperation| all.clone().into_iter().any(|other| other.same_chain(op) && over(other));
+        let moving = |op: &LocalCSIAgentOperation| matches!(op.spec.kind, OperationType::Copy | OperationType::Sync);
+        all.clone().into_iter().find(|op| ours(op) && moving(op) && !ended(op))
     }
 
     /// The patch that takes the finalizer of the driver off the volume and lets it go; `None`
@@ -1033,6 +1068,47 @@ mod tests {
             volume.metadata.generation = Some(3);
             volume.status = Some(LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
             volume
+        }
+
+        #[test]
+        fn volume_is_migrated_while_a_chain_of_another_client_to_where_it_is_sent_is_under_way() {
+            // Sent to node b by the migration: generation 4.
+            let mut sent = volume();
+            sent.spec.node = "b".into();
+            sent.metadata.generation = Some(4);
+            let copy = reported(operation("c", Copy, "b", "m-1", "pv-1", 3, "a"), TransferState::Copied, Some(0));
+            let name = |all: &[LocalCSIAgentOperation]| {
+                sent.migration(all).and_then(|operation| operation.metadata.name.clone())
+            };
+
+            assert_eq!(name(std::slice::from_ref(&copy)), Some("c".into()), "after the warm copy, before the sync");
+            assert_eq!(volume().migration(std::slice::from_ref(&copy)), None, "a volume at rest goes nowhere");
+            let elsewhere = operation("c", Copy, "c", "m-1", "pv-1", 3, "a");
+            assert_eq!(sent.migration(std::slice::from_ref(&elsewhere)), None, "a chain to another node");
+            let mut deleted = sent.clone();
+            deleted.metadata.deletion_timestamp = Some(time(1));
+            assert_eq!(deleted.migration(std::slice::from_ref(&copy)), None, "a volume that is being deleted");
+
+            let sync = operation("s", Sync, "b", "m-1", "pv-1", 4, "a");
+            let copied = reported(sync.clone(), TransferState::Copied, Some(0));
+            assert!(name(&[copy.clone(), sync]).is_some());
+            assert!(name(&[copy.clone(), copied.clone()]).is_some(), "copied, and waiting to be handed over");
+            let mut later = sent.clone();
+            later.metadata.generation = Some(5);
+            assert_eq!(later.migration(&[copy.clone(), copied]), None, "the volume was sent again since");
+
+            let cancel = operation("x", Cancel, "b", "m-1", "pv-1", 4, "");
+            assert!(name(&[copy.clone(), cancel.clone()]).is_some(), "being cancelled");
+            let cancelled = reported(cancel, TransferState::Completed, Some(0));
+            assert_eq!(name(&[copy.clone(), cancelled.clone()]), None, "cancelled");
+            let again = operation("c2", Copy, "b", "m-2", "pv-1", 4, "a");
+            assert_eq!(name(&[copy, cancelled, again]), Some("c2".into()), "another migration after it");
+
+            let mut follows = operation("s", Sync, "b", "pv-uid", "pv-1", 4, "a");
+            follows.spec.client_ref.kind = LocalPathVolume::kind(&()).into_owned();
+            follows.spec.client_ref.name = "pv-1".into();
+            assert!(!follows.for_migration(&sent));
+            assert_eq!(sent.migration(&[follows]), None, "the volume follows its pod");
         }
 
         #[test]

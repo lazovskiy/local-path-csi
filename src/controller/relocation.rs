@@ -24,9 +24,11 @@ use crate::store::Store;
 /// How long an operation that is done with is kept, as a record of what was done.
 const KEEP_OPERATIONS: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// Whether the node the volume was sent to reports a complete copy of it.
-pub(super) fn copied(sync: Option<&LocalCSIAgentOperation>) -> bool {
-    sync.is_some_and(|sync| sync.state() == Some(TransferState::Copied))
+/// Whether the node `volume` was sent to reports a complete copy of it, which hands the volume
+/// over. The copy of a migration does not: the migration hands its volumes over itself, all of a
+/// group at once, and never one it is calling back.
+pub(super) fn copied(sync: Option<&LocalCSIAgentOperation>, volume: &LocalPathVolume) -> bool {
+    sync.is_some_and(|sync| sync.state() == Some(TransferState::Copied) && !sync.for_migration(volume))
 }
 
 /// The operation that copies `volume` to the node it is sent to, done for the volume itself;
@@ -169,6 +171,10 @@ impl<S: Store> ControllerService<S> {
         if let Some(sync) = self.sync_of(volume).await? {
             return Ok(Some(sync));
         }
+        // The migration asks for its own, when the pods have let the volume go.
+        if self.migration_of(volume).await?.is_some() {
+            return Ok(None);
+        }
         let Some(operation) = sync_operation(volume) else { return Ok(None) };
         let target = self.store.node(&operation.spec.node).await?;
         let capable = target
@@ -199,12 +205,26 @@ impl<S: Store> ControllerService<S> {
         Ok(())
     }
 
+    /// The operation of the migration that takes the volume where it is sent now, while it is
+    /// under way: see [`LocalPathVolume::migration`]. The migration decides that move, not the
+    /// pods.
+    pub(super) async fn migration_of(
+        &self,
+        volume: &LocalPathVolume,
+    ) -> Result<Option<LocalCSIAgentOperation>, Status> {
+        let operations = self.store.operations().await?;
+        Ok(volume.migration(operations.iter()).cloned())
+    }
+
     /// Whether something still waits for the volume on `node`. When nothing does, a volume on
-    /// its way there is left where it is.
+    /// its way there is left where it is - unless a migration takes it there.
     pub(super) async fn still_wanted(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, Status> {
         let name = volume.metadata.name.as_deref().unwrap_or_default();
         if self.store.attachment_wanted(name, node).await? {
             return Ok(true);
+        }
+        if self.migration_of(volume).await?.is_some() {
+            return Ok(false);
         }
         if volume.destination() == Some(node) {
             let source = volume.data_node();
@@ -248,8 +268,12 @@ impl<S: Store> ControllerService<S> {
                     for volume in volumes.iter().filter(|volume| volume.metadata.deletion_timestamp.is_none()) {
                         let Some(node) = volume.destination() else { continue };
                         let step = async {
+                            // The migration hands its volumes over, all of a group at once.
+                            if self.migration_of(volume).await?.is_some() {
+                                return Ok(());
+                            }
                             let sync = self.sync_of(volume).await?;
-                            if copied(sync.as_ref()) {
+                            if copied(sync.as_ref(), volume) {
                                 return self.hand_over(volume, node).await;
                             }
                             if self.still_wanted(volume, node).await? && sync.is_none() {

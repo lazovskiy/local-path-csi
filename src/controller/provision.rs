@@ -135,6 +135,14 @@ impl<S: Store> ControllerService<S> {
         let Some(volume) = self.store.volume(name).await? else {
             return Ok(());
         };
+        // Its data is on two nodes, and which one is the volume the migration decides.
+        if let Some(migration) = self.migration_of(&volume).await? {
+            let client = &migration.spec.client_ref;
+            return Err(Status::failed_precondition(format!(
+                "volume {name} is being migrated to node {} by {} {}: it is deleted once the migration is over",
+                migration.spec.node, client.kind, client.name
+            )));
+        }
         tracing::info!(volume = %name, "deleting volume");
         self.store.delete_volume(name).await?;
         // A node that left the cluster for good has no agent to remove the data. Should the node

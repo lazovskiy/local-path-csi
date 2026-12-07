@@ -146,16 +146,29 @@ A chain is open until:
 What is left after the handover - the PersistentVolume of a `Pinned` volume - the migration
 keeps track of in its own status.
 
-A volume with an open chain is on its way:
+While a chain is open, the size of its volume is taken of the pool of the executing node (see
+[Room](#room)). Between `Copy` and `Sync` no operation runs, and the room is still taken: that is
+why it goes by the chain and not by the running operations. One function computes whether a chain
+is open (`LocalCSIAgentOperation::chain_open`).
 
-- its size is taken of the pool of the executing node (see [Room](#room));
-- `DeleteVolume` refuses it;
-- the leader loop that hands over and calls back moves of `Floating` volumes leaves it alone.
+A volume is being migrated while it is sent to a node (`spec.node`) and a chain of a client other
+than the volume itself goes to that node and has not ended. The chain ends when its `Cancel` is
+done, or when its `Sync` has copied an earlier generation of the volume: the volume was sent
+somewhere since. Before the fence the volume is not sent anywhere, and nothing below applies yet.
+One function computes it (`LocalPathVolume::migration`). A volume being migrated is the
+migration's:
 
-Between `Copy` and `Sync` no operation runs, and the volume is still on its way: the copy takes
-room on the target, and the volume may be fenced. That is why being on the way is a property of
-the chain and not of the running operations. One function computes whether a chain is open
-(`LocalCSIAgentOperation::chain_open`), and everything above uses it.
+- `DeleteVolume` refuses it: its data is on two nodes, and which one is the volume the migration
+  decides;
+- the controller does not call the move back when no pod waits for the volume on the target,
+  when a pod comes back to the source (`ControllerPublishVolume` there refuses), or when the
+  attachment on the target goes;
+- the controller asks for no `Sync` of its own, and never hands the volume over on the `Sync` of
+  a migration: the migration hands its volumes over, all of a group at once;
+- the agents copy the volume whatever its mobility, and the agent of the target keeps the warm
+  copy after the fence has made another generation of the volume;
+- the source gives the last pass out once nothing has the volume mounted, without waiting for the
+  detach: a pod that came back there keeps the attachment and gets no volume.
 
 The controller removes closed chains older than 7 days. Open chains are kept while their volume
 exists; the operations of a deleted volume go with it.
@@ -355,26 +368,25 @@ target. The writer is a StatefulSet pod running Python. Every second it writes a
    after the eviction (termination grace 1 s). The detach and the attach on the target took
    about 1 s. Until then the new pod shows a `Multi-Attach error`, which is expected.
 
-### What the migration loop has to change
+### What the checks changed
 
-The checks found what the code of the agents does not do yet for a `Pinned` volume. Steps 3 and 4
-ran on a build with the first two changes made by hand.
+The checks found what the agents did not do for a `Pinned` volume; steps 3 and 4 ran on a build
+with the first two changes made by hand. The code now does all of it, as
+[Chains](#chains) describes:
 
-- `moving::wanted` takes only a `Floating` volume for one on its way. The target does not take a
-  `Sync` of a `Pinned` volume, and `may_fetch` on the source refuses it (`NotSent`). A volume with
-  an open chain of a migration to the node has to count as on its way.
-- `may_fetch` refuses while `status.attachedNode` is set. A pod that comes back to the source
-  keeps the attachment there, so the last pass would wait as long as that pod exists. The check
-  of bind mounts (`at_rest`) is what keeps the copy consistent, as [Fencing](#fencing) says. The
-  check of the attachment goes.
-- The fence changes `spec.node` and so the generation of the volume. The `Copy`, asked for the
-  generation before, no longer counts as a copy of the volume as it is now. The agent of the
-  target then removed the warm copy, before the `Sync` came, because the `Pinned` volume did not
-  count as on its way there. With the first change the copy is kept, and the `Sync` starts from
-  it.
-- The target reports a `Sync` to the operation named `<volume>-sync-<generation>`, whatever the
-  name of the `Sync` it took. The `Sync` of a migration has that name, with the generation after
-  the fence. It shares it with the move of a `Floating` volume: one `Sync` per volume and
-  generation.
-- Not tried yet: turning on `STAGE_UNSTAGE_VOLUME` on a cluster with volumes already mounted,
-  for the thin-LVM backend.
+- the agents took only a `Floating` volume for one on its way, so the target did not take the
+  `Sync` of a `Pinned` volume and the source refused it;
+- the source waited for the detach (`status.attachedNode`) before the last pass, which a pod that
+  came back to the source would have held up for as long as it existed. The detach is still
+  waited for when a volume follows its pod: the pod on the target is not attached before the one
+  on the source is detached anyway;
+- the fence changes `spec.node` and so the generation of the volume, and the `Copy` asked for the
+  generation before no longer counts as a copy of the volume as it is now. The agent of the
+  target removed the warm copy before the `Sync` came.
+
+The target reports a `Sync` to the operation named `<volume>-sync-<generation>`, whatever the name
+of the `Sync` it took. The `Sync` of a migration has that name, with the generation after the
+fence: one `Sync` per volume and generation, as for the move of a `Floating` volume.
+
+Not tried yet: turning on `STAGE_UNSTAGE_VOLUME` on a cluster with volumes already mounted, for
+the thin-LVM backend.

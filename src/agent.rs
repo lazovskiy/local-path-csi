@@ -27,7 +27,7 @@ use crate::backend::{Backend, Pools};
 use crate::config::{Config, Pool};
 use crate::events::{Events, Notice};
 use crate::metrics::{AgentCounters, TrashSample, VolumeSample, count};
-use crate::moving::{Receiver, wanted};
+use crate::moving::{Receiver, sent, wanted};
 use crate::pool::{self, Unusable};
 use crate::quota::Limits;
 use crate::tls::Identity;
@@ -637,7 +637,11 @@ impl Agent {
                 receiver.sync(&all, &asked).await;
             }
             let busy = |name: &str| receiver.as_ref().is_some_and(|r| r.busy(name));
-            let kept = |volume: &LocalPathVolume| kept_copy(volume, &self.node, &asked, unix_now());
+            // A migration sends the volume here after its `Copy`, and so makes another generation
+            // of it: the copy is kept as the base of the `Sync` that comes next.
+            let kept = |volume: &LocalPathVolume| {
+                kept_copy(volume, &self.node, &asked, unix_now()) || sent(volume, &self.node, &asked).is_some()
+            };
             for (status, backend) in ready {
                 let pool = backend.pool();
                 if let Err(e) = self.clear_incoming(backend, &all, &busy, &kept).await {
