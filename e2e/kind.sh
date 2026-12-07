@@ -376,7 +376,9 @@ check "both are told in events" eventually 30 sh -c "kubectl get events -A --fie
 check "the restore mark is cleared" eventually 30 is = "" jp "{.metadata.labels.${API_GROUP//./\\.}/restore-pv}" localpathvolume "$PV"
 check "and the volume is an orphan no more" eventually 60 is = Ready jp '{.status.phase}' localpathvolume "$PV"
 check "nor by its condition" eventually 30 is = True/Provisioned readiness "$PV"
-claim_and_pod kept local-kept
+# The pod goes where the data is: applied with an unbound claim, the scheduler can
+# place it elsewhere while the claim binds to the restored PersistentVolume.
+claim_and_pod kept local-kept "$NODE"
 check "a claim of the same name gets the volume" eventually 60 is = "$PV" jp '{.spec.volumeName}' pvc kept
 check "and its pod finds the data" sh -c "kubectl wait pod/kept --for=condition=Ready --timeout=180s && test \"\$(kubectl exec kept -- cat /data/file)\" = precious"
 kubectl delete pod kept --wait=true >/dev/null; kubectl delete pvc kept --wait=true >/dev/null
