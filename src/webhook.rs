@@ -144,6 +144,37 @@ fn claims(pod: &Pod) -> Vec<&str> {
     volumes.filter_map(|v| Some(v.persistent_volume_claim.as_ref()?.claim_name.as_str())).collect()
 }
 
+/// Requires the node `node` of every term of the required affinity: what the webhook asks of a
+/// pod whose volumes a migration has sent there.
+pub fn with_target(affinity: Option<&Affinity>, node: &str) -> Affinity {
+    let mut result = affinity.cloned().unwrap_or_default();
+    let node_affinity = result.node_affinity.get_or_insert_with(NodeAffinity::default);
+    let required = node_affinity
+        .required_during_scheduling_ignored_during_execution
+        .get_or_insert_with(|| NodeSelector { node_selector_terms: Vec::new() });
+    if required.node_selector_terms.is_empty() {
+        required.node_selector_terms.push(NodeSelectorTerm::default());
+    }
+    let requirement = node_name("In", node);
+    for term in &mut required.node_selector_terms {
+        let fields = term.match_fields.get_or_insert_with(Vec::new);
+        if !fields.contains(&requirement) {
+            fields.push(requirement.clone());
+        }
+    }
+    result
+}
+
+/// What the webhook does to a new pod.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Admission {
+    /// The affinity to give the pod, when it changes.
+    pub affinity: Option<Affinity>,
+    /// The uid of the migration that has sent a volume of the pod to another node: the pod is
+    /// bound to that node and marked with the migration.
+    pub migration: Option<String>,
+}
+
 /// The affinity to give a pod created in `namespace`, or `None` to leave it as it is.
 pub async fn affinity_for<S: Inventory + Cluster + Operations>(
     store: &S,
@@ -151,26 +182,61 @@ pub async fn affinity_for<S: Inventory + Cluster + Operations>(
     pod: &Pod,
     agent_timeout_seconds: u64,
 ) -> Result<Option<Affinity>, StoreError> {
+    Ok(admission_for(store, namespace, pod, agent_timeout_seconds).await?.affinity)
+}
+
+/// What to do to a pod created in `namespace`. A volume being migrated binds the pod to the
+/// target of the migration: on any other node the pod would not get the volume. Any other
+/// `Floating` volume draws it to its data.
+pub async fn admission_for<S: Inventory + Cluster + Operations>(
+    store: &S,
+    namespace: &str,
+    pod: &Pod,
+    agent_timeout_seconds: u64,
+) -> Result<Admission, StoreError> {
     let spec = pod.spec.as_ref();
     // A pod that names its node is not placed by the scheduler.
     if spec.is_none_or(|spec| spec.node_name.as_ref().is_some_and(|node| !node.is_empty())) {
-        return Ok(None);
+        return Ok(Admission::default());
     }
-    let mut floating = Vec::new();
+    let mut volumes_of_pod = Vec::new();
     for claim in claims(pod) {
         let Some(name) = store.claim_volume(namespace, claim).await? else { continue };
-        if let Some(volume) = store.volume(&name).await?.filter(|v| v.spec.mobility == Mobility::Floating) {
-            floating.push(volume);
+        if let Some(volume) = store.volume(&name).await? {
+            volumes_of_pod.push(volume);
         }
     }
-    if floating.is_empty() {
-        return Ok(None);
+    if volumes_of_pod.is_empty() {
+        return Ok(Admission::default());
     }
-    let (nodes, volumes, operations) = (store.nodes().await?, store.volumes().await?, store.operations().await?);
-    let now = crate::unix_now();
-    let advise = |volume| advice(volume, &nodes, &volumes, &operations, now, agent_timeout_seconds);
-    let advice: Vec<Advice> = floating.iter().filter_map(advise).collect();
-    Ok(with_advice(spec.and_then(|spec| spec.affinity.as_ref()), &advice))
+    let operations = store.operations().await?;
+    // A pod of a `Pinned` volume goes where its PersistentVolume says: the migration of such a
+    // volume is not admitted until it can point the PersistentVolume to the target.
+    let migrated: Vec<(String, String)> = volumes_of_pod
+        .iter()
+        .filter(|volume| volume.spec.mobility == Mobility::Floating)
+        .filter_map(|volume| volume.migration(operations.iter()))
+        .map(|op| (op.spec.node.clone(), op.spec.client_ref.uid.clone()))
+        .collect();
+    let floating: Vec<&LocalPathVolume> = volumes_of_pod
+        .iter()
+        .filter(|v| v.spec.mobility == Mobility::Floating && v.migration(operations.iter()).is_none())
+        .collect();
+    let original = spec.and_then(|spec| spec.affinity.as_ref());
+    let mut affinity = None;
+    if !floating.is_empty() {
+        let (nodes, volumes) = (store.nodes().await?, store.volumes().await?);
+        let now = crate::unix_now();
+        let advise =
+            |volume: &&LocalPathVolume| advice(volume, &nodes, &volumes, &operations, now, agent_timeout_seconds);
+        let advice: Vec<Advice> = floating.iter().filter_map(advise).collect();
+        affinity = with_advice(original, &advice);
+    }
+    // The volumes of a pod move together: one migration, one target.
+    let Some((target, uid)) = migrated.into_iter().next() else { return Ok(Admission { affinity, migration: None }) };
+    let pinned = with_target(affinity.as_ref().or(original), &target);
+    let affinity = (Some(&pinned) != original).then_some(pinned);
+    Ok(Admission { affinity, migration: Some(uid) })
 }
 
 /// The part of an `admission.k8s.io/v1` AdmissionReview the webhook reads.
@@ -208,16 +274,32 @@ pub async fn review<S: Inventory + Cluster + Operations>(
     let (namespace, name) = (&request.namespace, &request.name);
     let mut response = json!({"uid": request.uid, "allowed": true});
     if let Some(pod) = &request.object {
-        match affinity_for(store, namespace, pod, agent_timeout_seconds).await {
-            Ok(None) => {}
-            Ok(Some(affinity)) => {
+        match admission_for(store, namespace, pod, agent_timeout_seconds).await {
+            Ok(Admission { affinity: None, migration: None }) => {}
+            Ok(Admission { affinity, migration }) => {
                 // `add` replaces a member that exists.
-                let patch = json!([{"op": "add", "path": "/spec/affinity", "value": affinity}]);
+                let mut patch = Vec::new();
+                if let Some(affinity) = affinity {
+                    patch.push(json!({"op": "add", "path": "/spec/affinity", "value": affinity}));
+                }
+                if let Some(uid) = &migration {
+                    let key = crate::migration_annotation();
+                    if pod.metadata.annotations.is_none() {
+                        patch.push(json!({"op": "add", "path": "/metadata/annotations", "value": {key: uid}}));
+                    } else {
+                        let path = format!("/metadata/annotations/{}", key.replace('~', "~0").replace('/', "~1"));
+                        patch.push(json!({"op": "add", "path": path, "value": uid}));
+                    }
+                }
                 let patch = serde_json::to_vec(&patch)?;
                 response["patchType"] = json!("JSONPatch");
                 // Bytes travel base64-encoded.
                 response["patch"] = json!(ByteString(patch));
-                tracing::info!(%namespace, pod = %name, "the pod is steered to the data of its volumes");
+                if migration.is_some() {
+                    tracing::info!(%namespace, pod = %name, "the pod is bound to the node a migration takes its volumes to");
+                } else {
+                    tracing::info!(%namespace, pod = %name, "the pod is steered to the data of its volumes");
+                }
             }
             Err(e) => tracing::warn!(%namespace, pod = %name, error = %e, "the pod is let through as it is"),
         }

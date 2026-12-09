@@ -41,9 +41,11 @@ Every agent metric has the `node` label.
 
 | Metric | Description |
 |---|---|
-| `local_path_csi_volume_moving` | `1` for a volume on its way to another node. Labels: `persistentvolume`, `namespace`, `persistentvolumeclaim`, `source`, `target` and `state` (`Pending`, `Queued`, `Copying`, `Copied`, `Failed`). |
+| `local_path_csi_volume_moving` | `1` for a volume on its way to another node. Labels: `persistentvolume`, `namespace`, `persistentvolumeclaim`, `source`, `target` and `state` (`Pending`, `Migrating`, `Queued`, `Copying`, `Copied`, `Failed`). `Migrating`: a migration waits for the pods to let the volume go. |
 | `local_path_csi_volume_moving_received_bytes` | What has arrived of a volume on its way. The same labels without `state`. Absent in a pool without quota. |
 | `local_path_csi_volumes` | Volumes by `node`, `pool`, `mobility` and `phase`. |
+| `local_path_csi_migration` | `1` for every `LocalVolumeMigration`. Labels: `namespace`, `name`, `target` and `phase` (`Pending` until it is admitted). |
+| `local_path_csi_migration_downtime_seconds` | Seconds from the cutover of a migration to the handover of its volumes. |
 | `local_path_csi_pool_allocated_bytes` | Total size of the volumes of a pool, including the volumes on their way to the node and the ones a warm copy (`LocalCSIAgentOperation` of type `Copy`) is made of on the node. |
 | `local_path_csi_pool_free_bytes` | Free space of a pool as reported to the scheduler. |
 | `local_path_csi_node_agent_alive`, `local_path_csi_node_report_age_seconds` | Whether the agent of a node reports, and the age of its last report. |
@@ -64,8 +66,8 @@ file. They fire when:
 
 ## Events
 
-Events are written on the `LocalPathVolume` and its claim, or on the `LocalPathNode`. Events about
-a move are also written on the pods that wait for the volume.
+Events are written on the `LocalPathVolume` and its claim, on the `LocalPathNode`, or on the
+`LocalVolumeMigration`. Events about a move are also written on the pods that wait for the volume.
 
 | Reason | When |
 |---|---|
@@ -79,4 +81,7 @@ a move are also written on the pods that wait for the volume.
 | `VolumeMoving`, `VolumeMoved` | A volume moves to the node of its pod: the start, progress every 30 seconds, the arrival. |
 | `VolumeMoveFailed` | A copy failed and will be retried, or the target node cannot take the volume: it does not fit, the pool is not ready, or the agent does not report. |
 | `VolumeMoveCancelled` | The pod is gone or was scheduled elsewhere. The volume stays where it was. |
+| `MigrationStarted`, `MigrationCutover`, `PodEvicted`, `VolumesHandedOver`, `MigrationSucceeded` | The steps of a [migration](migration.md), on the `LocalVolumeMigration`. |
+| `MigrationRefused` | A migration cannot be done. The event says why. |
+| `MigrationRollingBack`, `MigrationFailed` | A migration is called back, and why; then it has failed. |
 | `VolumeCopyKept` | A node has a copy of a volume that is not older than the one the cluster uses. The copy is left for a person to check. |

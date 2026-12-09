@@ -16,7 +16,10 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, LocalPathVolumeSpec};
+use crate::api::{
+    LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, LocalPathVolumeSpec, LocalVolumeMigration,
+    LocalVolumeMigrationStatus,
+};
 use crate::sightings::Sightings;
 
 /// Why the store could not do what it was asked. What whoever asked is to do about it differs
@@ -142,6 +145,45 @@ pub trait Operations: Send + Sync + 'static {
     fn delete_operation(&self, name: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
+/// What an eviction came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Eviction {
+    /// The pod is on its way out, or was gone already.
+    Evicted,
+    /// The API server refused it for now, a PodDisruptionBudget most of all: why, in its words.
+    Refused(String),
+}
+
+/// Migrations and the pods they move: what the loop of migrations works with.
+pub trait Migrations: Send + Sync + 'static {
+    /// Every migration there is.
+    fn migrations(&self) -> impl Future<Output = Result<Vec<LocalVolumeMigration>, StoreError>> + Send;
+    /// Writes the status of the migration, unless the migration has changed since it was read.
+    /// Returns when what is read next shows the write; `false` when it lost to another.
+    fn set_migration_status(
+        &self,
+        migration: &LocalVolumeMigration,
+        status: &LocalVolumeMigrationStatus,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// The pods of a namespace.
+    fn pods(
+        &self,
+        namespace: &str,
+    ) -> impl Future<Output = Result<Vec<k8s_openapi::api::core::v1::Pod>, StoreError>> + Send;
+    /// Evicts the pod through the Eviction API, which keeps to its PodDisruptionBudgets; with
+    /// `dry_run` only asks whether it would.
+    fn evict(
+        &self,
+        namespace: &str,
+        pod: &str,
+        dry_run: bool,
+    ) -> impl Future<Output = Result<Eviction, StoreError>> + Send;
+    /// Whether the cluster has the Node and lets pods be scheduled to it.
+    fn schedulable(&self, node: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Whether the pod webhook of the driver sees the pods created in the namespace.
+    fn webhook_covers(&self, namespace: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+}
+
 /// All of the above: what the CSI controller works with.
 pub trait Store: Inventory + Volumes + Cluster + Operations {}
 
@@ -171,6 +213,7 @@ pub struct Caches {
     /// The attachments of this driver only.
     pub attachments: reflector::Store<VolumeAttachment>,
     pub operations: reflector::Store<LocalCSIAgentOperation>,
+    pub migrations: reflector::Store<LocalVolumeMigration>,
     /// When the agents of the nodes were seen to report.
     sightings: Arc<Sightings>,
 }
@@ -181,6 +224,7 @@ pub struct Feeds {
     pub nodes: Writer<LocalPathNode>,
     pub attachments: Writer<VolumeAttachment>,
     pub operations: Writer<LocalCSIAgentOperation>,
+    pub migrations: Writer<LocalVolumeMigration>,
     /// Told of every node before the node is put into the cache.
     pub sightings: Arc<Sightings>,
 }
@@ -190,15 +234,17 @@ pub fn caches() -> (Caches, Feeds) {
     let (nodes, node_feed) = reflector::store();
     let (attachments, attachment_feed) = reflector::store();
     let (operations, operation_feed) = reflector::store();
+    let (migrations, migration_feed) = reflector::store();
     let sightings = Arc::new(Sightings::default());
     let feeds = Feeds {
         volumes: volume_feed,
         nodes: node_feed,
         attachments: attachment_feed,
         operations: operation_feed,
+        migrations: migration_feed,
         sightings: sightings.clone(),
     };
-    (Caches { volumes, nodes, attachments, operations, sightings }, feeds)
+    (Caches { volumes, nodes, attachments, operations, migrations, sightings }, feeds)
 }
 
 /// Watches the objects of `api` into the cache behind `feed`, until the process is stopped.
@@ -262,6 +308,8 @@ pub struct KubeStore {
     shown_within: Duration,
     /// How long a write that lost to another waits for the watch to show that other.
     moved_within: Duration,
+    /// The MutatingWebhookConfiguration of the pod webhook, when this process serves it.
+    webhook: Option<String>,
 }
 
 impl KubeStore {
@@ -272,7 +320,14 @@ impl KubeStore {
             caches,
             shown_within: Duration::from_secs(5),
             moved_within: Duration::from_secs(1),
+            webhook: None,
         }
+    }
+
+    /// Tells the store that this process serves the pod webhook, registered in `configuration`.
+    pub fn with_webhook(mut self, configuration: Option<String>) -> Self {
+        self.webhook = configuration;
+        self
     }
 
     pub fn with_patience(mut self, shown_within: Duration, moved_within: Duration) -> Self {
@@ -298,11 +353,14 @@ impl KubeStore {
         follow(Api::<VolumeAttachment>::all(client.clone()), feeds.attachments, "VolumeAttachments", own, |_| {});
         let operations = Api::<LocalCSIAgentOperation>::all(client.clone());
         follow(operations, feeds.operations, "LocalCSIAgentOperations", |_| true, |_| {});
+        let migrations = Api::<LocalVolumeMigration>::all(client.clone());
+        follow(migrations, feeds.migrations, "LocalVolumeMigrations", |_| true, |_| {});
         // The feeds live in tasks that never end.
         let _ = caches.volumes.wait_until_ready().await;
         let _ = caches.nodes.wait_until_ready().await;
         let _ = caches.attachments.wait_until_ready().await;
         let _ = caches.operations.wait_until_ready().await;
+        let _ = caches.migrations.wait_until_ready().await;
         Self::new(client, caches)
     }
 
@@ -582,6 +640,91 @@ impl Cluster for KubeStore {
     }
 }
 
+impl Migrations for KubeStore {
+    async fn migrations(&self) -> Result<Vec<LocalVolumeMigration>, StoreError> {
+        Ok(self.caches.migrations.state().iter().map(|migration| migration.as_ref().clone()).collect())
+    }
+
+    async fn set_migration_status(
+        &self,
+        migration: &LocalVolumeMigration,
+        status: &LocalVolumeMigrationStatus,
+    ) -> Result<bool, StoreError> {
+        let name = migration.metadata.name.as_deref().ok_or(StoreError::Unnamed)?;
+        let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
+        if migration.metadata.resource_version.as_deref().is_none_or(str::is_empty) {
+            return Err(StoreError::Unversioned { volume: name.to_string() });
+        }
+        let api = Api::<LocalVolumeMigration>::namespaced(self.client.clone(), namespace);
+        // The whole object with the version it was read at: the API server takes it only while
+        // the migration is still at that version.
+        let mut written = migration.clone();
+        written.status = Some(status.clone());
+        let written = match api.replace_status(name, &PostParams::default(), &written).await {
+            Ok(written) => written,
+            Err(kube::Error::Api(response)) if response.code == 409 || response.code == 404 => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let reference = ObjectRef::new(name).within(namespace);
+        let version = written.metadata.resource_version.as_deref();
+        let deadline = Instant::now() + self.shown_within;
+        loop {
+            let cached = self.caches.migrations.get(&reference);
+            // Gone from the cache: deleted since, which is past the write.
+            if cached.as_ref().is_none_or(|cached| caught_up(cached.metadata.resource_version.as_deref(), version)) {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Err(StoreError::NotShown { volume: name.to_string(), waited: self.shown_within });
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn pods(&self, namespace: &str) -> Result<Vec<k8s_openapi::api::core::v1::Pod>, StoreError> {
+        let pods: Api<k8s_openapi::api::core::v1::Pod> = Api::namespaced(self.client.clone(), namespace);
+        Ok(pods.list(&ListParams::default()).await?.items)
+    }
+
+    async fn evict(&self, namespace: &str, pod: &str, dry_run: bool) -> Result<Eviction, StoreError> {
+        let pods: Api<k8s_openapi::api::core::v1::Pod> = Api::namespaced(self.client.clone(), namespace);
+        let params = kube::api::EvictParams {
+            delete_options: None,
+            post_options: PostParams { dry_run, ..PostParams::default() },
+        };
+        match pods.evict(pod, &params).await {
+            Ok(_) => Ok(Eviction::Evicted),
+            Err(e) if not_found(&e) => Ok(Eviction::Evicted),
+            // 429: a PodDisruptionBudget does not allow it now; 500 with several budgets.
+            Err(kube::Error::Api(response)) if response.code == 429 || response.code == 500 => {
+                Ok(Eviction::Refused(response.message.clone()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn schedulable(&self, node: &str) -> Result<bool, StoreError> {
+        let nodes: Api<k8s_openapi::api::core::v1::Node> = Api::all(self.client.clone());
+        let node = nodes.get_opt(node).await?;
+        Ok(node.is_some_and(|node| !node.spec.and_then(|spec| spec.unschedulable).unwrap_or(false)))
+    }
+
+    async fn webhook_covers(&self, namespace: &str) -> Result<bool, StoreError> {
+        use k8s_openapi::api::admissionregistration::v1::MutatingWebhookConfiguration;
+        use kube::core::{Selector, SelectorExt};
+        let Some(configuration) = &self.webhook else { return Ok(false) };
+        let configurations: Api<MutatingWebhookConfiguration> = Api::all(self.client.clone());
+        let Some(configuration) = configurations.get_opt(configuration).await? else { return Ok(false) };
+        let pods = format!("pods.{}", crate::api_group());
+        let webhook = configuration.webhooks.unwrap_or_default().into_iter().find(|webhook| webhook.name == pods);
+        let Some(webhook) = webhook else { return Ok(false) };
+        let namespaces: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(self.client.clone());
+        let labels = namespaces.get_opt(namespace).await?.and_then(|n| n.metadata.labels).unwrap_or_default();
+        let selector = webhook.namespace_selector.unwrap_or_default();
+        Ok(Selector::try_from(selector).is_ok_and(|selector| selector.matches(&labels)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use k8s_openapi::api::core::v1::Pod;
@@ -683,6 +826,20 @@ pub mod memory {
         /// What somebody else does between a read of a call and the write that follows it: run
         /// once, right before the next write.
         pub meanwhile: Mutex<Option<Interference>>,
+        /// Migrations by (namespace, name).
+        pub migrations: Mutex<BTreeMap<(String, String), LocalVolumeMigration>>,
+        /// Pods by (namespace, name).
+        pub pods: Mutex<BTreeMap<(String, String), k8s_openapi::api::core::v1::Pod>>,
+        /// Pods evicted, in order, as (namespace, name).
+        pub evicted: Mutex<Vec<(String, String)>>,
+        /// Pods a PodDisruptionBudget keeps from eviction.
+        pub guarded: Mutex<BTreeSet<(String, String)>>,
+        /// Pods that take their time to stop: evicted, they stay, terminating.
+        pub lingering: Mutex<BTreeSet<(String, String)>>,
+        /// Nodes closed for scheduling.
+        pub cordoned: Mutex<BTreeSet<String>>,
+        /// Namespaces the pod webhook does not see.
+        pub unwatched: Mutex<BTreeSet<String>>,
     }
 
     pub type Interference = Box<dyn FnOnce(&MemoryStore) + Send>;
@@ -1011,6 +1168,106 @@ pub mod memory {
         async fn claim_volume(&self, namespace: &str, name: &str) -> Result<Option<String>, StoreError> {
             round_trip().await;
             Ok(self.bound.lock().unwrap().get(&(namespace.to_string(), name.to_string())).cloned())
+        }
+    }
+
+    impl MemoryStore {
+        /// Adds a migration as a user creates it: with a uid and a version.
+        pub fn add_migration(&self, mut migration: LocalVolumeMigration) {
+            let namespace = migration.metadata.namespace.get_or_insert_with(|| "default".into()).clone();
+            let name = migration.metadata.name.clone().unwrap_or_default();
+            migration.metadata.uid.get_or_insert_with(|| format!("uid-of-{name}"));
+            migration.metadata.resource_version = Some(self.next_version());
+            self.migrations.lock().unwrap().insert((namespace, name), migration);
+        }
+
+        pub fn migration(&self, namespace: &str, name: &str) -> Option<LocalVolumeMigration> {
+            self.migrations.lock().unwrap().get(&(namespace.to_string(), name.to_string())).cloned()
+        }
+
+        pub fn add_pod(&self, namespace: &str, pod: k8s_openapi::api::core::v1::Pod) {
+            let name = pod.metadata.name.clone().unwrap_or_default();
+            self.pods.lock().unwrap().insert((namespace.to_string(), name), pod);
+        }
+
+        pub fn pod(&self, namespace: &str, name: &str) -> Option<k8s_openapi::api::core::v1::Pod> {
+            self.pods.lock().unwrap().get(&(namespace.to_string(), name.to_string())).cloned()
+        }
+
+        fn next_version(&self) -> String {
+            let mut version = self.version.lock().unwrap();
+            *version += 1;
+            version.to_string()
+        }
+    }
+
+    impl Migrations for MemoryStore {
+        async fn migrations(&self) -> Result<Vec<LocalVolumeMigration>, StoreError> {
+            round_trip().await;
+            Ok(self.migrations.lock().unwrap().values().cloned().collect())
+        }
+
+        async fn set_migration_status(
+            &self,
+            migration: &LocalVolumeMigration,
+            status: &LocalVolumeMigrationStatus,
+        ) -> Result<bool, StoreError> {
+            round_trip().await;
+            let key = (
+                migration.metadata.namespace.clone().unwrap_or_default(),
+                migration.metadata.name.clone().unwrap_or_default(),
+            );
+            let version = self.next_version();
+            let mut migrations = self.migrations.lock().unwrap();
+            let Some(current) = migrations.get_mut(&key) else { return Ok(false) };
+            if current.metadata.resource_version != migration.metadata.resource_version {
+                return Ok(false);
+            }
+            current.status = Some(status.clone());
+            current.metadata.resource_version = Some(version);
+            Ok(true)
+        }
+
+        async fn pods(&self, namespace: &str) -> Result<Vec<k8s_openapi::api::core::v1::Pod>, StoreError> {
+            round_trip().await;
+            let pods = self.pods.lock().unwrap();
+            Ok(pods.iter().filter(|((ns, _), _)| ns == namespace).map(|(_, pod)| pod.clone()).collect())
+        }
+
+        async fn evict(&self, namespace: &str, pod: &str, dry_run: bool) -> Result<Eviction, StoreError> {
+            round_trip().await;
+            let key = (namespace.to_string(), pod.to_string());
+            if self.guarded.lock().unwrap().contains(&key) {
+                return Ok(Eviction::Refused(format!(
+                    "Cannot evict pod {pod} as it would violate the pod's disruption budget."
+                )));
+            }
+            if dry_run {
+                return Ok(Eviction::Evicted);
+            }
+            let mut pods = self.pods.lock().unwrap();
+            if !pods.contains_key(&key) {
+                return Ok(Eviction::Evicted);
+            }
+            self.evicted.lock().unwrap().push(key.clone());
+            if self.lingering.lock().unwrap().contains(&key) {
+                let epoch = k8s_openapi::jiff::Timestamp::UNIX_EPOCH;
+                let time = k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(epoch);
+                pods.get_mut(&key).expect("the pod").metadata.deletion_timestamp = Some(time);
+            } else {
+                pods.remove(&key);
+            }
+            Ok(Eviction::Evicted)
+        }
+
+        async fn schedulable(&self, node: &str) -> Result<bool, StoreError> {
+            round_trip().await;
+            Ok(self.cluster_nodes.lock().unwrap().contains(node) && !self.cordoned.lock().unwrap().contains(node))
+        }
+
+        async fn webhook_covers(&self, namespace: &str) -> Result<bool, StoreError> {
+            round_trip().await;
+            Ok(!self.unwatched.lock().unwrap().contains(namespace))
         }
     }
 

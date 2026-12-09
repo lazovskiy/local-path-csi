@@ -782,6 +782,105 @@ kubectl delete localcsiagentoperation -l "$API_GROUP/client=e2e-mig" --wait=true
 kubectl delete pod mig --wait=true >/dev/null; kubectl delete pvc mig --wait=true >/dev/null
 check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$MIG_PV"
 
+echo "== migration of a floating volume and its pod"
+# mover <grace seconds>: a Deployment whose pod appends a line to /data/log five times a second,
+# and whose shell does not stop on SIGTERM: it is killed when its grace period is over.
+mover() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mover}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: mover}}
+  template:
+    metadata: {labels: {app: mover}}
+    spec:
+      terminationGracePeriodSeconds: $1
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 2000}
+      containers:
+        - name: app
+          image: "busybox:1.37"
+          command: [sh, -c, '[ -e /data/log ] || echo first > /data/log; while :; do date >> /data/log; sleep 0.2; done']
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: mover}}]
+YAML
+}
+# migrate <name> <target> [extra spec]: a LocalVolumeMigration of the pods of the Deployment.
+migrate() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: $API_GROUP/v1alpha1
+kind: LocalVolumeMigration
+metadata: {name: $1}
+spec:
+  podSelector: {matchLabels: {app: mover}}
+  targetNode: $2
+  ${3:-}
+YAML
+}
+lvmig() { jp "$1" localvolumemigration "$2"; }
+mover_ready_on() { kubectl wait pods -l app=mover --for=condition=Ready --timeout=5s && test "$(kubectl get pods -l app=mover -o jsonpath='{.items[*].spec.nodeName}')" = "$1"; }
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: mover}
+spec: {accessModes: [ReadWriteOnce], storageClassName: local-floating, resources: {requests: {storage: 100Mi}}}
+YAML
+kubectl cordon "$B" >/dev/null
+mover 1
+check "a pod of a Deployment writes to a floating volume on node A" eventually 180 mover_ready_on "$A"
+kubectl uncordon "$B" >/dev/null
+MOVER_PV="$(jp '{.spec.volumeName}' pvc mover)"
+migrate there "$B"
+MIG_UID="$(lvmig '{.metadata.uid}' there)"
+check "a migration copies the volume to node B while the pod writes" eventually 120 is = Copied jp '{.status.state}' localcsiagentoperation "$MOVER_PV-copy-${MIG_UID:0:8}"
+check "it succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' there
+check "the volume is on node B" is = "$B/$B/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$MOVER_PV"
+check "and so is the pod" eventually 120 mover_ready_on "$B"
+check "which the webhook bound there for the migration" is = "$MIG_UID" sh -c "kubectl get pods -l app=mover -o jsonpath='{.items[0].metadata.annotations.${API_GROUP//./\\.}/migration}'"
+lines() { kubectl exec deploy/mover -- sh -c 'wc -l < /data/log'; }
+check "it finds what the pod on node A wrote" is = first kubectl exec deploy/mover -- head -1 /data/log
+LINES="$(lines)"
+check "and goes on writing" sh -c "sleep 2; test \"\$(kubectl exec deploy/mover -- sh -c 'wc -l < /data/log')\" -gt $LINES"
+check "the last pass compared contents" is = Checksum jp '{.spec.sync.verify}' localcsiagentoperation "$MOVER_PV-sync-$(lv '{.metadata.generation}' "$MOVER_PV")"
+check "the migration says how long the volume could not be mounted" test "$(lvmig '{.status.downtimeSeconds}' there)" -ge 0
+check "and tells in events" eventually 30 event MigrationSucceeded "the volumes and their pods are on node $B"
+check "the controller counts it" eventually 30 is = 1 metric controller "" "local_path_csi_migration{namespace=\"default\",name=\"there\",target=\"$B\",phase=\"Succeeded\"}"
+
+mover 60
+check "a pod that takes a minute to stop runs on node B" eventually 180 mover_ready_on "$B"
+migrate back "$A" "cutoverTimeout: 15s"
+check "a migration whose pod does not stop within its cutoverTimeout fails" eventually 180 is = Failed lvmig '{.status.phase}' back
+check "and says why" sh -c "kubectl get localvolumemigration back -o jsonpath='{.status.message}' | grep -q 'not let go within 15s'"
+check "the copy it made is cancelled" is = Completed jp '{.status.state}' localcsiagentoperation "$MOVER_PV-cancel-$(lvmig '{.metadata.uid}' back | cut -c1-8)"
+check "the volume stays on node B" is = "$B/$B" lv '{.spec.node}/{.status.node}' "$MOVER_PV"
+check "and its pod comes back there" eventually 180 mover_ready_on "$B"
+check "with its data" test "$(kubectl exec deploy/mover -- head -1 /data/log)" = first
+
+claim_and_pod bare local-floating "$A"
+kubectl wait pod/bare --for=condition=Ready --timeout=180s >/dev/null
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: $API_GROUP/v1alpha1
+kind: LocalVolumeMigration
+metadata: {name: bare}
+spec: {claims: [bare], targetNode: $B}
+YAML
+check "a pod nothing would start again is not evicted: the migration is refused" eventually 30 is = Failed lvmig '{.status.phase}' bare
+check "and says why" sh -c "kubectl get localvolumemigration bare -o jsonpath='{.status.message}' | grep -q 'pod bare has no controller'"
+check "the spec of a migration cannot be changed" sh -c "! kubectl patch localvolumemigration bare --type merge -p '{\"spec\":{\"targetNode\":\"$A\"}}'"
+check "a migration names claims or pods, not both" sh -c "! kubectl apply -f - <<YAML
+apiVersion: $API_GROUP/v1alpha1
+kind: LocalVolumeMigration
+metadata: {name: both}
+spec: {claims: [bare], podSelector: {matchLabels: {app: mover}}, targetNode: $B}
+YAML"
+kubectl delete localvolumemigration there back bare --wait=true >/dev/null
+kubectl delete deployment mover --wait=true >/dev/null; kubectl delete pod bare --wait=true >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc mover bare --wait=true >/dev/null
+check "the volume of a migration is removed when its claim is" eventually 120 gone localpathvolume "$MOVER_PV"
+
 echo "== events where kubectl describe shows them"
 check "pool events on the LocalPathNode" sh -c "kubectl describe localpathnode $A | grep -q PoolReady"
 

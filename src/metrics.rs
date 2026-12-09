@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility, PoolState, PoolStatus};
+use crate::api::{
+    LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, LocalVolumeMigration, Mobility, PoolState, PoolStatus,
+};
 use crate::compression::Traffic;
 use crate::controller::{room_in_pool, taken_in_pool};
 use crate::quota::Usage;
@@ -389,9 +391,12 @@ pub fn controller(
     page.family(
         "local_path_csi_volume_moving",
         "gauge",
-        "1 for a volume on its way to another node; state is what the receiving node reports: Pending (nothing yet), Queued, Copying, Copied or Failed.",
+        "1 for a volume on its way to another node; state is what the receiving node reports: Pending (nothing yet), Migrating (a migration waits for the pods to let the volume go), Queued, Copying, Copied or Failed.",
         moving.iter().map(|(volume, target)| {
-            let state = report(volume).and_then(|r| r.state).map(|s| format!("{s:?}")).unwrap_or_else(|| "Pending".into());
+            let state = report(volume).and_then(|r| r.state).map(|s| format!("{s:?}"));
+            // A migration asks for its last pass once the pods have let the volume go.
+            let waiting = if volume.migration(operations.iter()).is_some() { "Migrating" } else { "Pending" };
+            let state = state.unwrap_or_else(|| waiting.into());
             let mut labels = move_labels(volume, target);
             labels.push(("state", state));
             (labels, 1)
@@ -415,6 +420,38 @@ pub fn controller(
             let free = free.unwrap_or(0);
             (pool_label(node, pool), free)
         }),
+    );
+    page.0
+}
+
+/// The part of the metrics page of the controller about migrations.
+pub fn migrations(migrations: &[LocalVolumeMigration]) -> String {
+    let mut page = Page::default();
+    let labels = |migration: &LocalVolumeMigration| -> Labels {
+        vec![
+            ("namespace", migration.metadata.namespace.clone().unwrap_or_default()),
+            ("name", migration.metadata.name.clone().unwrap_or_default()),
+            ("target", migration.spec.target_node.clone()),
+        ]
+    };
+    page.family(
+        "local_path_csi_migration",
+        "gauge",
+        "1 for every LocalVolumeMigration, by its phase; Pending until it is admitted.",
+        migrations.iter().map(|migration| {
+            let phase = migration.status.as_ref().and_then(|s| s.phase);
+            let mut labels = labels(migration);
+            labels.push(("phase", phase.map(|p| format!("{p:?}")).unwrap_or_else(|| "Pending".into())));
+            (labels, 1)
+        }),
+    );
+    page.family(
+        "local_path_csi_migration_downtime_seconds",
+        "gauge",
+        "Seconds from the cutover of a migration to the handover of its volumes.",
+        migrations
+            .iter()
+            .filter_map(|migration| Some((labels(migration), migration.status.as_ref()?.downtime_seconds?))),
     );
     page.0
 }

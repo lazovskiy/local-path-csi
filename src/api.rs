@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub use compiled::{LocalCSIAgentOperationSpec, LocalPathNodeSpec, LocalPathVolumeSpec};
+pub use compiled::{LocalCSIAgentOperationSpec, LocalPathNodeSpec, LocalPathVolumeSpec, LocalVolumeMigrationSpec};
 
 /// Access mode of the claim a volume was created for.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
@@ -40,7 +40,7 @@ mod compiled {
 
     use super::{
         AccessMode, Claim, ClientRef, CopySpec, LocalCSIAgentOperationStatus, LocalPathNodeStatus,
-        LocalPathVolumeStatus, Mobility, OperationType, SyncSpec,
+        LocalPathVolumeStatus, LocalVolumeMigrationStatus, Mobility, OperationType, SyncSpec,
     };
 
     /// A volume: a directory in a pool on one node. Named after its PersistentVolume.
@@ -124,6 +124,36 @@ mod compiled {
         /// What `type: Copy` copies.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub copy: Option<CopySpec>,
+    }
+
+    /// A request to move volumes and the pods that use them to another node. The spec does not
+    /// change; deleting the object before the volumes are handed over calls the move back.
+    #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
+    #[kube(group = "local-path-csi.domik.fi", version = "v1alpha1", kind = "LocalVolumeMigration")]
+    #[kube(namespaced, status = "LocalVolumeMigrationStatus", shortname = "lvmig")]
+    #[kube(doc = "A request to move volumes and the pods that use them to another node.")]
+    #[kube(printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec.targetNode"}"#)]
+    #[kube(printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#)]
+    #[kube(printcolumn = r#"{"name":"Downtime","type":"integer","jsonPath":".status.downtimeSeconds"}"#)]
+    #[kube(printcolumn = r#"{"name":"Message","type":"string","jsonPath":".status.message","priority":1}"#)]
+    #[kube(printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LocalVolumeMigrationSpec {
+        /// Claims of the namespace to move. Every claim of this driver that their pods use has
+        /// to be among them: the volumes of a pod move together.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub claims: Vec<String>,
+        /// Pods of the namespace whose claims of this driver to move, instead of `claims`. They
+        /// have to run on one node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(schema_with = "super::label_selector_schema")]
+        pub pod_selector: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
+        /// The node to move the volumes to.
+        pub target_node: String,
+        /// How long the pods may take to let the volumes go once they are evicted: `30s`, `30m`,
+        /// `1h`. When they have not, the move is called back. `30m` when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cutover_timeout: Option<String>,
     }
 }
 
@@ -214,6 +244,111 @@ resource!(
     LocalCSIAgentOperationSpec,
     LocalCSIAgentOperationStatus
 );
+
+resource!(
+    /// A request to move volumes and the pods that use them to another node.
+    LocalVolumeMigration,
+    LocalVolumeMigrationSpec,
+    LocalVolumeMigrationStatus
+);
+
+/// Where a migration is. Each phase is written before what it stands for is done.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+pub enum MigrationPhase {
+    /// The target copies the volumes while the pods still run.
+    Precopying,
+    /// The volumes are sent to the target, their pods are evicted and the last pass runs.
+    CuttingOver,
+    /// The volumes are handed over; the pods are brought to the target. There is no way back.
+    Finishing,
+    Succeeded,
+    /// The move is called back: the volumes stay on their nodes.
+    RollingBack,
+    /// Refused, or called back.
+    Failed,
+    /// A phase a newer controller writes.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MigrationPhase {
+    /// Whether the migration is over.
+    pub fn finished(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed)
+    }
+}
+
+/// A volume of a migration, as it was when the migration was admitted.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MigratedVolume {
+    pub claim: String,
+    /// The LocalPathVolume.
+    pub volume: String,
+    #[serde(rename = "volumeUID")]
+    pub volume_uid: String,
+    /// The node that held the data.
+    pub source_node: String,
+}
+
+/// What the controller reports about a migration.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalVolumeMigrationStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<MigrationPhase>,
+    /// The volumes, fixed when the migration is admitted. One that is on the target already is
+    /// not among them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<MigratedVolume>,
+    /// What the migration waits for, or why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
+    #[schemars(schema_with = "time_schema")]
+    pub started_at: Option<Time>,
+    /// When the volumes were sent to the target and their pods evicted.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
+    #[schemars(schema_with = "time_schema")]
+    pub cutover_started_at: Option<Time>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
+    #[schemars(schema_with = "time_schema")]
+    pub completed_at: Option<Time>,
+    /// Seconds from the cutover to the handover: how long no node could mount the volumes. The
+    /// pods take longer to start again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downtime_seconds: Option<u64>,
+    /// How many times pods of the volumes that came up on another node than the target were
+    /// evicted after the handover.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub evictions: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// The schema of `metav1.LabelSelector`.
+fn label_selector_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {
+            "matchLabels": {"type": "object", "additionalProperties": {"type": "string"}},
+            "matchExpressions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "key": {"type": "string"},
+                        "operator": {"type": "string"},
+                        "values": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["key", "operator"],
+                },
+            },
+        },
+    })
+}
 
 /// What an operation does.
 ///
@@ -729,7 +864,7 @@ impl LocalPathVolume {
 /// chart renders the ones in its `files/crds/` with the group of its values.
 pub fn crds() -> Vec<(String, String)> {
     let group = crate::api_group();
-    [volume_crd(group), node_crd(group), operation_crd(group)]
+    [volume_crd(group), node_crd(group), operation_crd(group), migration_crd(group)]
         .into_iter()
         .map(|crd| (format!("{}.yaml", crd.metadata.name.as_deref().unwrap_or_default()), render(crd)))
         .collect()
@@ -773,6 +908,32 @@ fn operation_crd(group: &str) -> CustomResourceDefinition {
                     message: Some("the spec of an operation cannot be changed".into()),
                     ..Default::default()
                 }]);
+        }
+    }
+    crd
+}
+
+/// The definition of migrations: their spec cannot be changed once written, and names either
+/// claims or pods.
+fn migration_crd(group: &str) -> CustomResourceDefinition {
+    use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::ValidationRule;
+    let mut crd = in_group(compiled::LocalVolumeMigration::crd(), group);
+    for version in &mut crd.spec.versions {
+        let schema = version.schema.as_mut().and_then(|s| s.open_api_v3_schema.as_mut());
+        let spec = schema.and_then(|s| s.properties.as_mut()).and_then(|p| p.get_mut("spec"));
+        if let Some(spec) = spec {
+            let rule = |rule: &str, message: &str| ValidationRule {
+                rule: rule.into(),
+                message: Some(message.into()),
+                ..Default::default()
+            };
+            spec.x_kubernetes_validations = Some(vec![
+                rule("self == oldSelf", "the spec of a migration cannot be changed: delete it and create another"),
+                rule(
+                    "(has(self.claims) && size(self.claims) > 0) != has(self.podSelector)",
+                    "name either claims or a podSelector",
+                ),
+            ]);
         }
     }
     crd

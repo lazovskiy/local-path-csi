@@ -152,11 +152,11 @@ Each item of `storageClasses` creates one StorageClass. The chart declares `loca
 
 | Value | Default | Description |
 |---|---|---|
-| `webhook.enabled` | `true` | Mutating webhook for new pods. A pod prefers the node that holds its `Floating` volumes and avoids nodes where they do not fit. See [Floating volumes](https://github.com/lazovskiy/local-path-csi/blob/main/docs/floating-volumes.md#scheduling-webhook). |
+| `webhook.enabled` | `true` | Mutating webhook for new pods. A pod prefers the node that holds its `Floating` volumes and avoids nodes where they do not fit. See [Floating volumes](https://github.com/lazovskiy/local-path-csi/blob/main/docs/floating-volumes.md#scheduling-webhook). A [migration](https://github.com/lazovskiy/local-path-csi/blob/main/docs/migration.md) of a `Floating` volume needs it: the webhook binds the new pods to the target. |
 | `webhook.port` | `9443` | Port of the webhook server in the controller. |
 | `webhook.failurePolicy` | `Ignore` | With `Ignore`, pods are created even when the webhook is down. |
 | `webhook.timeoutSeconds` | `5` | Timeout of a webhook call. |
-| `webhook.excludeNamespaces` | `[kube-system]` | Namespaces whose pods the webhook never sees. The namespace of the driver is always excluded. |
+| `webhook.excludeNamespaces` | `[kube-system]` | Namespaces whose pods the webhook never sees. The namespace of the driver is always excluded. `Floating` volumes of these namespaces cannot be migrated. |
 | `admissionPolicy.enabled` | `true` | ValidatingAdmissionPolicies that limit each agent to its own `LocalPathNode` and to the volumes of its node, and stop it from approving a volume it has restored from a directory. Requires Kubernetes 1.32 or newer. See [Floating volumes](https://github.com/lazovskiy/local-path-csi/blob/main/docs/floating-volumes.md#security). |
 
 ### Metrics
