@@ -15,18 +15,24 @@ node does the work.
 
 ## Custom resources
 
-The driver uses two cluster-scoped custom resources:
+The driver uses three cluster-scoped custom resources:
 
 - **`LocalPathVolume`**: one per volume, named after its PersistentVolume. The spec holds the
   pool, the size and the node. The agent of that node creates the volume and reports the result
   in the status.
 - **`LocalPathNode`**: one per storage node. It holds the state and the size of each pool on the
   node.
+- **`LocalCSIAgentOperation`**: one step of work, a copy most of all, that the controller asks of
+  the agent of a node. The agent reports in its status.
 
-To see both:
+A namespaced resource is for users: **`LocalVolumeMigration`** moves volumes and their pods to
+another node. See [Migration](migration.md).
+
+To see them:
 
 ```sh
-kubectl get localpathvolumes,localpathnodes
+kubectl get localpathvolumes,localpathnodes,localcsiagentoperations
+kubectl get localvolumemigrations -A
 ```
 
 ### Volume status

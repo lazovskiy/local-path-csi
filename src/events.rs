@@ -6,7 +6,7 @@ pub use kube::runtime::events::EventType;
 use kube::runtime::events::{Event, Recorder, Reporter};
 use kube::{Resource, ResourceExt};
 
-use crate::api::{LocalPathNode, LocalPathVolume};
+use crate::api::{LocalPathNode, LocalPathVolume, LocalVolumeMigration};
 use crate::store::pod_waits_for;
 
 /// What there is to tell in an event: whether it asks for attention, the reason in a word and
@@ -87,6 +87,11 @@ impl Events {
             tracing::debug!(pod = %pod.name_any(), reason = notice.reason, "event for the pod of the volume");
             self.publish(&pod.object_ref(&()), notice).await;
         }
+    }
+
+    /// An event of a migration, on the LocalVolumeMigration.
+    pub async fn migration(&self, migration: &LocalVolumeMigration, notice: &Notice) {
+        self.publish(&migration.object_ref(&()), notice).await;
     }
 
     /// An event of the storage of a node, on its LocalPathNode.

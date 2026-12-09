@@ -47,7 +47,8 @@ fn configured_names_are_the_ones_the_process_uses() {
         [
             "localpathvolumes.example.com.yaml",
             "localpathnodes.example.com.yaml",
-            "localcsiagentoperations.example.com.yaml"
+            "localcsiagentoperations.example.com.yaml",
+            "localvolumemigrations.example.com.yaml"
         ]
     );
 

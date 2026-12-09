@@ -26,12 +26,14 @@ use crate::store::{Inventory, Operations, Store, StoreError};
 use crate::topology_node;
 
 mod capacity;
+mod migration;
 mod provision;
 mod publish;
 mod relocation;
 mod request;
 
 pub use self::capacity::{Closed, allocated_in_pool, copied_to, free_in_pool, room_in_pool, taken_in_pool};
+pub use self::migration::DEFAULT_CUTOVER_TIMEOUT;
 // The in-memory store plays the agents, and asks for copies as the controller does.
 #[cfg(test)]
 pub(crate) use self::relocation::sync_operation;

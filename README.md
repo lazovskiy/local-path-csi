@@ -94,6 +94,8 @@ values, the CRDs and the names you must choose at install, see the [chart README
   on disk, what the size limit does not stop.
 - [Floating volumes](docs/floating-volumes.md): how volumes move between nodes, and how the move
   is secured.
+- [Migration](docs/migration.md): moving volumes and their pods to another node with
+  `LocalVolumeMigration`, with the pods stopped only for the last pass of the copy.
 - [Volume lifecycle](docs/volume-lifecycle.md): deletion, the trash, and volumes that come back
   from a directory.
 - [Monitoring](docs/monitoring.md): metrics, alerts and events.

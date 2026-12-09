@@ -206,7 +206,8 @@ async fn run(options: Options) -> Result<(), Error> {
                 tracing::warn!("no POD_NAMESPACE: this process takes itself for the only controller");
             }
             tokio::spawn(local_path_csi::restore::run(client.clone(), events.clone(), leading.clone()));
-            let store = Arc::new(KubeStore::start(client.clone()).await);
+            let webhook = options.webhook_address.map(|_| options.webhook_configuration.clone());
+            let store = Arc::new(KubeStore::start(client.clone()).await.with_webhook(webhook));
             if let Some(address) = options.webhook_address {
                 let registration = Registration {
                     namespace: namespace.ok_or("controller: the webhook needs POD_NAMESPACE")?,
@@ -221,12 +222,13 @@ async fn run(options: Options) -> Result<(), Error> {
                 .with_events(events)
                 .with_stopping(stopping.clone());
             let service = Arc::new(service);
-            tokio::spawn(service.clone().relocate(leading));
+            tokio::spawn(service.clone().relocate(leading.clone()));
+            tokio::spawn(service.clone().migrate(leading));
             let render: Render = Arc::new({
                 let service = service.clone();
                 move || {
                     let service = service.clone();
-                    Box::pin(async move { service.metrics().await })
+                    Box::pin(async move { service.metrics().await + &service.migration_metrics().await })
                 }
             });
             tokio::spawn(serve_metrics(options.metrics_address, render));

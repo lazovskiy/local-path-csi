@@ -39,12 +39,16 @@ spec:
   targetNode: node-b
   cutoverTimeout: 30m             # how long the pods may take to let the volumes go
 status:
-  phase: Pending | Precopying | CuttingOver | Finishing | Succeeded | RollingBack | Failed
+  phase: Precopying | CuttingOver | Finishing | Succeeded | RollingBack | Failed   # none: not admitted yet
   volumes:                        # fixed at admission
-    - {claim, volume, volumeUID, sourceNode, operation}
-  conditions: [Precopied, CutOver, WorkloadPlaced]
+    - {claim, volume, volumeUID, sourceNode}
   message, startedAt, cutoverStartedAt, completedAt, downtimeSeconds
+  evictions                       # rounds of evicting pods that came up off the target after Commit
 ```
+
+The phase is the decision: each is written before what it stands for is done. The operations of a
+migration are named after the volume and the start of the uid of the migration
+(`<volume>-copy-<uid>`, `<volume>-cancel-<uid>`); its `Sync` bears the name the agent reports to.
 
 - The spec cannot be changed (a CEL rule). To cancel, delete the object.
 - Creating the object is a commitment: the pods are evicted as soon as the data is copied. There
@@ -202,7 +206,7 @@ step decides something, the decision is written before it is carried out.
 | Evict | Evicts, through the Eviction API, the pods of the volumes on the source that were created before `cutoverStartedAt`, are bound to the node and are not terminating. Pods created later cannot mount the volumes and are left alone. |
 | Final | When the evicted pods are gone, creates a `Sync` per volume, `verify: Checksum`. The source answers "busy" while the volume is bind-mounted; then the last pass runs. |
 | Commit | Hands every volume over (`status.node`). This is the point of no return. |
-| Finish | For a `Pinned` volume, points its PersistentVolume to the target. Evicts pods of the volumes that are not on the target, at most 5 times; after that `WorkloadPlaced=False`. |
+| Finish | For a `Pinned` volume, points its PersistentVolume to the target. Evicts pods of the volumes that are not on the target, at most 5 times; after that the migration succeeds with a message that names them. |
 | Complete | All volumes are on the target and `Ready`: `Succeeded`. The operations stay as history. |
 
 Rollback, before Commit: create a `Cancel`, set `spec.node` back to the source, evict the pods the
@@ -390,3 +394,10 @@ fence: one `Sync` per volume and generation, as for the move of a `Floating` vol
 
 Not tried yet: turning on `STAGE_UNSTAGE_VOLUME` on a cluster with volumes already mounted, for
 the thin-LVM backend.
+
+## What is implemented
+
+The migration loop (`src/controller/migration.rs`) does every step above for `Floating` volumes.
+Admission refuses a `Pinned` volume until the PersistentVolume can be pointed to the target
+(Finish); until then the webhook binds to the target only the pods of `Floating` volumes. The room is checked at admission for all volumes together, and again under the
+placement lock when the `Copy` operations are created.

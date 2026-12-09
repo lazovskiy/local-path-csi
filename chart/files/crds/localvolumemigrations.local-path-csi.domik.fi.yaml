@@ -1,0 +1,228 @@
+{
+  "apiVersion": "apiextensions.k8s.io/v1",
+  "kind": "CustomResourceDefinition",
+  "metadata": {
+    "annotations": {
+      "helm.sh/resource-policy": "keep"
+    },
+    "name": "localvolumemigrations.local-path-csi.domik.fi"
+  },
+  "spec": {
+    "group": "local-path-csi.domik.fi",
+    "names": {
+      "kind": "LocalVolumeMigration",
+      "plural": "localvolumemigrations",
+      "shortNames": [
+        "lvmig"
+      ],
+      "singular": "localvolumemigration"
+    },
+    "scope": "Namespaced",
+    "versions": [
+      {
+        "additionalPrinterColumns": [
+          {
+            "jsonPath": ".spec.targetNode",
+            "name": "Target",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.phase",
+            "name": "Phase",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.downtimeSeconds",
+            "name": "Downtime",
+            "type": "integer"
+          },
+          {
+            "jsonPath": ".status.message",
+            "name": "Message",
+            "priority": 1,
+            "type": "string"
+          },
+          {
+            "jsonPath": ".metadata.creationTimestamp",
+            "name": "Age",
+            "type": "date"
+          }
+        ],
+        "name": "v1alpha1",
+        "schema": {
+          "openAPIV3Schema": {
+            "description": "A request to move volumes and the pods that use them to another node.",
+            "properties": {
+              "spec": {
+                "description": "A request to move volumes and the pods that use them to another node. The spec does not\nchange; deleting the object before the volumes are handed over calls the move back.",
+                "properties": {
+                  "claims": {
+                    "description": "Claims of the namespace to move. Every claim of this driver that their pods use has\nto be among them: the volumes of a pod move together.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "cutoverTimeout": {
+                    "description": "How long the pods may take to let the volumes go once they are evicted: `30s`, `30m`,\n`1h`. When they have not, the move is called back. `30m` when not given.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "podSelector": {
+                    "description": "Pods of the namespace whose claims of this driver to move, instead of `claims`. They\nhave to run on one node.",
+                    "properties": {
+                      "matchExpressions": {
+                        "items": {
+                          "properties": {
+                            "key": {
+                              "type": "string"
+                            },
+                            "operator": {
+                              "type": "string"
+                            },
+                            "values": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "operator"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "matchLabels": {
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "targetNode": {
+                    "description": "The node to move the volumes to.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "targetNode"
+                ],
+                "type": "object",
+                "x-kubernetes-validations": [
+                  {
+                    "message": "the spec of a migration cannot be changed: delete it and create another",
+                    "rule": "self == oldSelf"
+                  },
+                  {
+                    "message": "name either claims or a podSelector",
+                    "rule": "(has(self.claims) && size(self.claims) > 0) != has(self.podSelector)"
+                  }
+                ]
+              },
+              "status": {
+                "description": "What the controller reports about a migration.",
+                "nullable": true,
+                "properties": {
+                  "completedAt": {
+                    "format": "date-time",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "cutoverStartedAt": {
+                    "description": "When the volumes were sent to the target and their pods evicted.",
+                    "format": "date-time",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "downtimeSeconds": {
+                    "description": "Seconds from the cutover to the handover: how long no node could mount the volumes. The\npods take longer to start again.",
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "nullable": true,
+                    "type": "integer"
+                  },
+                  "evictions": {
+                    "description": "How many times pods of the volumes that came up on another node than the target were\nevicted after the handover.",
+                    "format": "uint32",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "message": {
+                    "description": "What the migration waits for, or why it failed.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "phase": {
+                    "description": "Where a migration is. Each phase is written before what it stands for is done.",
+                    "enum": [
+                      "Succeeded",
+                      "Precopying",
+                      "CuttingOver",
+                      "Finishing",
+                      "RollingBack",
+                      "Failed",
+                      "Unknown"
+                    ],
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "startedAt": {
+                    "format": "date-time",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "volumes": {
+                    "description": "The volumes, fixed when the migration is admitted. One that is on the target already is\nnot among them.",
+                    "items": {
+                      "description": "A volume of a migration, as it was when the migration was admitted.",
+                      "properties": {
+                        "claim": {
+                          "type": "string"
+                        },
+                        "sourceNode": {
+                          "description": "The node that held the data.",
+                          "type": "string"
+                        },
+                        "volume": {
+                          "description": "The LocalPathVolume.",
+                          "type": "string"
+                        },
+                        "volumeUID": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "claim",
+                        "sourceNode",
+                        "volume",
+                        "volumeUID"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "spec"
+            ],
+            "title": "LocalVolumeMigration",
+            "type": "object"
+          }
+        },
+        "served": true,
+        "storage": true,
+        "subresources": {
+          "status": {}
+        }
+      }
+    ]
+  }
+}
