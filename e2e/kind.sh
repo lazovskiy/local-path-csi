@@ -748,7 +748,7 @@ YAML
 }
 # still <seconds> <expected> <jsonpath>: the field of the volume of the migration keeps the value
 # for that long, while the controller goes over the volumes on their way every 2 s.
-still() { sleep "$1"; is = "$2" lv "$3" "$MIG_PV"; }
+still() { sleep "$1"; is "=" "$2" lv "$3" "$MIG_PV"; }
 migration_op "$MIG_PV-copy" Copy "copy: {sourceNode: $A, pool: default, retainForSeconds: 3600}"
 check "the warm copy of the migration is made" eventually 120 is = Copied jp '{.status.state}' localcsiagentoperation "$MIG_PV-copy"
 kubectl patch localpathvolume "$MIG_PV" --type merge -p "{\"spec\":{\"node\":\"$B\"}}" >/dev/null
