@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lexopt::prelude::*;
+use clap::{Args, Parser, Subcommand};
 use local_path_csi::agent::{Agent, Transport};
 use local_path_csi::config::Config;
 use local_path_csi::controller::{ControllerService, DEFAULT_AGENT_TIMEOUT};
@@ -32,104 +32,90 @@ use tonic::transport::Server;
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-const USAGE: &str = "\
-usage: local-path-csi <controller|agent|crds> [options]
-
-controller, agent:
-  --endpoint <unix://path>   CSI socket to listen on (default unix:///csi/csi.sock)
-  --metrics-address <addr>   address of /metrics and /healthz (default 0.0.0.0:9753)
-  --api-group <group>        API group of LocalPathVolume and LocalPathNode (default local-path-csi.domik.fi)
-  --driver-name <name>       name reported to the kubelet and written into every PersistentVolume
-                             (default local-path.csi.domik.fi)
-
-controller:
-  --agent-timeout <seconds>  a node whose agent has not reported for this long takes no new
-                             volumes and no resizes (default 120)
-  --webhook-address <addr>   serve the pod webhook there, over TLS; needs POD_NAMESPACE. Without
-                             the option there is no webhook
-  --webhook-service <name>   Service the API server calls the webhook through (default local-path-csi-webhook)
-  --webhook-secret <name>    Secret that keeps the certificate of the webhook (default local-path-csi-webhook)
-  --webhook-configuration <name>
-                             MutatingWebhookConfiguration that is told the certificate (default local-path-csi)
-
-agent:
-  --node-name <name>         name of the node the agent runs on (or NODE_NAME)
-  --config <file>            pools of the storage nodes, JSON (default /etc/local-path-csi/config.json)
-  --pod-ip <address>         address the agents of other nodes reach this one at (or POD_IP);
-                             without it the node neither gives out nor receives volumes
-  --rsync <path>             the rsync binary (default rsync)
-
-crds:
-  --out <dir>                write the CustomResourceDefinitions of the driver there
-  --api-group <group>        API group of the definitions (default local-path-csi.domik.fi)";
-
 /// The Lease of the replica of the controller that leads, in the namespace of the release.
 const LEASE: &str = "local-path-csi-controller";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-struct Options {
-    command: String,
+#[derive(Parser)]
+#[command(version, about = "CSI driver for node-local directory volumes")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Runs next to the CSI sidecars: places volumes on nodes and moves them.
+    Controller {
+        #[command(flatten)]
+        common: Common,
+        /// A node whose agent has not reported for this long takes no new volumes and no resizes.
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_AGENT_TIMEOUT.as_secs())]
+        agent_timeout: u64,
+        /// Serve the pod webhook there, over TLS; needs POD_NAMESPACE. Without the option there is
+        /// no webhook.
+        #[arg(long, value_name = "ADDR")]
+        webhook_address: Option<SocketAddr>,
+        /// Service the API server calls the webhook through.
+        #[arg(long, value_name = "NAME", default_value = "local-path-csi-webhook")]
+        webhook_service: String,
+        /// Secret that keeps the certificate of the webhook.
+        #[arg(long, value_name = "NAME", default_value = "local-path-csi-webhook")]
+        webhook_secret: String,
+        /// MutatingWebhookConfiguration that is told the certificate.
+        #[arg(long, value_name = "NAME", default_value = "local-path-csi")]
+        webhook_configuration: String,
+    },
+    /// Runs on every storage node: keeps the volumes of the node.
+    Agent {
+        #[command(flatten)]
+        common: Common,
+        /// Name of the node the agent runs on.
+        #[arg(long, value_name = "NAME", env = "NODE_NAME")]
+        node_name: Option<String>,
+        /// Pools of the storage nodes, JSON.
+        #[arg(long, value_name = "FILE", default_value = "/etc/local-path-csi/config.json")]
+        config: PathBuf,
+        /// Address the agents of other nodes reach this one at; without it the node neither gives
+        /// out nor receives volumes.
+        #[arg(long, value_name = "ADDRESS", env = "POD_IP")]
+        pod_ip: Option<String>,
+        /// The rsync binary.
+        #[arg(long, value_name = "PATH", default_value = "rsync")]
+        rsync: PathBuf,
+    },
+    /// Writes the CustomResourceDefinitions of the driver.
+    Crds {
+        /// Directory to write the definitions to.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// API group of the definitions.
+        #[arg(long, value_name = "GROUP", default_value = local_path_csi::DEFAULT_API_GROUP)]
+        api_group: String,
+    },
+}
+
+/// The options of both the controller and the agent.
+#[derive(Args)]
+struct Common {
+    /// CSI socket to listen on.
+    #[arg(long, value_name = "unix://PATH", default_value = "unix:///csi/csi.sock")]
     endpoint: String,
-    node_name: Option<String>,
-    config: PathBuf,
-    out: Option<PathBuf>,
-    agent_timeout: Duration,
+    /// Address of /metrics and /healthz.
+    #[arg(long, value_name = "ADDR", default_value = "0.0.0.0:9753")]
     metrics_address: SocketAddr,
-    pod_ip: Option<String>,
-    rsync: PathBuf,
-    webhook_address: Option<SocketAddr>,
-    webhook_service: String,
-    webhook_secret: String,
-    webhook_configuration: String,
+    /// API group of LocalPathVolume and LocalPathNode.
+    #[arg(long, value_name = "GROUP", default_value = local_path_csi::DEFAULT_API_GROUP)]
     api_group: String,
+    /// Name reported to the kubelet and written into every PersistentVolume.
+    #[arg(long, value_name = "NAME", default_value = local_path_csi::DEFAULT_DRIVER_NAME)]
     driver_name: String,
 }
 
-fn parse() -> Result<Options, Error> {
-    let mut options = Options {
-        command: String::new(),
-        endpoint: "unix:///csi/csi.sock".into(),
-        node_name: std::env::var("NODE_NAME").ok().filter(|n| !n.is_empty()),
-        config: "/etc/local-path-csi/config.json".into(),
-        out: None,
-        agent_timeout: DEFAULT_AGENT_TIMEOUT,
-        metrics_address: SocketAddr::from(([0, 0, 0, 0], 9753)),
-        pod_ip: std::env::var("POD_IP").ok().filter(|ip| !ip.is_empty()),
-        rsync: "rsync".into(),
-        webhook_address: None,
-        webhook_service: "local-path-csi-webhook".into(),
-        webhook_secret: "local-path-csi-webhook".into(),
-        webhook_configuration: "local-path-csi".into(),
-        api_group: local_path_csi::DEFAULT_API_GROUP.into(),
-        driver_name: local_path_csi::DEFAULT_DRIVER_NAME.into(),
-    };
-    let mut parser = lexopt::Parser::from_env();
-    while let Some(argument) = parser.next()? {
-        match argument {
-            Value(value) if options.command.is_empty() => options.command = value.string()?,
-            Long("endpoint") => options.endpoint = parser.value()?.string()?,
-            Long("node-name") => options.node_name = Some(parser.value()?.string()?),
-            Long("config") => options.config = parser.value()?.into(),
-            Long("out") => options.out = Some(parser.value()?.into()),
-            Long("metrics-address") => options.metrics_address = parser.value()?.parse()?,
-            Long("agent-timeout") => options.agent_timeout = Duration::from_secs(parser.value()?.parse()?),
-            Long("pod-ip") => options.pod_ip = Some(parser.value()?.string()?),
-            Long("rsync") => options.rsync = parser.value()?.into(),
-            Long("webhook-address") => options.webhook_address = Some(parser.value()?.parse()?),
-            Long("webhook-service") => options.webhook_service = parser.value()?.string()?,
-            Long("webhook-secret") => options.webhook_secret = parser.value()?.string()?,
-            Long("webhook-configuration") => options.webhook_configuration = parser.value()?.string()?,
-            Long("api-group") => options.api_group = parser.value()?.string()?,
-            Long("driver-name") => options.driver_name = parser.value()?.string()?,
-            Short('h') | Long("help") => {
-                println!("{USAGE}");
-                std::process::exit(0);
-            }
-            other => return Err(other.unexpected().into()),
-        }
-    }
-    Ok(options)
+/// An environment variable that is set but empty is taken for one that is not set.
+fn given(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
 }
 
 /// The webhook only helps the scheduler: when it cannot start, the driver works without it.
@@ -170,22 +156,30 @@ fn main() -> Result<(), Error> {
     if arguments.first().is_some_and(|command| command == "rsh") {
         std::process::exit(local_path_csi::transfer::rsh(&arguments[1..]));
     }
-    let options = parse()?;
-    if options.command == "agent" {
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::Agent { .. }) {
         // The agent starts processes, and some of them outlive the one that started them: the
         // process that was started stays behind to collect those, and the agent goes on in
         // another. Before the runtime: the process that stays behind has one of its own.
         local_path_csi::init::supervise()
             .map_err(|e| format!("agent: cannot start the process that collects its children: {e}"))?;
     }
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(options))
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(cli.command))
 }
 
-async fn run(options: Options) -> Result<(), Error> {
+async fn run(command: Command) -> Result<(), Error> {
     tracing_subscriber::fmt().with_ansi(false).init();
-    match options.command.as_str() {
-        "controller" => {
-            local_path_csi::configure(&options.api_group, &options.driver_name)?;
+    match command {
+        Command::Controller {
+            common,
+            agent_timeout,
+            webhook_address,
+            webhook_service,
+            webhook_secret,
+            webhook_configuration,
+        } => {
+            let agent_timeout = Duration::from_secs(agent_timeout);
+            local_path_csi::configure(&common.api_group, &common.driver_name)?;
             let client = kube::Client::try_default().await?;
             let instance = std::env::var("HOSTNAME").ok();
             let events = Arc::new(Events::new(client.clone(), "local-path-csi-controller", instance.clone()));
@@ -206,19 +200,19 @@ async fn run(options: Options) -> Result<(), Error> {
                 tracing::warn!("no POD_NAMESPACE: this process takes itself for the only controller");
             }
             tokio::spawn(local_path_csi::restore::run(client.clone(), events.clone(), leading.clone()));
-            let webhook = options.webhook_address.map(|_| options.webhook_configuration.clone());
+            let webhook = webhook_address.map(|_| webhook_configuration.clone());
             let store = Arc::new(KubeStore::start(client.clone()).await.with_webhook(webhook));
-            if let Some(address) = options.webhook_address {
+            if let Some(address) = webhook_address {
                 let registration = Registration {
                     namespace: namespace.ok_or("controller: the webhook needs POD_NAMESPACE")?,
-                    secret: options.webhook_secret,
-                    service: options.webhook_service,
-                    configuration: options.webhook_configuration,
+                    secret: webhook_secret,
+                    service: webhook_service,
+                    configuration: webhook_configuration,
                 };
-                tokio::spawn(serve_webhook(client, registration, address, store.clone(), options.agent_timeout));
+                tokio::spawn(serve_webhook(client, registration, address, store.clone(), agent_timeout));
             }
             let service = ControllerService::new(store)
-                .with_agent_timeout(options.agent_timeout)
+                .with_agent_timeout(agent_timeout)
                 .with_events(events)
                 .with_stopping(stopping.clone());
             let service = Arc::new(service);
@@ -231,11 +225,11 @@ async fn run(options: Options) -> Result<(), Error> {
                     Box::pin(async move { service.metrics().await + &service.migration_metrics().await })
                 }
             });
-            tokio::spawn(serve_metrics(options.metrics_address, render));
+            tokio::spawn(serve_metrics(common.metrics_address, render));
             let router = Server::builder()
                 .add_service(IdentityServer::new(IdentityService))
                 .add_service(ControllerServer::from_arc(service));
-            let served = serve(router, &options.endpoint).await;
+            let served = serve(router, &common.endpoint).await;
             // The leader gives the Lease up before the process ends: the other replica has it at
             // once then, and not a lease duration later.
             if let Some(election) = election {
@@ -243,18 +237,17 @@ async fn run(options: Options) -> Result<(), Error> {
             }
             Ok(served?)
         }
-        "agent" => {
-            local_path_csi::configure(&options.api_group, &options.driver_name)?;
-            let node_name = options.node_name.ok_or("agent: --node-name or NODE_NAME is required")?;
-            let text = std::fs::read_to_string(&options.config)
-                .map_err(|e| format!("read {}: {e}", options.config.display()))?;
-            let config = Arc::new(Config::parse(&text).map_err(|e| format!("{}: {e}", options.config.display()))?);
+        Command::Agent { common, node_name, config, pod_ip, rsync } => {
+            local_path_csi::configure(&common.api_group, &common.driver_name)?;
+            let node_name = given(node_name).ok_or("agent: --node-name or NODE_NAME is required")?;
+            let text = std::fs::read_to_string(&config).map_err(|e| format!("read {}: {e}", config.display()))?;
+            let config = Arc::new(Config::parse(&text).map_err(|e| format!("{}: {e}", config.display()))?);
             let counters = Arc::new(AgentCounters::default());
             let client = kube::Client::try_default().await?;
             // A key of its own every time the agent starts: the other agents learn the
             // certificate from the LocalPathNode of this node.
             let identity = Arc::new(Identity::generate().map_err(|e| format!("cannot make a key: {e}"))?);
-            let address = match &options.pod_ip {
+            let address = match &given(pod_ip) {
                 Some(ip) => {
                     let ip: IpAddr = ip.parse().map_err(|e| format!("pod IP {ip:?}: {e}"))?;
                     let any = if ip.is_ipv6() {
@@ -267,13 +260,7 @@ async fn run(options: Options) -> Result<(), Error> {
                     let tls = identity.server_config(known).map_err(|e| format!("TLS: {e}"))?;
                     let holder = Arc::new(Holder::new(client.clone(), node_name.clone(), config.clone()));
                     let zstd_level = config.transfer.zstd_level();
-                    tokio::spawn(local_path_csi::transfer::serve(
-                        listener,
-                        tls,
-                        holder,
-                        options.rsync.clone(),
-                        zstd_level,
-                    ));
+                    tokio::spawn(local_path_csi::transfer::serve(listener, tls, holder, rsync.clone(), zstd_level));
                     Some(SocketAddr::new(ip, config.transfer.port).to_string())
                 }
                 None => {
@@ -281,7 +268,7 @@ async fn run(options: Options) -> Result<(), Error> {
                     None
                 }
             };
-            let transport = Arc::new(Transport { address, identity, rsync: options.rsync.clone() });
+            let transport = Arc::new(Transport { address, identity, rsync });
             let node_client = client.clone();
             let agent = Agent::new(client, node_name.clone(), config.clone(), counters.clone(), transport);
             tokio::spawn(agent.run());
@@ -299,21 +286,19 @@ async fn run(options: Options) -> Result<(), Error> {
                     })
                 }
             });
-            tokio::spawn(serve_metrics(options.metrics_address, render));
+            tokio::spawn(serve_metrics(common.metrics_address, render));
             let router = Server::builder()
                 .add_service(IdentityServer::new(IdentityService))
                 .add_service(NodeServer::new(NodeService::new(node_name, config).fenced(kube::Api::all(node_client))));
-            Ok(serve(router, &options.endpoint).await?)
+            Ok(serve(router, &common.endpoint).await?)
         }
-        "crds" => {
-            let out = options.out.ok_or("crds: --out is required")?;
-            local_path_csi::configure(&options.api_group, &options.driver_name)?;
+        Command::Crds { out, api_group } => {
+            local_path_csi::configure(&api_group, local_path_csi::DEFAULT_DRIVER_NAME)?;
             std::fs::create_dir_all(&out)?;
             for (file, text) in local_path_csi::api::crds() {
                 std::fs::write(out.join(file), text)?;
             }
             Ok(())
         }
-        _ => Err(USAGE.into()),
     }
 }
