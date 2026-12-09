@@ -210,12 +210,12 @@ pub async fn admission_for<S: Inventory + Cluster + Operations>(
         return Ok(Admission::default());
     }
     let operations = store.operations().await?;
-    // A pod of a `Pinned` volume goes where its PersistentVolume says: the migration of such a
-    // volume is not admitted until it can point the PersistentVolume to the target.
+    // Bound for a LocalVolumeMigration only: when one is called back, it evicts the pods it
+    // bound. A pod of a `Pinned` volume waits until the PersistentVolume names the target too.
     let migrated: Vec<(String, String)> = volumes_of_pod
         .iter()
-        .filter(|volume| volume.spec.mobility == Mobility::Floating)
         .filter_map(|volume| volume.migration(operations.iter()))
+        .filter(|op| op.of_a_migration())
         .map(|op| (op.spec.node.clone(), op.spec.client_ref.uid.clone()))
         .collect();
     let floating: Vec<&LocalPathVolume> = volumes_of_pod

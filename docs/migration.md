@@ -4,14 +4,11 @@ A `LocalVolumeMigration` moves volumes and the pods that use them to another nod
 copied while the pods run; the pods are stopped only for the last pass of the copy. For how the
 migration is built, see the [design](design/migration.md).
 
-What can be migrated now:
+What can be migrated:
 
-- `Floating` volumes whose pods belong to a controller that starts them again: a Deployment, a
-  StatefulSet, or another controller.
+- `Pinned` and `Floating` volumes whose pods belong to a controller that starts them again: a
+  Deployment, a StatefulSet, or another controller.
 - Claims without pods.
-
-`Pinned` volumes are refused for now. The PersistentVolume of a `Pinned` volume names its node,
-and pointing it to another node is not supported yet.
 
 ## Example
 
@@ -55,13 +52,29 @@ all selected pods have to run on one node.
 | (none) | The controller checks the request. If it cannot be done, the phase is `Failed` and `message` says why. If the volumes are on the target already, the phase is `Succeeded`. |
 | `Precopying` | The target copies every volume twice while the pods run. The room for the volumes is taken on the target from now on. When the copies are done, the controller checks that the target is open for scheduling and that the pods may be evicted now (a dry run of the eviction). While they may not, the migration waits, and `message` says why. |
 | `CuttingOver` | The volumes are sent to the target: from now on the old node does not mount them. The pods are evicted through the Eviction API, which keeps to PodDisruptionBudgets. When they have stopped, the last pass copies what changed, comparing the contents of every file. Then all volumes are handed over to the target together. |
-| `Finishing` | The volumes are on the target. Pods of the volumes that came up on another node are evicted, at most 5 times. |
+| `Finishing` | The volumes are on the target. The PersistentVolume of every `Pinned` volume is pointed to the target (see below). Then pods of the volumes that came up on another node are evicted, at most 5 times. |
 | `Succeeded` | The target has the volumes. `downtimeSeconds` is the time from the cutover to the handover: how long no node could mount the volumes. The pods need a few more seconds to start. |
 | `RollingBack`, `Failed` | The move is called back: the copies on the target are removed, and the volumes stay on their old node. |
 
 While the volumes are sent to the target, the pod webhook binds every new pod of the volumes to
 the target node and marks it with the annotation `local-path-csi.domik.fi/migration`. A pod placed
 elsewhere would not get its volumes.
+
+## Pinned volumes
+
+The PersistentVolume of a `Pinned` volume names its node, and pods go where it says. After the
+handover the controller points it to the target:
+
+- Where the API server lets the node affinity of a PersistentVolume be changed (the feature gate
+  `MutablePVNodeAffinity`, alpha and off by default), the PersistentVolume is patched.
+- Elsewhere it is replaced by an object of the same name that names the target. It keeps the
+  claim, the reclaim policy and the annotations of the old one. The claim shows `Lost` for about
+  10 seconds, until Kubernetes binds it to the new object again. The data is not touched:
+  before the old object is deleted, its reclaim policy is set to `Retain`.
+
+A new pod of the volume waits in `Pending` until the PersistentVolume names the target. Without
+the pod webhook, a new pod goes to the old node and does not get the volume there. When the
+PersistentVolume names the target, the controller evicts that pod, and it starts on the target.
 
 ## What is refused
 
@@ -73,7 +86,6 @@ The migration fails at once, before anything is copied, when:
 - a claim does not exist, is not bound, or is not a volume of this driver;
 - a volume is not ready, is being deleted, is on its way to another node, is migrated by another
   migration, or was brought back from its directory and waits for approval;
-- a volume is `Pinned`;
 - a volume is `Floating` and the pod webhook is off or does not see the namespace
   (`webhook.excludeNamespaces`): nothing would keep a new pod off the old node;
 - the agent of the target or of the old node does not report, or runs an older version;

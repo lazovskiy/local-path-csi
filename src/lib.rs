@@ -67,6 +67,7 @@ struct Names {
     volume_label: String,
     client_label: String,
     migration_annotation: String,
+    persistent_volume_annotation: String,
 }
 
 impl Names {
@@ -86,6 +87,7 @@ impl Names {
             volume_label: format!("{api_group}/volume"),
             client_label: format!("{api_group}/client"),
             migration_annotation: format!("{api_group}/migration"),
+            persistent_volume_annotation: format!("{api_group}/persistent-volume"),
         })
     }
 }
@@ -164,6 +166,13 @@ pub fn client_label() -> &'static str {
 /// migration. A migration that is called back evicts these pods, which could not start elsewhere.
 pub fn migration_annotation() -> &'static str {
     &names().migration_annotation
+}
+
+/// Annotation of the `Sync` of a migration that moves a `Pinned` volume: the PersistentVolume of
+/// the volume as JSON, as it was before the migration touched it. A PersistentVolume that has to
+/// be replaced to name the target is created again from it.
+pub fn persistent_volume_annotation() -> &'static str {
+    &names().persistent_volume_annotation
 }
 
 /// Annotation of such a LocalPathVolume, with the value `true`: an administrator agrees that the

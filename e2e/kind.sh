@@ -881,6 +881,63 @@ kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || tr
 kubectl delete pvc mover bare --wait=true >/dev/null
 check "the volume of a migration is removed when its claim is" eventually 120 gone localpathvolume "$MOVER_PV"
 
+echo "== migration of a pinned volume and its pod"
+# A Deployment whose pod appends a line to /data/log five times a second, on a Pinned volume.
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: keeper}
+spec: {accessModes: [ReadWriteOnce], storageClassName: local, resources: {requests: {storage: 100Mi}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: keeper}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: keeper}}
+  template:
+    metadata: {labels: {app: keeper}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 2000}
+      containers:
+        - name: app
+          image: "busybox:1.37"
+          command: [sh, -c, '[ -e /data/log ] || echo first > /data/log; while :; do date >> /data/log; sleep 0.2; done']
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: keeper}}]
+YAML
+keeper_ready_on() { kubectl wait pods -l app=keeper --for=condition=Ready --timeout=5s && test "$(kubectl get pods -l app=keeper -o jsonpath='{.items[*].spec.nodeName}')" = "$1"; }
+check "a pod of a Deployment writes to a pinned volume" eventually 180 kubectl wait pods -l app=keeper --for=condition=Ready --timeout=5s
+# The volume is moved from the node the scheduler chose to the other worker.
+FROM="$(kubectl get pods -l app=keeper -o jsonpath='{.items[0].spec.nodeName}')"
+TO="$A"; [ "$FROM" != "$A" ] || TO="$B"
+KEEPER_PV="$(jp '{.spec.volumeName}' pvc keeper)"
+KEEPER_PV_UID="$(jp '{.metadata.uid}' pv "$KEEPER_PV")"
+pv_node() { jp '{.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[?(@.key=="'"$DRIVER_NAME"'/node")].values[*]}' pv "$KEEPER_PV"; }
+check "its PersistentVolume names the node of the pod" is = "$FROM" pv_node
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: $API_GROUP/v1alpha1
+kind: LocalVolumeMigration
+metadata: {name: pinned}
+spec: {podSelector: {matchLabels: {app: keeper}}, targetNode: $TO}
+YAML
+check "a migration of a pinned volume succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' pinned
+check "the volume is on the other node" is = "$TO/$TO/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$KEEPER_PV"
+check "its PersistentVolume names that node" is = "$TO" pv_node
+check "it is another object: the node of a PersistentVolume cannot be changed here" is != "$KEEPER_PV_UID" jp '{.metadata.uid}' pv "$KEEPER_PV"
+check "it keeps the policy of its class" is = Delete jp '{.spec.persistentVolumeReclaimPolicy}' pv "$KEEPER_PV"
+check "the claim is bound to it again" eventually 60 is = Bound jp '{.status.phase}' pvc keeper
+check "the pod runs there" eventually 180 keeper_ready_on "$TO"
+check "and finds what the pod before it wrote" is = first kubectl exec deploy/keeper -- head -1 /data/log
+kubectl delete localvolumemigration pinned --wait=true >/dev/null
+kubectl delete deployment keeper --wait=true >/dev/null
+kubectl wait pods -l app=keeper --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc keeper --wait=true >/dev/null
+check "the PersistentVolume made by the migration is deleted with its claim" eventually 120 gone pv "$KEEPER_PV"
+check "and so is the volume" eventually 120 gone localpathvolume "$KEEPER_PV"
+
 echo "== events where kubectl describe shows them"
 check "pool events on the LocalPathNode" sh -c "kubectl describe localpathnode $A | grep -q PoolReady"
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, TryStreamExt};
+use k8s_openapi::api::core::v1::{PersistentVolume, VolumeNodeAffinity};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kube::Resource;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
@@ -182,6 +183,41 @@ pub trait Migrations: Send + Sync + 'static {
     fn schedulable(&self, node: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Whether the pod webhook of the driver sees the pods created in the namespace.
     fn webhook_covers(&self, namespace: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// The PersistentVolume of this driver with the name, as the watch has shown it.
+    fn persistent_volume(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<PersistentVolume>, StoreError>> + Send;
+    /// Gives the PersistentVolume, while it is the object read, another node affinity. `false`
+    /// when the API server keeps the node affinity of a PersistentVolume unchanged (without
+    /// mutable node affinity, KEP-5381).
+    fn set_node_affinity(
+        &self,
+        volume: &PersistentVolume,
+        affinity: &VolumeNodeAffinity,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Makes the PersistentVolume, while it is the object read, keep the volume when it is
+    /// deleted (`Retain`), and marks it with the uid of the migration that replaces it.
+    fn retain_persistent_volume(
+        &self,
+        volume: &PersistentVolume,
+        migration: &str,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Deletes the PersistentVolume, while it is the object read.
+    fn delete_persistent_volume(
+        &self,
+        volume: &PersistentVolume,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Takes every finalizer off the PersistentVolume, while it is the object read.
+    fn drop_persistent_volume_finalizers(
+        &self,
+        volume: &PersistentVolume,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Creates the PersistentVolume; one of its name that is there already counts as created.
+    fn create_persistent_volume(
+        &self,
+        volume: &PersistentVolume,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
 /// All of the above: what the CSI controller works with.
@@ -214,6 +250,8 @@ pub struct Caches {
     pub attachments: reflector::Store<VolumeAttachment>,
     pub operations: reflector::Store<LocalCSIAgentOperation>,
     pub migrations: reflector::Store<LocalVolumeMigration>,
+    /// The PersistentVolumes of this driver only.
+    pub persistent_volumes: reflector::Store<PersistentVolume>,
     /// When the agents of the nodes were seen to report.
     sightings: Arc<Sightings>,
 }
@@ -225,6 +263,7 @@ pub struct Feeds {
     pub attachments: Writer<VolumeAttachment>,
     pub operations: Writer<LocalCSIAgentOperation>,
     pub migrations: Writer<LocalVolumeMigration>,
+    pub persistent_volumes: Writer<PersistentVolume>,
     /// Told of every node before the node is put into the cache.
     pub sightings: Arc<Sightings>,
 }
@@ -235,6 +274,7 @@ pub fn caches() -> (Caches, Feeds) {
     let (attachments, attachment_feed) = reflector::store();
     let (operations, operation_feed) = reflector::store();
     let (migrations, migration_feed) = reflector::store();
+    let (persistent_volumes, persistent_volume_feed) = reflector::store();
     let sightings = Arc::new(Sightings::default());
     let feeds = Feeds {
         volumes: volume_feed,
@@ -242,9 +282,10 @@ pub fn caches() -> (Caches, Feeds) {
         attachments: attachment_feed,
         operations: operation_feed,
         migrations: migration_feed,
+        persistent_volumes: persistent_volume_feed,
         sightings: sightings.clone(),
     };
-    (Caches { volumes, nodes, attachments, operations, migrations, sightings }, feeds)
+    (Caches { volumes, nodes, attachments, operations, migrations, persistent_volumes, sightings }, feeds)
 }
 
 /// Watches the objects of `api` into the cache behind `feed`, until the process is stopped.
@@ -355,12 +396,19 @@ impl KubeStore {
         follow(operations, feeds.operations, "LocalCSIAgentOperations", |_| true, |_| {});
         let migrations = Api::<LocalVolumeMigration>::all(client.clone());
         follow(migrations, feeds.migrations, "LocalVolumeMigrations", |_| true, |_| {});
+        let ours = |volume: &PersistentVolume| {
+            let csi = volume.spec.as_ref().and_then(|spec| spec.csi.as_ref());
+            csi.is_some_and(|csi| csi.driver == crate::driver_name())
+        };
+        let persistent_volumes = Api::<PersistentVolume>::all(client.clone());
+        follow(persistent_volumes, feeds.persistent_volumes, "PersistentVolumes", ours, |_| {});
         // The feeds live in tasks that never end.
         let _ = caches.volumes.wait_until_ready().await;
         let _ = caches.nodes.wait_until_ready().await;
         let _ = caches.attachments.wait_until_ready().await;
         let _ = caches.operations.wait_until_ready().await;
         let _ = caches.migrations.wait_until_ready().await;
+        let _ = caches.persistent_volumes.wait_until_ready().await;
         Self::new(client, caches)
     }
 
@@ -723,6 +771,79 @@ impl Migrations for KubeStore {
         let selector = webhook.namespace_selector.unwrap_or_default();
         Ok(Selector::try_from(selector).is_ok_and(|selector| selector.matches(&labels)))
     }
+
+    async fn persistent_volume(&self, name: &str) -> Result<Option<PersistentVolume>, StoreError> {
+        Ok(self.caches.persistent_volumes.get(&ObjectRef::new(name)).map(|volume| volume.as_ref().clone()))
+    }
+
+    async fn set_node_affinity(
+        &self,
+        volume: &PersistentVolume,
+        affinity: &VolumeNodeAffinity,
+    ) -> Result<bool, StoreError> {
+        let patch = json!({"spec": {"nodeAffinity": affinity}});
+        match self.patch_persistent_volume(volume, patch).await {
+            Ok(()) => Ok(true),
+            // 422: the field is immutable.
+            Err(StoreError::Refused { code: 422, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn retain_persistent_volume(&self, volume: &PersistentVolume, migration: &str) -> Result<(), StoreError> {
+        let patch = json!({
+            "metadata": {"annotations": {crate::migration_annotation(): migration}},
+            "spec": {"persistentVolumeReclaimPolicy": "Retain"},
+        });
+        self.patch_persistent_volume(volume, patch).await
+    }
+
+    async fn delete_persistent_volume(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
+        let name = volume.metadata.name.as_deref().ok_or(StoreError::Unnamed)?;
+        let api: Api<PersistentVolume> = Api::all(self.client.clone());
+        let params = DeleteParams {
+            preconditions: Some(kube::api::Preconditions { uid: volume.metadata.uid.clone(), resource_version: None }),
+            ..DeleteParams::default()
+        };
+        match api.delete(name, &params).await {
+            Ok(_) => Ok(()),
+            // Gone, or another object of the name: the one read is deleted either way.
+            Err(kube::Error::Api(response)) if response.code == 404 || response.code == 409 => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn drop_persistent_volume_finalizers(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
+        match self.patch_persistent_volume(volume, json!({"metadata": {"finalizers": null}})).await {
+            Err(StoreError::Refused { code: 404 | 409, .. }) => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn create_persistent_volume(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
+        let api: Api<PersistentVolume> = Api::all(self.client.clone());
+        match api.create(&PostParams::default(), volume).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(response)) if response.code == 409 => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl KubeStore {
+    /// A merge patch of the PersistentVolume that the API server takes only while the object
+    /// is the one read: a patch that names another uid than the object's is a conflict (409).
+    async fn patch_persistent_volume(
+        &self,
+        volume: &PersistentVolume,
+        mut patch: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let name = volume.metadata.name.as_deref().ok_or(StoreError::Unnamed)?;
+        patch["metadata"]["uid"] = json!(volume.metadata.uid);
+        let api: Api<PersistentVolume> = Api::all(self.client.clone());
+        api.patch(name, &PatchParams::default(), &Patch::Merge(patch)).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -840,6 +961,12 @@ pub mod memory {
         pub cordoned: Mutex<BTreeSet<String>>,
         /// Namespaces the pod webhook does not see.
         pub unwatched: Mutex<BTreeSet<String>>,
+        /// PersistentVolumes by name.
+        pub persistent_volumes: Mutex<BTreeMap<String, PersistentVolume>>,
+        /// Whether the node affinity of a PersistentVolume can be changed (KEP-5381).
+        pub mutable_node_affinity: std::sync::atomic::AtomicBool,
+        /// What was done to PersistentVolumes, in order: `<what> <name>`.
+        pub persistent_volume_writes: Mutex<Vec<String>>,
     }
 
     pub type Interference = Box<dyn FnOnce(&MemoryStore) + Send>;
@@ -1194,6 +1321,42 @@ pub mod memory {
             self.pods.lock().unwrap().get(&(namespace.to_string(), name.to_string())).cloned()
         }
 
+        pub fn add_persistent_volume(&self, mut volume: PersistentVolume) {
+            let name = volume.metadata.name.clone().unwrap_or_default();
+            volume.metadata.uid.get_or_insert_with(|| format!("uid-{}", self.next_version()));
+            self.persistent_volumes.lock().unwrap().insert(name, volume);
+        }
+
+        pub fn persistent_volume_named(&self, name: &str) -> Option<PersistentVolume> {
+            self.persistent_volumes.lock().unwrap().get(name).cloned()
+        }
+
+        /// Runs `change` on the PersistentVolume while it is the one read, and notes `what` was
+        /// done to it.
+        fn change_persistent_volume(
+            &self,
+            volume: &PersistentVolume,
+            what: &str,
+            change: impl FnOnce(&mut PersistentVolume),
+        ) -> Result<(), StoreError> {
+            let name = volume.metadata.name.clone().unwrap_or_default();
+            let mut volumes = self.persistent_volumes.lock().unwrap();
+            let Some(current) = volumes.get_mut(&name) else {
+                return Err(StoreError::Refused { code: 404, reason: "NotFound".into(), message: name });
+            };
+            if current.metadata.uid != volume.metadata.uid {
+                return Err(StoreError::Refused { code: 409, reason: "Conflict".into(), message: name });
+            }
+            change(current);
+            let gone = current.metadata.deletion_timestamp.is_some()
+                && current.metadata.finalizers.as_ref().is_none_or(Vec::is_empty);
+            if gone {
+                volumes.remove(&name);
+            }
+            self.persistent_volume_writes.lock().unwrap().push(format!("{what} {name}"));
+            Ok(())
+        }
+
         fn next_version(&self) -> String {
             let mut version = self.version.lock().unwrap();
             *version += 1;
@@ -1268,6 +1431,67 @@ pub mod memory {
         async fn webhook_covers(&self, namespace: &str) -> Result<bool, StoreError> {
             round_trip().await;
             Ok(!self.unwatched.lock().unwrap().contains(namespace))
+        }
+
+        async fn persistent_volume(&self, name: &str) -> Result<Option<PersistentVolume>, StoreError> {
+            round_trip().await;
+            Ok(self.persistent_volume_named(name))
+        }
+
+        async fn set_node_affinity(
+            &self,
+            volume: &PersistentVolume,
+            affinity: &VolumeNodeAffinity,
+        ) -> Result<bool, StoreError> {
+            round_trip().await;
+            if !self.mutable_node_affinity.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(false);
+            }
+            self.change_persistent_volume(volume, "patch", |current| {
+                current.spec.get_or_insert_with(Default::default).node_affinity = Some(affinity.clone());
+            })?;
+            Ok(true)
+        }
+
+        async fn retain_persistent_volume(&self, volume: &PersistentVolume, migration: &str) -> Result<(), StoreError> {
+            round_trip().await;
+            self.change_persistent_volume(volume, "retain", |current| {
+                current.spec.get_or_insert_with(Default::default).persistent_volume_reclaim_policy =
+                    Some("Retain".into());
+                let annotations = current.metadata.annotations.get_or_insert_with(Default::default);
+                annotations.insert(crate::migration_annotation().into(), migration.into());
+            })
+        }
+
+        async fn delete_persistent_volume(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
+            round_trip().await;
+            let result = self.change_persistent_volume(volume, "delete", |current| {
+                let epoch = k8s_openapi::jiff::Timestamp::UNIX_EPOCH;
+                current.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(epoch));
+            });
+            match result {
+                Err(StoreError::Refused { code: 404 | 409, .. }) => Ok(()),
+                other => other,
+            }
+        }
+
+        async fn drop_persistent_volume_finalizers(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
+            round_trip().await;
+            match self.change_persistent_volume(volume, "release", |current| current.metadata.finalizers = None) {
+                Err(StoreError::Refused { code: 404 | 409, .. }) => Ok(()),
+                other => other,
+            }
+        }
+
+        async fn create_persistent_volume(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
+            round_trip().await;
+            let name = volume.metadata.name.clone().unwrap_or_default();
+            if self.persistent_volumes.lock().unwrap().contains_key(&name) {
+                return Ok(());
+            }
+            self.persistent_volume_writes.lock().unwrap().push(format!("create {name}"));
+            self.add_persistent_volume(volume.clone());
+            Ok(())
         }
     }
 

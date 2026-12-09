@@ -475,6 +475,11 @@ impl LocalCSIAgentOperation {
         client.kind != LocalPathVolume::kind(&()) || Some(client.name.as_str()) != volume.metadata.name.as_deref()
     }
 
+    /// Whether the operation is done for a `LocalVolumeMigration`.
+    pub fn of_a_migration(&self) -> bool {
+        self.spec.client_ref.kind == LocalVolumeMigration::kind(&())
+    }
+
     /// What the agent last reported, when it was about this operation.
     pub fn state(&self) -> Option<TransferState> {
         self.status.as_ref()?.state
