@@ -98,7 +98,7 @@ spec:                             # immutable as a whole
   volume: pvc-1                   # one volume for every type, a Cancel too
   volumeGeneration: 7             # the generation of the volume the work is for
   copy:   {sourceNode, pool, retainForSeconds: 2700}
-  sync:   {sourceNode, pool, verify: QuickCheck | Checksum, persistentVolume: {...}}
+  sync:   {sourceNode, pool, verify: QuickCheck | Checksum}
 status:
   state: Queued | Copying | Copied | Failed | Completed
   message, startedAt, completedAt, receivedBytes
@@ -280,17 +280,26 @@ hashes of all used blocks once during the warm phase.
 The node affinity of the PersistentVolume of a `Pinned` volume names its node. It is pointed to
 the target after the handover, at Finish, when no pod has the volume mounted:
 
-1. The manifest of the PersistentVolume is saved in `sync.persistentVolume` when the `Sync` is
-   created, with its uid, as raw JSON.
+1. The manifest of the PersistentVolume is saved with the `Sync` when it is created, as JSON in
+   the annotation `<group>/persistent-volume`, with its uid. An annotation and not a field of the
+   spec: the agents have no use for it, and the schema of operations stays as it is.
 2. A JSON patch of `spec.nodeAffinity` (mutable node affinity, KEP-5381). When the API server
    accepts it, that is all.
 3. When it refuses with `Invalid`, the object is replaced: one patch sets `Retain` and an
    annotation with the uid of the migration; delete with a uid precondition; remove the
    finalizers; create an object of the same name with the `claimRef` and its uid, the original
    `reclaimPolicy`, the annotation `pv.kubernetes.io/provisioned-by`, and the capacity of the
-   volume. The claim shows `Lost` for seconds and then `Bound` again.
+   volume. The finalizer of the attacher is left out: the attacher puts it on when it attaches.
+   The claim shows `Lost` for seconds and then `Bound` again.
 4. When the PersistentVolume is gone and the manifest is saved, it is created from the manifest.
    Without a manifest it is built from the volume, as for a volume brought back from the disk.
+   It is not created when the claim is gone or bound to another volume.
+
+Each step reads the PersistentVolume from the watch of the controller and is seen done on the
+next pass; any of them can be taken twice without harm, so a restart of the controller between
+two of them only repeats one. The steps are taken in `Finishing`, before pods that came up on
+another node are evicted. For a migration deleted after the handover, the controller takes them
+for every `Pinned` volume that a `Sync` of that migration handed over.
 
 While the chain is open, the webhook requires the target node for the pods of the volume and
 marks them with the migration. A pod of a `Pinned` volume stays `Pending` until the
@@ -397,7 +406,13 @@ the thin-LVM backend.
 
 ## What is implemented
 
-The migration loop (`src/controller/migration.rs`) does every step above for `Floating` volumes.
-Admission refuses a `Pinned` volume until the PersistentVolume can be pointed to the target
-(Finish); until then the webhook binds to the target only the pods of `Floating` volumes. The room is checked at admission for all volumes together, and again under the
+The migration loop (`src/controller/migration.rs`) does every step above, for `Pinned` and
+`Floating` volumes. The room is checked at admission for all volumes together, and again under the
 placement lock when the `Copy` operations are created.
+
+The webhook binds pods to the target only for the chains of a `LocalVolumeMigration`: a migration
+that is called back evicts the pods it had bound. Chains of other clients, such as the ones the
+e2e test makes by hand, leave pods alone.
+
+A pod that is pending without a node is not evicted in `Finishing`: it goes where the
+PersistentVolume and the webhook say.

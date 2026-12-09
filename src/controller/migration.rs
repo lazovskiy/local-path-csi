@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{
+    NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, PersistentVolume, Pod, VolumeNodeAffinity,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::Resource;
 use kube::core::{Selector, SelectorExt};
@@ -59,11 +62,6 @@ fn client_ref(migration: &LocalVolumeMigration) -> ClientRef {
         name: migration.metadata.name.clone().unwrap_or_default(),
         uid: migration.metadata.uid.clone().unwrap_or_default(),
     }
-}
-
-/// Whether the operation is done for a migration.
-fn of_a_migration(operation: &LocalCSIAgentOperation) -> bool {
-    operation.spec.client_ref.kind == LocalVolumeMigration::kind(&())
 }
 
 /// The name of the operation of `kind` a migration asks for `volume`. The `Sync` bears the name
@@ -123,6 +121,70 @@ fn operation(
         }]);
     }
     operation
+}
+
+/// Whether the node affinity of the PersistentVolume names `node`, and no other, as the node of
+/// the volume.
+fn names_node(volume: &PersistentVolume, node: &str) -> bool {
+    let affinity = volume.spec.as_ref().and_then(|spec| spec.node_affinity.as_ref());
+    let terms = affinity.and_then(|a| a.required.as_ref()).map(|r| r.node_selector_terms.as_slice()).unwrap_or(&[]);
+    let names = |term: &NodeSelectorTerm| {
+        let expressions = term.match_expressions.iter().flatten();
+        let ours: Vec<&NodeSelectorRequirement> = expressions.filter(|e| e.key == crate::topology_node()).collect();
+        !ours.is_empty() && ours.iter().all(|e| e.operator == "In" && e.values.as_deref() == Some(&[node.to_string()]))
+    };
+    !terms.is_empty() && terms.iter().all(names)
+}
+
+/// `affinity` with `node` for the node of the volume. Whatever else it requires stays.
+fn pointed_to(affinity: Option<&VolumeNodeAffinity>, node: &str) -> VolumeNodeAffinity {
+    let requirement = NodeSelectorRequirement {
+        key: crate::topology_node().into(),
+        operator: "In".into(),
+        values: Some(vec![node.into()]),
+    };
+    let mut affinity = affinity.cloned().unwrap_or_default();
+    let required = affinity.required.get_or_insert_with(NodeSelector::default);
+    if required.node_selector_terms.is_empty() {
+        required.node_selector_terms.push(NodeSelectorTerm::default());
+    }
+    for term in &mut required.node_selector_terms {
+        let expressions = term.match_expressions.get_or_insert_with(Vec::new);
+        expressions.retain(|e| e.key != crate::topology_node());
+        expressions.push(requirement.clone());
+    }
+    affinity
+}
+
+/// The PersistentVolume as it is kept with the `Sync` of a migration: what an object created
+/// from it again needs, and no record of how the API server keeps it.
+fn manifest(volume: &PersistentVolume) -> Option<String> {
+    let mut volume = volume.clone();
+    volume.metadata.managed_fields = None;
+    volume.status = None;
+    serde_json::to_string(&volume).ok()
+}
+
+/// The PersistentVolume that replaces `saved`, its manifest, once the volume is on `node`: the
+/// same name, the same claim with its uid, the same reclaim policy, the size of the volume.
+fn replacement(saved: &PersistentVolume, volume: &LocalPathVolume, node: &str) -> PersistentVolume {
+    let mut replacement = PersistentVolume::default();
+    replacement.metadata.name = saved.metadata.name.clone();
+    replacement.metadata.labels = saved.metadata.labels.clone();
+    let mut annotations = saved.metadata.annotations.clone().unwrap_or_default();
+    annotations.remove(crate::migration_annotation());
+    replacement.metadata.annotations = Some(annotations).filter(|a| !a.is_empty());
+    // An attacher puts its finalizer on when it attaches the volume through the object.
+    let finalizers = saved.metadata.finalizers.iter().flatten().filter(|f| !f.starts_with("external-attacher/"));
+    replacement.metadata.finalizers = Some(finalizers.cloned().collect::<Vec<_>>()).filter(|f| !f.is_empty());
+    let mut spec = saved.spec.clone().unwrap_or_default();
+    spec.node_affinity = Some(pointed_to(spec.node_affinity.as_ref(), node));
+    spec.capacity = Some(BTreeMap::from([("storage".to_string(), Quantity(volume.spec.size_bytes.to_string()))]));
+    if let Some(claim) = spec.claim_ref.as_mut() {
+        claim.resource_version = None;
+    }
+    replacement.spec = Some(spec);
+    replacement
 }
 
 /// The claims a pod mounts: its own and the ones made for it from a template.
@@ -443,7 +505,7 @@ impl<S: Store + Migrations> ControllerService<S> {
             }
             let other = operations.iter().find(|op| {
                 op.spec.volume == name
-                    && of_a_migration(op)
+                    && op.of_a_migration()
                     && op.spec.client_ref.uid != uid
                     && matches!(op.spec.kind, OperationType::Copy | OperationType::Sync)
                     && op.chain_open(&operations)
@@ -453,20 +515,13 @@ impl<S: Store + Migrations> ControllerService<S> {
                 let of = client.namespace.as_deref().map(|ns| format!("{ns}/")).unwrap_or_default();
                 return refuse(&format!("is being migrated by {} {of}{}", client.kind, client.name));
             }
-            match volume.spec.mobility {
-                Mobility::Pinned => {
-                    return refuse(
-                        "is Pinned: its PersistentVolume names its node, and pointing it to another node is not supported yet",
-                    );
-                }
-                Mobility::Floating => {
-                    if !self.store.webhook_covers(namespace).await? {
-                        let source = volume.data_node();
-                        return refuse(&format!(
-                            "follows its pods, and the pod webhook of the driver does not see namespace {namespace}: nothing would keep a new pod off node {source} during the move"
-                        ));
-                    }
-                }
+            // A pod of a `Pinned` volume goes where its PersistentVolume says, and that is the
+            // source until the volume is handed over: the webhook is not needed to keep it there.
+            if volume.spec.mobility == Mobility::Floating && !self.store.webhook_covers(namespace).await? {
+                let source = volume.data_node();
+                return refuse(&format!(
+                    "follows its pods, and the pod webhook of the driver does not see namespace {namespace}: nothing would keep a new pod off node {source} during the move"
+                ));
             }
             if volume.data_node() == target {
                 continue;
@@ -704,9 +759,7 @@ impl<S: Store + Migrations> ControllerService<S> {
         for (_, volume) in &current {
             let sync = operations.iter().find(|op| op.syncs(volume) && op.spec.client_ref.uid == client.uid);
             match sync {
-                None => {
-                    self.store.create_operation(&operation(&client, OperationType::Sync, volume, target, 0)).await?
-                }
+                None => self.store.create_operation(&self.last_pass(&client, volume, target).await?).await?,
                 Some(sync) if sync.state() == Some(TransferState::Copied) => copied += 1,
                 Some(_) => {}
             }
@@ -756,7 +809,7 @@ impl<S: Store + Migrations> ControllerService<S> {
                         Some(_) => {}
                         // The volume changed after the last pass: one more.
                         None => {
-                            let sync = operation(&client, OperationType::Sync, &volume, target, 0);
+                            let sync = self.last_pass(&client, &volume, target).await?;
                             self.store.create_operation(&sync).await?;
                         }
                     }
@@ -767,10 +820,22 @@ impl<S: Store + Migrations> ControllerService<S> {
         if !over {
             return self.note(migration, format!("handing the volumes over to node {target}")).await;
         }
+        let mut pointed = true;
+        for (_, volume) in current.iter().filter(|(_, volume)| volume.spec.mobility == Mobility::Pinned) {
+            pointed &= self.repin(volume, &client.uid, &operations).await?;
+        }
+        if !pointed {
+            return self.note(migration, format!("pointing the PersistentVolumes to node {target}")).await;
+        }
 
+        // A pod that is not on a node yet goes where the PersistentVolumes and the webhook say.
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
-        let strays: Vec<Pod> =
-            self.away(migration, &current).await?.into_iter().filter(|pod| !terminating(pod)).collect();
+        let strays: Vec<Pod> = self
+            .away(migration, &current)
+            .await?
+            .into_iter()
+            .filter(|pod| !terminating(pod) && node_of(pod).is_some())
+            .collect();
         let names: Vec<&str> = strays.iter().map(pod_name).collect();
         if !strays.is_empty() && status.evictions < STRAY_EVICTIONS {
             let mut next = status.clone();
@@ -884,7 +949,8 @@ impl<S: Store + Migrations> ControllerService<S> {
         let operations = self.store.operations().await?;
         let volumes = self.store.volumes().await?;
         let mut groups: BTreeMap<&str, Vec<&LocalCSIAgentOperation>> = BTreeMap::new();
-        for op in operations.iter().filter(|op| of_a_migration(op) && !live.contains(op.spec.client_ref.uid.as_str())) {
+        for op in operations.iter().filter(|op| op.of_a_migration() && !live.contains(op.spec.client_ref.uid.as_str()))
+        {
             groups.entry(op.spec.client_ref.uid.as_str()).or_default().push(op);
         }
         for (uid, group) in groups {
@@ -915,11 +981,7 @@ impl<S: Store + Migrations> ControllerService<S> {
                             self.hand_over(volume, &node).await?
                         }
                         Some(_) => {}
-                        None => {
-                            self.store
-                                .create_operation(&operation(&client, OperationType::Sync, volume, &node, 0))
-                                .await?
-                        }
+                        None => self.store.create_operation(&self.last_pass(&client, volume, &node).await?).await?,
                     }
                 } else {
                     self.call_back(volume, &node, &client, &operations).await?;
@@ -930,7 +992,118 @@ impl<S: Store + Migrations> ControllerService<S> {
                 }
             }
         }
+        // A `Pinned` volume a migration that is gone has handed over: its PersistentVolume has
+        // to name the node.
+        for volume in volumes.iter().filter(|v| v.spec.mobility == Mobility::Pinned && v.destination().is_none()) {
+            let name = volume.metadata.name.as_deref().unwrap_or_default();
+            let handed = operations.iter().find(|op| {
+                op.of_a_migration()
+                    && !live.contains(op.spec.client_ref.uid.as_str())
+                    && op.spec.kind == OperationType::Sync
+                    && op.spec.volume == name
+                    && op.spec.node == volume.data_node()
+                    && op.state() == Some(TransferState::Copied)
+            });
+            if let Some(sync) = handed {
+                self.repin(volume, &sync.spec.client_ref.uid, &operations).await?;
+            }
+        }
         Ok(())
+    }
+
+    /// The last pass of `volume` to `node` that `client` asks for. The one of a `Pinned` volume
+    /// keeps the PersistentVolume as it is now: should it have to be replaced to name the
+    /// target, it is created again from that.
+    async fn last_pass(
+        &self,
+        client: &ClientRef,
+        volume: &LocalPathVolume,
+        node: &str,
+    ) -> Result<LocalCSIAgentOperation, Status> {
+        let mut sync = operation(client, OperationType::Sync, volume, node, 0);
+        if volume.spec.mobility == Mobility::Pinned {
+            let name = volume.metadata.name.as_deref().unwrap_or_default();
+            if let Some(saved) = self.store.persistent_volume(name).await?.as_ref().and_then(manifest) {
+                sync.metadata.annotations = Some([(crate::persistent_volume_annotation().to_string(), saved)].into());
+            }
+        }
+        Ok(sync)
+    }
+
+    /// Takes one step to make the PersistentVolume of `volume`, handed over by the migration with
+    /// `uid`, name the node of the volume. Returns whether it does.
+    ///
+    /// The node affinity is changed in place where the API server lets it (KEP-5381). Elsewhere
+    /// the object is replaced: it is made to keep the volume when deleted and marked with the
+    /// migration, deleted, freed of its finalizers, and created again from what the `Sync` kept,
+    /// naming the node. Each step is seen done on the next pass, so the steps may be taken again
+    /// after a restart; none of them harms the volume taken twice.
+    async fn repin(
+        &self,
+        volume: &LocalPathVolume,
+        uid: &str,
+        operations: &[LocalCSIAgentOperation],
+    ) -> Result<bool, Status> {
+        let name = volume.metadata.name.as_deref().unwrap_or_default();
+        let node = volume.data_node();
+        let marked = |pv: &PersistentVolume| {
+            let annotations = pv.metadata.annotations.as_ref();
+            annotations.and_then(|a| a.get(crate::migration_annotation())).map(String::as_str) == Some(uid)
+        };
+        match self.store.persistent_volume(name).await? {
+            Some(pv) if pv.metadata.deletion_timestamp.is_some() => {
+                if !marked(&pv) {
+                    // Deleted by somebody else: the volume goes with it.
+                    return Ok(true);
+                }
+                self.store.drop_persistent_volume_finalizers(&pv).await?;
+                tracing::info!(volume = %name, %node, "the PersistentVolume being replaced is let go");
+                Ok(false)
+            }
+            Some(pv) if names_node(&pv, node) => Ok(true),
+            Some(pv) if marked(&pv) => {
+                self.store.delete_persistent_volume(&pv).await?;
+                tracing::info!(volume = %name, %node, "the PersistentVolume is deleted, to be created naming the node");
+                Ok(false)
+            }
+            Some(pv) => {
+                let affinity = pointed_to(pv.spec.as_ref().and_then(|spec| spec.node_affinity.as_ref()), node);
+                if self.store.set_node_affinity(&pv, &affinity).await? {
+                    tracing::info!(volume = %name, %node, "the PersistentVolume names the node of the volume");
+                } else {
+                    self.store.retain_persistent_volume(&pv, uid).await?;
+                    tracing::info!(volume = %name, %node, "the node of a PersistentVolume cannot be changed: it is replaced");
+                }
+                Ok(false)
+            }
+            None => {
+                let saved: Option<PersistentVolume> = operations
+                    .iter()
+                    .filter(|op| op.spec.kind == OperationType::Sync && op.spec.volume == name)
+                    .filter(|op| op.spec.client_ref.uid == uid)
+                    .filter_map(|op| op.metadata.annotations.as_ref()?.get(crate::persistent_volume_annotation()))
+                    .find_map(|saved| serde_json::from_str(saved).ok());
+                let claim = match saved.as_ref().and_then(|pv| pv.spec.as_ref()?.claim_ref.as_ref()) {
+                    Some(claim) => claim.namespace.clone().zip(claim.name.clone()),
+                    None => volume.spec.claim.as_ref().map(|c| (c.namespace.clone(), c.name.clone())),
+                };
+                // Without a claim that waits for it, a PersistentVolume would be one nobody uses.
+                let Some((namespace, claim)) = claim else { return Ok(true) };
+                if self.store.claim_volume(&namespace, &claim).await?.as_deref() != Some(name) {
+                    return Ok(true);
+                }
+                let created = match &saved {
+                    Some(saved) => replacement(saved, volume, node),
+                    None => match crate::restore::persistent_volume(volume) {
+                        Some(built) => built,
+                        None => return Ok(true),
+                    },
+                };
+                self.store.create_persistent_volume(&created).await?;
+                tracing::info!(volume = %name, %node, "the PersistentVolume is created naming the node of the volume");
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -1148,15 +1321,6 @@ mod tests {
         .await;
         refused(
             async |s| {
-                add_volume(s, "pinned", Mobility::Pinned).await;
-                s.add_pod("default", pod("app-1", "a", &["pinned"], Some("ReplicaSet")));
-            },
-            migration(&["pinned"], None),
-            "is Pinned",
-        )
-        .await;
-        refused(
-            async |s| {
                 s.unwatched.lock().unwrap().insert("default".into());
             },
             plain(),
@@ -1360,5 +1524,189 @@ mod tests {
             serde_json::json!({"key": "metadata.name", "operator": "In", "values": ["b"]})
         );
         assert!(affinity["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"].is_null(), "{affinity}");
+    }
+
+    /// Node a and b; a Pinned volume `pv-data` of claim data on node a with its PersistentVolume,
+    /// as csi-provisioner made it; pod app-0 of a ReplicaSet uses it there.
+    async fn pinned() -> (Arc<ControllerService<MemoryStore>>, Arc<MemoryStore>) {
+        let (service, store) = cluster(&[]).await;
+        add_volume(&store, "data", Mobility::Pinned).await;
+        store.change("pv-data", |v| {
+            v.spec.claim =
+                Some(serde_json::from_value(serde_json::json!({"namespace": "default", "name": "data"})).unwrap())
+        });
+        store.add_pod("default", pod("app-0", "a", &["data"], Some("ReplicaSet")));
+        let persistent_volume = serde_json::json!({
+            "metadata": {
+                "name": "pv-data", "uid": "uid-pv-data", "resourceVersion": "7",
+                "annotations": {"pv.kubernetes.io/provisioned-by": crate::driver_name()},
+                "finalizers": ["kubernetes.io/pv-protection", "external-provisioner.volume.kubernetes.io/finalizer",
+                               "external-attacher/local-path-csi"],
+            },
+            "spec": {
+                "capacity": {"storage": "100Mi"},
+                "accessModes": ["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy": "Delete",
+                "storageClassName": "local",
+                "claimRef": {"kind": "PersistentVolumeClaim", "namespace": "default", "name": "data", "uid": "uid-claim", "resourceVersion": "3"},
+                "csi": {"driver": crate::driver_name(), "volumeHandle": "pv-data"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": crate::topology_node(), "operator": "In", "values": ["a"]}]}]}},
+            },
+            "status": {"phase": "Bound"},
+        });
+        store.add_persistent_volume(serde_json::from_value(persistent_volume).unwrap());
+        (service, store)
+    }
+
+    fn persistent_volume(store: &MemoryStore) -> PersistentVolume {
+        store.persistent_volume_named("pv-data").expect("the PersistentVolume")
+    }
+
+    fn writes(store: &MemoryStore) -> Vec<String> {
+        store.persistent_volume_writes.lock().unwrap().clone()
+    }
+
+    /// Takes the migration of the pinned volume up to the handover, the pod on node a evicted and
+    /// one its ReplicaSet made meanwhile waiting, bound to node b by the webhook.
+    async fn handed_over(service: &ControllerService<MemoryStore>, store: &MemoryStore) {
+        store.add_migration(migration(&["data"], None));
+        until_phase(service, store, NOW, true, MigrationPhase::CuttingOver).await;
+        for _ in 0..4 {
+            service.migrate_once(NOW).await;
+            if store.pod("default", "app-1").is_none() && store.pod("default", "app-0").is_none() {
+                let mut waiting = pod("app-1", "", &["data"], Some("ReplicaSet"));
+                waiting.spec.as_mut().unwrap().node_name = None;
+                waiting.metadata.creation_timestamp = Some(time(NOW + 1));
+                store.add_pod("default", waiting);
+            }
+            agents(store);
+        }
+        until_phase(service, store, NOW + 5, true, MigrationPhase::Finishing).await;
+        assert_eq!(store.get("pv-data").unwrap().data_node(), "b");
+    }
+
+    #[tokio::test]
+    async fn pinned_volume_moves_and_its_persistent_volume_is_replaced_to_name_the_target() {
+        let (service, store) = pinned().await;
+        store.add_migration(migration(&["data"], None));
+        until_phase(&service, &store, NOW, true, MigrationPhase::CuttingOver).await;
+        // The pod of a pinned volume is bound to the target once the volume is fenced.
+        service.migrate_once(NOW).await;
+        let mut new = pod("app-9", "", &["data"], Some("ReplicaSet"));
+        new.spec.as_mut().unwrap().node_name = None;
+        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        assert_eq!(admission.migration.as_deref(), Some("uid-of-move"));
+
+        let (service, store) = pinned().await;
+        handed_over(&service, &store).await;
+        let generation = store.get("pv-data").unwrap().metadata.generation.unwrap();
+        let sync = operation_named(&store, &format!("pv-data-sync-{generation}")).unwrap();
+        let saved = sync.metadata.annotations.unwrap()[crate::persistent_volume_annotation()].clone();
+        let saved: PersistentVolume = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved.metadata.uid.as_deref(), Some("uid-pv-data"), "the Sync keeps the PersistentVolume");
+        assert!(saved.status.is_none());
+        assert!(writes(&store).is_empty(), "nothing is done to the PersistentVolume before the handover");
+
+        for _ in 0..6 {
+            service.migrate_once(NOW + 10).await;
+        }
+        assert_eq!(writes(&store), ["retain pv-data", "delete pv-data", "release pv-data", "create pv-data"]);
+        let replaced = persistent_volume(&store);
+        assert_ne!(replaced.metadata.uid.as_deref(), Some("uid-pv-data"), "a new object");
+        assert!(names_node(&replaced, "b"), "{:?}", replaced.spec);
+        let spec = replaced.spec.clone().unwrap();
+        assert_eq!(spec.persistent_volume_reclaim_policy.as_deref(), Some("Delete"), "the policy it had");
+        let claim = spec.claim_ref.unwrap();
+        assert_eq!((claim.name.as_deref(), claim.uid.as_deref()), (Some("data"), Some("uid-claim")));
+        assert_eq!(spec.capacity.unwrap()["storage"], Quantity(GIB.to_string()), "the size of the volume");
+        let annotations = replaced.metadata.annotations.unwrap();
+        assert_eq!(annotations["pv.kubernetes.io/provisioned-by"], crate::driver_name());
+        assert!(!annotations.contains_key(crate::migration_annotation()));
+        assert_eq!(
+            replaced.metadata.finalizers.unwrap(),
+            ["kubernetes.io/pv-protection", "external-provisioner.volume.kubernetes.io/finalizer"]
+        );
+        assert!(store.pod("default", "app-1").is_some(), "the pod waiting for the volume is not evicted");
+
+        store.report_ready("pv-data", "b");
+        service.migrate_once(NOW + 11).await;
+        assert_eq!(phase(&store), Some(MigrationPhase::Succeeded), "{:?}", status(&store));
+        assert_eq!(writes(&store).len(), 4, "nothing more is done to it");
+    }
+
+    #[tokio::test]
+    async fn persistent_volume_whose_node_can_be_changed_is_patched() {
+        let (service, store) = pinned().await;
+        store.mutable_node_affinity.store(true, std::sync::atomic::Ordering::SeqCst);
+        handed_over(&service, &store).await;
+        store.report_ready("pv-data", "b");
+        until_phase(&service, &store, NOW + 10, false, MigrationPhase::Succeeded).await;
+        assert_eq!(writes(&store), ["patch pv-data"]);
+        let patched = persistent_volume(&store);
+        assert_eq!(patched.metadata.uid.as_deref(), Some("uid-pv-data"), "the same object");
+        assert!(names_node(&patched, "b"));
+    }
+
+    #[tokio::test]
+    async fn persistent_volume_left_deleted_by_a_migration_that_is_gone_is_created_again() {
+        let (service, store) = pinned().await;
+        handed_over(&service, &store).await;
+        for _ in 0..2 {
+            service.migrate_once(NOW + 10).await;
+        }
+        assert_eq!(writes(&store), ["retain pv-data", "delete pv-data"]);
+        // The controller stopped here, and the migration was deleted meanwhile.
+        store.migrations.lock().unwrap().clear();
+        for _ in 0..3 {
+            service.migrate_once(NOW + 20).await;
+        }
+        assert_eq!(writes(&store)[2..], ["release pv-data", "create pv-data"]);
+        let created = persistent_volume(&store);
+        assert!(names_node(&created, "b"));
+        assert_eq!(created.spec.unwrap().claim_ref.unwrap().uid.as_deref(), Some("uid-claim"));
+        service.migrate_once(NOW + 21).await;
+        assert_eq!(writes(&store).len(), 4, "nothing more is done to it");
+    }
+
+    #[tokio::test]
+    async fn persistent_volume_of_a_claim_that_is_gone_is_not_created_again() {
+        let (service, store) = pinned().await;
+        handed_over(&service, &store).await;
+        for _ in 0..3 {
+            service.migrate_once(NOW + 10).await;
+        }
+        assert_eq!(writes(&store), ["retain pv-data", "delete pv-data", "release pv-data"]);
+        store.bound.lock().unwrap().clear();
+        service.migrate_once(NOW + 11).await;
+        assert!(store.persistent_volume_named("pv-data").is_none());
+        assert_eq!(writes(&store).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn pods_are_bound_to_the_target_for_a_migration_only() {
+        let (_, store) = pinned().await;
+        store.change("pv-data", |v| v.spec.node = "b".into());
+        let copy = |kind: &str| {
+            let mut op = LocalCSIAgentOperation::new(
+                "pv-data-copy",
+                serde_json::from_value(serde_json::json!({
+                    "type": "Copy", "node": "b", "volume": "pv-data", "volumeGeneration": 1,
+                    "clientRef": {"apiVersion": "v1", "kind": kind, "namespace": "default", "name": "x", "uid": "uid-x"},
+                    "copy": {"sourceNode": "a", "pool": "default", "retainForSeconds": 60},
+                }))
+                .unwrap(),
+            );
+            op.metadata.labels = None;
+            op
+        };
+        let mut new = pod("app-9", "", &["data"], Some("ReplicaSet"));
+        new.spec.as_mut().unwrap().node_name = None;
+        store.operations.lock().unwrap().insert("pv-data-copy".into(), copy("ConfigMap"));
+        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        assert_eq!((admission.affinity, admission.migration), (None, None), "a chain of another client");
+        store.operations.lock().unwrap().insert("pv-data-copy".into(), copy("LocalVolumeMigration"));
+        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        assert_eq!(admission.migration.as_deref(), Some("uid-x"));
     }
 }

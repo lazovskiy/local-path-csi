@@ -58,7 +58,9 @@ rules:
     resources: [namespaces]
     verbs: [get]
   {{- end }}
-  # csi-provisioner, csi-attacher and csi-resizer: the rules of their upstream manifests.
+  # csi-provisioner, csi-attacher and csi-resizer: the rules of their upstream manifests. The
+  # controller itself points the PersistentVolume of a migrated Pinned volume to its new node,
+  # patching or replacing it, and watches the PersistentVolumes for that.
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]
