@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
 use local_path_csi::agent::{Agent, Transport};
 use local_path_csi::config::Config;
@@ -50,11 +51,14 @@ enum Command {
     Controller {
         #[command(flatten)]
         common: Common,
+        /// Namespace of the release: the Lease of the leading replica and the Secret of the
+        /// webhook are there.
+        #[arg(long, value_name = "NAMESPACE", env = "POD_NAMESPACE", value_parser = NonEmptyStringValueParser::new())]
+        namespace: String,
         /// A node whose agent has not reported for this long takes no new volumes and no resizes.
         #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_AGENT_TIMEOUT.as_secs())]
         agent_timeout: u64,
-        /// Serve the pod webhook there, over TLS; needs POD_NAMESPACE. Without the option there is
-        /// no webhook.
+        /// Serve the pod webhook there, over TLS. Without the option there is no webhook.
         #[arg(long, value_name = "ADDR")]
         webhook_address: Option<SocketAddr>,
         /// Service the API server calls the webhook through.
@@ -172,6 +176,7 @@ async fn run(command: Command) -> Result<(), Error> {
     match command {
         Command::Controller {
             common,
+            namespace,
             agent_timeout,
             webhook_address,
             webhook_service,
@@ -185,26 +190,23 @@ async fn run(command: Command) -> Result<(), Error> {
             let events = Arc::new(Events::new(client.clone(), "local-path-csi-controller", instance.clone()));
             let stopping = local_path_csi::server::stopping();
             // What decides about volumes on its own, with no call to answer, runs in one replica.
-            let namespace = std::env::var("POD_NAMESPACE").ok().filter(|namespace| !namespace.is_empty());
-            let (leads, leading) = tokio::sync::watch::channel(namespace.is_none());
-            let election = namespace.clone().map(|namespace| {
-                let identity = instance.unwrap_or_else(|| format!("local-path-csi-{}", std::process::id()));
-                let lease = LeaseRef { name: LEASE.into(), namespace, identity };
+            let (leads, leading) = tokio::sync::watch::channel(false);
+            let identity = instance.unwrap_or_else(|| format!("local-path-csi-{}", std::process::id()));
+            let lease = LeaseRef { name: LEASE.into(), namespace: namespace.clone(), identity };
+            let stopped = {
                 let mut stopping = stopping.clone();
-                let stopped = async move {
+                async move {
                     let _ = stopping.wait_for(|stopping| *stopping).await;
-                };
-                tokio::spawn(local_path_csi::leader::run(client.clone(), lease, Timings::default(), leads, stopped))
-            });
-            if election.is_none() {
-                tracing::warn!("no POD_NAMESPACE: this process takes itself for the only controller");
-            }
+                }
+            };
+            let election =
+                tokio::spawn(local_path_csi::leader::run(client.clone(), lease, Timings::default(), leads, stopped));
             tokio::spawn(local_path_csi::restore::run(client.clone(), events.clone(), leading.clone()));
             let webhook = webhook_address.map(|_| webhook_configuration.clone());
             let store = Arc::new(KubeStore::start(client.clone()).await.with_webhook(webhook));
             if let Some(address) = webhook_address {
                 let registration = Registration {
-                    namespace: namespace.ok_or("controller: the webhook needs POD_NAMESPACE")?,
+                    namespace,
                     secret: webhook_secret,
                     service: webhook_service,
                     configuration: webhook_configuration,
@@ -232,9 +234,7 @@ async fn run(command: Command) -> Result<(), Error> {
             let served = serve(router, &common.endpoint).await;
             // The leader gives the Lease up before the process ends: the other replica has it at
             // once then, and not a lease duration later.
-            if let Some(election) = election {
-                let _ = tokio::time::timeout(Duration::from_secs(5), election).await;
-            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), election).await;
             Ok(served?)
         }
         Command::Agent { common, node_name, config, pod_ip, rsync } => {
