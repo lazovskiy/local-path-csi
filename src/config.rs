@@ -4,8 +4,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::compression::{Compression, ZSTD_LEVELS};
-use crate::pool::Requirements;
+use crate::{compression, pool};
 
 fn yes() -> bool {
     true
@@ -37,8 +36,8 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn requirements(&self) -> Requirements {
-        Requirements { mountpoint: self.require_mountpoint, quota: self.quota }
+    pub fn requirements(&self) -> pool::Requirements {
+        pool::Requirements { mountpoint: self.require_mountpoint, quota: self.quota }
     }
 }
 
@@ -83,7 +82,7 @@ pub struct Transfer {
     pub keep_source_seconds: u64,
     /// How the node that holds the data compresses it on its way.
     #[serde(default)]
-    pub compression: Compression,
+    pub compression: compression::Compression,
     /// Level of zstd: higher is smaller and slower, below zero is faster and larger.
     #[serde(default = "fastest_regular_level")]
     pub compression_level: i32,
@@ -92,7 +91,7 @@ pub struct Transfer {
 impl Transfer {
     /// The level zstd compresses with; `None` when the data travels as it is.
     pub fn zstd_level(&self) -> Option<i32> {
-        (self.compression == Compression::Zstd).then_some(self.compression_level)
+        (self.compression == compression::Compression::Zstd).then_some(self.compression_level)
     }
 }
 
@@ -103,7 +102,7 @@ impl Default for Transfer {
             concurrency: one_at_a_time(),
             bandwidth_limit_kib: 0,
             keep_source_seconds: a_day(),
-            compression: Compression::default(),
+            compression: compression::Compression::default(),
             compression_level: fastest_regular_level(),
         }
     }
@@ -156,8 +155,11 @@ impl Config {
             return Err(ConfigError::NoConcurrency);
         }
         let level = config.transfer.compression_level;
-        if level == 0 || !ZSTD_LEVELS.contains(&level) {
-            return Err(ConfigError::CompressionLevel { lowest: *ZSTD_LEVELS.start(), highest: *ZSTD_LEVELS.end() });
+        if level == 0 || !compression::ZSTD_LEVELS.contains(&level) {
+            return Err(ConfigError::CompressionLevel {
+                lowest: *compression::ZSTD_LEVELS.start(),
+                highest: *compression::ZSTD_LEVELS.end(),
+            });
         }
         Ok(config)
     }
@@ -217,7 +219,7 @@ mod tests {
     #[test]
     fn data_is_compressed_on_its_way_unless_told_otherwise() {
         let transfer = Config::parse(r#"{"pools":[]}"#).unwrap().transfer;
-        assert_eq!((transfer.compression, transfer.compression_level), (Compression::Zstd, 1));
+        assert_eq!((transfer.compression, transfer.compression_level), (compression::Compression::Zstd, 1));
         assert_eq!(transfer.zstd_level(), Some(1));
 
         let transfer = Config::parse(r#"{"pools":[],"transfer":{"compressionLevel":-3}}"#).unwrap().transfer;
@@ -227,7 +229,7 @@ mod tests {
 
         let transfer =
             Config::parse(r#"{"pools":[],"transfer":{"compression":"none","compressionLevel":5}}"#).unwrap().transfer;
-        assert_eq!(transfer.compression, Compression::None);
+        assert_eq!(transfer.compression, compression::Compression::None);
         assert_eq!(transfer.zstd_level(), None);
 
         for json in [

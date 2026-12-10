@@ -14,12 +14,7 @@ use super::ControllerService;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::Resource;
 
-use crate::api::{
-    CAPABILITY_OPERATIONS, ClientRef, LocalCSIAgentOperation, LocalCSIAgentOperationSpec, LocalPathVolume,
-    OperationType, SyncSpec, TransferState,
-};
-use crate::events::Notice;
-use crate::store::Store;
+use crate::{api, events, store};
 
 /// How long an operation that is done with is kept, as a record of what was done.
 const KEEP_OPERATIONS: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -27,46 +22,47 @@ const KEEP_OPERATIONS: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Whether the node `volume` was sent to reports a complete copy of it, which hands the volume
 /// over. The copy of a migration does not: the migration hands its volumes over itself, all of a
 /// group at once, and never one it is calling back.
-pub(super) fn copied(sync: Option<&LocalCSIAgentOperation>, volume: &LocalPathVolume) -> bool {
-    sync.is_some_and(|sync| sync.state() == Some(TransferState::Copied) && !sync.for_migration(volume))
+pub(super) fn copied(sync: Option<&api::LocalCSIAgentOperation>, volume: &api::LocalPathVolume) -> bool {
+    sync.is_some_and(|sync| sync.state() == Some(api::TransferState::Copied) && !sync.for_migration(volume))
 }
 
 /// The operation that copies `volume` to the node it is sent to, done for the volume itself;
 /// `None` for a volume that is not on its way or has no name.
-pub(crate) fn sync_operation(volume: &LocalPathVolume) -> Option<LocalCSIAgentOperation> {
+pub(crate) fn sync_operation(volume: &api::LocalPathVolume) -> Option<api::LocalCSIAgentOperation> {
     let name = volume.metadata.name.clone()?;
     let node = volume.destination()?.to_string();
     let uid = volume.metadata.uid.clone().unwrap_or_default();
     let generation = volume.metadata.generation.unwrap_or(0);
-    let client_ref = ClientRef {
-        api_version: LocalPathVolume::api_version(&()).into_owned(),
-        kind: LocalPathVolume::kind(&()).into_owned(),
+    let client_ref = api::ClientRef {
+        api_version: api::LocalPathVolume::api_version(&()).into_owned(),
+        kind: api::LocalPathVolume::kind(&()).into_owned(),
         namespace: None,
         name: name.clone(),
         uid: uid.clone(),
     };
-    let spec = LocalCSIAgentOperationSpec {
-        kind: OperationType::Sync,
+    let spec = api::LocalCSIAgentOperationSpec {
+        kind: api::OperationType::Sync,
         node,
         client_ref,
         volume: name.clone(),
         volume_generation: generation,
-        sync: Some(SyncSpec {
+        sync: Some(api::SyncSpec {
             source_node: volume.data_node().to_string(),
             pool: volume.spec.pool.clone(),
             verify: None,
         }),
         copy: None,
     };
-    let mut operation = LocalCSIAgentOperation::new(&LocalCSIAgentOperation::sync_name(&name, generation), spec);
+    let mut operation =
+        api::LocalCSIAgentOperation::new(&api::LocalCSIAgentOperation::sync_name(&name, generation), spec);
     operation.metadata.labels = Some(
         [(crate::volume_label().to_string(), name.clone()), (crate::client_label().to_string(), uid.clone())].into(),
     );
     // The record of what was done goes with the volume.
     if !uid.is_empty() {
         operation.metadata.owner_references = Some(vec![OwnerReference {
-            api_version: LocalPathVolume::api_version(&()).into_owned(),
-            kind: LocalPathVolume::kind(&()).into_owned(),
+            api_version: api::LocalPathVolume::api_version(&()).into_owned(),
+            kind: api::LocalPathVolume::kind(&()).into_owned(),
             name,
             uid,
             controller: None,
@@ -80,16 +76,16 @@ pub(crate) fn sync_operation(volume: &LocalPathVolume) -> Option<LocalCSIAgentOp
 /// chain is closed, and it is older than [`KEEP_OPERATIONS`]. An open chain is kept whatever its
 /// age while its volume exists: it is what reserves the room of a volume on its way.
 fn expired(
-    operation: &LocalCSIAgentOperation,
-    volumes: &[LocalPathVolume],
-    operations: &[LocalCSIAgentOperation],
+    operation: &api::LocalCSIAgentOperation,
+    volumes: &[api::LocalPathVolume],
+    operations: &[api::LocalCSIAgentOperation],
     unix_now: u64,
 ) -> bool {
     if volumes.iter().any(|volume| operation.syncs(volume)) {
         return false;
     }
-    let reserving = |other: &LocalCSIAgentOperation| {
-        other.spec.kind == OperationType::Copy && other.same_chain(operation) && other.chain_open(operations)
+    let reserving = |other: &api::LocalCSIAgentOperation| {
+        other.spec.kind == api::OperationType::Copy && other.same_chain(operation) && other.chain_open(operations)
     };
     let exists = volumes.iter().any(|volume| volume.metadata.name.as_deref() == Some(operation.spec.volume.as_str()));
     if exists && operations.iter().any(reserving) {
@@ -114,8 +110,8 @@ pub(super) fn human(bytes: u64) -> String {
 }
 
 /// What to tell about a volume on its way to `node` whose agent cannot be asked for a copy.
-pub(super) fn outdated(node: &str) -> Notice {
-    Notice::warning(
+pub(super) fn outdated(node: &str) -> events::Notice {
+    events::Notice::warning(
         "VolumeMoveFailed",
         format!(
             "the agent of node {node} runs an older version that is not asked for copies; the volume moves when it is upgraded"
@@ -125,9 +121,13 @@ pub(super) fn outdated(node: &str) -> Notice {
 
 /// What to tell about a volume that is on its way to `node`; `sync` is the operation that copies
 /// it there.
-pub(super) fn progress(volume: &LocalPathVolume, node: &str, sync: Option<&LocalCSIAgentOperation>) -> Notice {
+pub(super) fn progress(
+    volume: &api::LocalPathVolume,
+    node: &str,
+    sync: Option<&api::LocalCSIAgentOperation>,
+) -> events::Notice {
     let source = volume.data_node();
-    let moving = |note: String| Notice::normal("VolumeMoving", note);
+    let moving = |note: String| events::Notice::normal("VolumeMoving", note);
     // A report about another move, or about this volume before it changed, is not about this one.
     let report = sync.filter(|sync| sync.syncs(volume)).and_then(|sync| sync.status.as_ref());
     let Some((transfer, state)) = report.and_then(|report| Some((report, report.state?))) else {
@@ -135,13 +135,15 @@ pub(super) fn progress(volume: &LocalPathVolume, node: &str, sync: Option<&Local
     };
     let detail = transfer.message.as_deref().unwrap_or_default();
     match state {
-        TransferState::Unknown | TransferState::Completed => {
+        api::TransferState::Unknown | api::TransferState::Completed => {
             moving(format!("node {node} reports a state this controller does not know"))
         }
-        TransferState::Queued => moving(format!("waiting for its turn: {detail}")),
-        TransferState::Failed => Notice::warning("VolumeMoveFailed", format!("{detail}; node {node} tries again")),
-        TransferState::Copied => moving(format!("the copy on node {node} is complete")),
-        TransferState::Copying => {
+        api::TransferState::Queued => moving(format!("waiting for its turn: {detail}")),
+        api::TransferState::Failed => {
+            events::Notice::warning("VolumeMoveFailed", format!("{detail}; node {node} tries again"))
+        }
+        api::TransferState::Copied => moving(format!("the copy on node {node} is complete")),
+        api::TransferState::Copying => {
             let total = volume.status.as_ref().and_then(|s| s.used_bytes);
             let note = match (transfer.received_bytes, total) {
                 (Some(received), Some(total)) => {
@@ -155,9 +157,12 @@ pub(super) fn progress(volume: &LocalPathVolume, node: &str, sync: Option<&Local
     }
 }
 
-impl<S: Store> ControllerService<S> {
+impl<S: store::Store> ControllerService<S> {
     /// The operation that copies the volume to the node it is sent to now, when there is one.
-    pub(super) async fn sync_of(&self, volume: &LocalPathVolume) -> Result<Option<LocalCSIAgentOperation>, Status> {
+    pub(super) async fn sync_of(
+        &self,
+        volume: &api::LocalPathVolume,
+    ) -> Result<Option<api::LocalCSIAgentOperation>, Status> {
         Ok(self.store.operations().await?.into_iter().find(|operation| operation.syncs(volume)))
     }
 
@@ -166,8 +171,8 @@ impl<S: Store> ControllerService<S> {
     /// see it, and the volume waits there until the agent is upgraded.
     pub(super) async fn request_sync(
         &self,
-        volume: &LocalPathVolume,
-    ) -> Result<Option<LocalCSIAgentOperation>, Status> {
+        volume: &api::LocalPathVolume,
+    ) -> Result<Option<api::LocalCSIAgentOperation>, Status> {
         if let Some(sync) = self.sync_of(volume).await? {
             return Ok(Some(sync));
         }
@@ -179,7 +184,7 @@ impl<S: Store> ControllerService<S> {
         let target = self.store.node(&operation.spec.node).await?;
         let capable = target
             .and_then(|node| node.status)
-            .is_some_and(|status| status.capabilities.iter().any(|c| c == CAPABILITY_OPERATIONS));
+            .is_some_and(|status| status.capabilities.iter().any(|c| c == api::CAPABILITY_OPERATIONS));
         if !capable {
             return Ok(None);
         }
@@ -189,7 +194,7 @@ impl<S: Store> ControllerService<S> {
         Ok(Some(operation))
     }
 
-    pub(super) async fn tell(&self, volume: &LocalPathVolume, node: &str, notice: &Notice) {
+    pub(super) async fn tell(&self, volume: &api::LocalPathVolume, node: &str, notice: &events::Notice) {
         if let Some(events) = &self.events {
             events.volume_and_pods(volume, node, notice).await;
         }
@@ -197,7 +202,7 @@ impl<S: Store> ControllerService<S> {
 
     /// Hands the volume over to `node`, which has a complete copy. Lost to another change of
     /// the volume this does nothing: whoever looks at the volume next decides anew.
-    pub(super) async fn hand_over(&self, volume: &LocalPathVolume, node: &str) -> Result<(), Status> {
+    pub(super) async fn hand_over(&self, volume: &api::LocalPathVolume, node: &str) -> Result<(), Status> {
         if self.store.commit_move(volume, node).await? {
             let name = volume.metadata.name.as_deref().unwrap_or_default();
             tracing::info!(volume = %name, from = %volume.data_node(), to = %node, "the volume is handed over");
@@ -210,15 +215,15 @@ impl<S: Store> ControllerService<S> {
     /// pods.
     pub(super) async fn migration_of(
         &self,
-        volume: &LocalPathVolume,
-    ) -> Result<Option<LocalCSIAgentOperation>, Status> {
+        volume: &api::LocalPathVolume,
+    ) -> Result<Option<api::LocalCSIAgentOperation>, Status> {
         let operations = self.store.operations().await?;
         Ok(volume.migration(operations.iter()).cloned())
     }
 
     /// Whether something still waits for the volume on `node`. When nothing does, a volume on
     /// its way there is left where it is - unless a migration takes it there.
-    pub(super) async fn still_wanted(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, Status> {
+    pub(super) async fn still_wanted(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, Status> {
         let name = volume.metadata.name.as_deref().unwrap_or_default();
         if self.store.attachment_wanted(name, node).await? {
             return Ok(true);
@@ -233,7 +238,7 @@ impl<S: Store> ControllerService<S> {
             if self.store.set_target(volume, source).await? {
                 tracing::info!(volume = %name, to = %node, "nobody waits for the volume on the node: the move is cancelled");
                 let note = format!("the move to node {node} is cancelled: no pod waits for the volume there");
-                self.tell(volume, node, &Notice::normal("VolumeMoveCancelled", &note)).await;
+                self.tell(volume, node, &events::Notice::normal("VolumeMoveCancelled", &note)).await;
             }
         }
         Ok(false)
@@ -302,15 +307,15 @@ impl<S: Store> ControllerService<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::testing::{operation, reported};
+    use crate::api::testing;
 
-    fn volume(name: &str) -> LocalPathVolume {
+    fn volume(name: &str) -> api::LocalPathVolume {
         let spec = serde_json::json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"});
-        LocalPathVolume::new(name, serde_json::from_value(spec).unwrap())
+        api::LocalPathVolume::new(name, serde_json::from_value(spec).unwrap())
     }
 
     /// `operation`, created at the Unix epoch.
-    fn old(mut operation: LocalCSIAgentOperation) -> LocalCSIAgentOperation {
+    fn old(mut operation: api::LocalCSIAgentOperation) -> api::LocalCSIAgentOperation {
         operation.metadata.creation_timestamp = Some(crate::api::time(0));
         operation
     }
@@ -318,16 +323,16 @@ mod tests {
     #[test]
     fn open_chain_is_kept_however_old_while_its_volume_exists() {
         let now = KEEP_OPERATIONS.as_secs() + 1;
-        let copy = old(operation("c", OperationType::Copy, "b", "m-1", "pv-1", 1, "a"));
-        let complete = reported(copy.clone(), TransferState::Copied, Some(0));
-        let cancel = old(operation("x", OperationType::Cancel, "b", "m-1", "pv-1", 1, ""));
+        let copy = old(testing::operation("c", api::OperationType::Copy, "b", "m-1", "pv-1", 1, "a"));
+        let complete = testing::reported(copy.clone(), api::TransferState::Copied, Some(0));
+        let cancel = old(testing::operation("x", api::OperationType::Cancel, "b", "m-1", "pv-1", 1, ""));
         let volumes = [volume("pv-1")];
 
         let open = [complete.clone(), cancel.clone()];
         assert!(!expired(&complete, &volumes, &open, now));
         assert!(!expired(&cancel, &volumes, &open, now), "the cancel that is not done belongs to it");
 
-        let done = reported(cancel, TransferState::Completed, Some(0));
+        let done = testing::reported(cancel, api::TransferState::Completed, Some(0));
         let closed = [complete.clone(), done.clone()];
         assert!(expired(&complete, &volumes, &closed, now));
         assert!(expired(&done, &volumes, &closed, now));

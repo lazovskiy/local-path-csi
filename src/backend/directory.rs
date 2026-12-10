@@ -5,22 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{Backend, Params, Trashed};
-use crate::agent::pool_status;
-use crate::api::PoolStatus;
-use crate::config::Pool;
-use crate::quota::Usage;
-use crate::{pool, volumes};
+use crate::{agent, api, config, pool, quota, volumes};
 
 pub struct Directory {
-    pool: Pool,
+    pool: config::Pool,
     /// All pools of the node: project ids are unique across them, two pools may share a
     /// filesystem.
-    all: Arc<[Pool]>,
+    all: Arc<[config::Pool]>,
     project_id_base: u32,
 }
 
 impl Directory {
-    pub fn new(pool: Pool, all: Arc<[Pool]>, project_id_base: u32) -> Self {
+    pub fn new(pool: config::Pool, all: Arc<[config::Pool]>, project_id_base: u32) -> Self {
         Self { pool, all, project_id_base }
     }
 }
@@ -36,12 +32,12 @@ fn is_directory(path: &Path) -> io::Result<bool> {
 }
 
 impl Backend for Directory {
-    fn pool(&self) -> &Pool {
+    fn pool(&self) -> &config::Pool {
         &self.pool
     }
 
-    fn examine(&self, mountinfo: &str) -> PoolStatus {
-        pool_status(&self.pool, mountinfo)
+    fn examine(&self, mountinfo: &str) -> api::PoolStatus {
+        agent::pool_status(&self.pool, mountinfo)
     }
 
     fn valid_name(&self, volume: &str) -> bool {
@@ -85,7 +81,7 @@ impl Backend for Directory {
         volumes::purge(&self.pool, entry)
     }
 
-    fn usage(&self, volume: &str) -> io::Result<Option<Usage>> {
+    fn usage(&self, volume: &str) -> io::Result<Option<quota::Usage>> {
         volumes::usage(&self.pool, volume)
     }
 
@@ -136,7 +132,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("local-path-csi-directory-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(path.join("volumes")).unwrap();
-        let pool = Pool { name: "default".into(), path, quota: false, require_mountpoint: false, overcommit: 1.0 };
+        let pool =
+            config::Pool { name: "default".into(), path, quota: false, require_mountpoint: false, overcommit: 1.0 };
         Directory::new(pool.clone(), vec![pool].into(), 1000)
     }
 

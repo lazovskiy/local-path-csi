@@ -18,11 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::api::{
-    LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, LocalPathVolumeSpec, LocalVolumeMigration,
-    LocalVolumeMigrationStatus,
-};
-use crate::sightings::Sightings;
+use crate::{api, sightings};
 
 /// Why the store could not do what it was asked. What whoever asked is to do about it differs
 /// by the kind: see `From<StoreError>` for the answer to a CSI call.
@@ -61,10 +57,10 @@ impl From<kube::Error> for StoreError {
 /// The volumes and the nodes as they are: what everything that reads them needs, and all the
 /// metrics page does.
 pub trait Inventory: Send + Sync + 'static {
-    fn volume(&self, name: &str) -> impl Future<Output = Result<Option<LocalPathVolume>, StoreError>> + Send;
-    fn volumes(&self) -> impl Future<Output = Result<Vec<LocalPathVolume>, StoreError>> + Send;
-    fn node(&self, name: &str) -> impl Future<Output = Result<Option<LocalPathNode>, StoreError>> + Send;
-    fn nodes(&self) -> impl Future<Output = Result<Vec<LocalPathNode>, StoreError>> + Send;
+    fn volume(&self, name: &str) -> impl Future<Output = Result<Option<api::LocalPathVolume>, StoreError>> + Send;
+    fn volumes(&self) -> impl Future<Output = Result<Vec<api::LocalPathVolume>, StoreError>> + Send;
+    fn node(&self, name: &str) -> impl Future<Output = Result<Option<api::LocalPathNode>, StoreError>> + Send;
+    fn nodes(&self) -> impl Future<Output = Result<Vec<api::LocalPathNode>, StoreError>> + Send;
 }
 
 /// What the controller decides about a volume.
@@ -74,7 +70,7 @@ pub trait Volumes: Send + Sync + 'static {
     fn create_volume(
         &self,
         name: &str,
-        spec: LocalPathVolumeSpec,
+        spec: api::LocalPathVolumeSpec,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Records the node that holds the data of the volume.
     fn set_data_node(&self, name: &str, node: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
@@ -87,27 +83,34 @@ pub trait Volumes: Send + Sync + 'static {
     /// two calls that decide about one volume must not undo each other.
     fn set_size(
         &self,
-        volume: &LocalPathVolume,
+        volume: &api::LocalPathVolume,
         size_bytes: u64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Sends the volume to `node`: the agent there starts fetching its data.
-    fn set_target(&self, volume: &LocalPathVolume, node: &str)
-    -> impl Future<Output = Result<bool, StoreError>> + Send;
+    fn set_target(
+        &self,
+        volume: &api::LocalPathVolume,
+        node: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Hands the volume over to `node`, which has a complete copy: from now on the data is there.
     fn commit_move(
         &self,
-        volume: &LocalPathVolume,
+        volume: &api::LocalPathVolume,
         node: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Records that the volume is published to `node`.
-    fn attach(&self, volume: &LocalPathVolume, node: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    fn attach(
+        &self,
+        volume: &api::LocalPathVolume,
+        node: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Records that the volume is published nowhere.
-    fn detach(&self, volume: &LocalPathVolume) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    fn detach(&self, volume: &api::LocalPathVolume) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Records the node that holds the data of a volume that is not new: unlike `set_data_node`
     /// it must not undo a handover that has happened since `volume` was read.
     fn record_data_node(
         &self,
-        volume: &LocalPathVolume,
+        volume: &api::LocalPathVolume,
         node: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }
@@ -138,12 +141,12 @@ pub trait Cluster: Send + Sync + 'static {
 /// The work the controller gives the agents.
 pub trait Operations: Send + Sync + 'static {
     /// Every operation there is.
-    fn operations(&self) -> impl Future<Output = Result<Vec<LocalCSIAgentOperation>, StoreError>> + Send;
+    fn operations(&self) -> impl Future<Output = Result<Vec<api::LocalCSIAgentOperation>, StoreError>> + Send;
     /// Creates the operation. One of its name that is there already counts as created: the
     /// name says what it is for. Returns when what is read next shows it.
     fn create_operation(
         &self,
-        operation: &LocalCSIAgentOperation,
+        operation: &api::LocalCSIAgentOperation,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Deletes the operation; one that is not there is deleted already.
     fn delete_operation(&self, name: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
@@ -161,13 +164,13 @@ pub enum Eviction {
 /// Migrations and the pods they move: what the loop of migrations works with.
 pub trait Migrations: Send + Sync + 'static {
     /// Every migration there is.
-    fn migrations(&self) -> impl Future<Output = Result<Vec<LocalVolumeMigration>, StoreError>> + Send;
+    fn migrations(&self) -> impl Future<Output = Result<Vec<api::LocalVolumeMigration>, StoreError>> + Send;
     /// Writes the status of the migration, unless the migration has changed since it was read.
     /// Returns when what is read next shows the write; `false` when it lost to another.
     fn set_migration_status(
         &self,
-        migration: &LocalVolumeMigration,
-        status: &LocalVolumeMigrationStatus,
+        migration: &api::LocalVolumeMigration,
+        status: &api::LocalVolumeMigrationStatus,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// The pods of a namespace.
     fn pods(
@@ -247,28 +250,28 @@ pub fn pod_waits_for(pod: &k8s_openapi::api::core::v1::Pod, claim: &str) -> bool
 /// What the watches of the controller have seen: every read of a volume or a node is a look in
 /// here, and no request.
 pub struct Caches {
-    pub volumes: reflector::Store<LocalPathVolume>,
-    pub nodes: reflector::Store<LocalPathNode>,
+    pub volumes: reflector::Store<api::LocalPathVolume>,
+    pub nodes: reflector::Store<api::LocalPathNode>,
     /// The attachments of this driver only.
     pub attachments: reflector::Store<VolumeAttachment>,
-    pub operations: reflector::Store<LocalCSIAgentOperation>,
-    pub migrations: reflector::Store<LocalVolumeMigration>,
+    pub operations: reflector::Store<api::LocalCSIAgentOperation>,
+    pub migrations: reflector::Store<api::LocalVolumeMigration>,
     /// The PersistentVolumes of this driver only.
     pub persistent_volumes: reflector::Store<PersistentVolume>,
     /// When the agents of the nodes were seen to report.
-    sightings: Arc<Sightings>,
+    sightings: Arc<sightings::Sightings>,
 }
 
 /// What fills the caches: the watches of `KubeStore::start`, or a test.
 pub struct Feeds {
-    pub volumes: Writer<LocalPathVolume>,
-    pub nodes: Writer<LocalPathNode>,
+    pub volumes: Writer<api::LocalPathVolume>,
+    pub nodes: Writer<api::LocalPathNode>,
     pub attachments: Writer<VolumeAttachment>,
-    pub operations: Writer<LocalCSIAgentOperation>,
-    pub migrations: Writer<LocalVolumeMigration>,
+    pub operations: Writer<api::LocalCSIAgentOperation>,
+    pub migrations: Writer<api::LocalVolumeMigration>,
     pub persistent_volumes: Writer<PersistentVolume>,
     /// Told of every node before the node is put into the cache.
-    pub sightings: Arc<Sightings>,
+    pub sightings: Arc<sightings::Sightings>,
 }
 
 pub fn caches() -> (Caches, Feeds) {
@@ -278,7 +281,7 @@ pub fn caches() -> (Caches, Feeds) {
     let (operations, operation_feed) = reflector::store();
     let (migrations, migration_feed) = reflector::store();
     let (persistent_volumes, persistent_volume_feed) = reflector::store();
-    let sightings = Arc::new(Sightings::default());
+    let sightings = Arc::new(sightings::Sightings::default());
     let feeds = Feeds {
         volumes: volume_feed,
         nodes: node_feed,
@@ -346,7 +349,7 @@ fn caught_up(cached: Option<&str>, written: Option<&str>) -> bool {
 /// the cache shows it.
 pub struct KubeStore {
     client: kube::Client,
-    volumes: Api<LocalPathVolume>,
+    volumes: Api<api::LocalPathVolume>,
     caches: Caches,
     /// How long a write waits for the watch to show it.
     shown_within: Duration,
@@ -382,22 +385,22 @@ impl KubeStore {
     /// Starts the watches and returns when each has listed what there is.
     pub async fn start(client: kube::Client) -> Self {
         let (caches, feeds) = caches();
-        follow(Api::<LocalPathVolume>::all(client.clone()), feeds.volumes, "LocalPathVolumes", |_| true, |_| {});
+        follow(Api::<api::LocalPathVolume>::all(client.clone()), feeds.volumes, "LocalPathVolumes", |_| true, |_| {});
         let sightings = feeds.sightings;
-        let report = move |event: &watcher::Event<LocalPathNode>| match event {
+        let report = move |event: &watcher::Event<api::LocalPathNode>| match event {
             watcher::Event::Apply(node) | watcher::Event::InitApply(node) => {
                 sightings.observe(node, Instant::now().into_std(), crate::unix_now());
             }
             watcher::Event::Delete(node) => sightings.forget(node.metadata.name.as_deref().unwrap_or_default()),
             watcher::Event::Init | watcher::Event::InitDone => {}
         };
-        follow(Api::<LocalPathNode>::all(client.clone()), feeds.nodes, "LocalPathNodes", |_| true, report);
+        follow(Api::<api::LocalPathNode>::all(client.clone()), feeds.nodes, "LocalPathNodes", |_| true, report);
         // Every driver of the cluster has its attachments among them.
         let own = |attachment: &VolumeAttachment| attachment.spec.attacher == crate::driver_name();
         follow(Api::<VolumeAttachment>::all(client.clone()), feeds.attachments, "VolumeAttachments", own, |_| {});
-        let operations = Api::<LocalCSIAgentOperation>::all(client.clone());
+        let operations = Api::<api::LocalCSIAgentOperation>::all(client.clone());
         follow(operations, feeds.operations, "LocalCSIAgentOperations", |_| true, |_| {});
-        let migrations = Api::<LocalVolumeMigration>::all(client.clone());
+        let migrations = Api::<api::LocalVolumeMigration>::all(client.clone());
         follow(migrations, feeds.migrations, "LocalVolumeMigrations", |_| true, |_| {});
         let ours = |volume: &PersistentVolume| {
             let csi = volume.spec.as_ref().and_then(|spec| spec.csi.as_ref());
@@ -418,7 +421,7 @@ impl KubeStore {
     /// The node with the time of its report as this process saw it: when the report was seen to
     /// change, in the clock of this process. The agent wrote it by the clock of its node, and
     /// what asks how old a report is must not compare the two.
-    fn as_seen(&self, node: &LocalPathNode) -> LocalPathNode {
+    fn as_seen(&self, node: &api::LocalPathNode) -> api::LocalPathNode {
         let mut node = node.clone();
         let name = node.metadata.name.as_deref().unwrap_or_default();
         let age = self.caches.sightings.age(name, Instant::now().into_std());
@@ -428,7 +431,7 @@ impl KubeStore {
         node
     }
 
-    fn cached(&self, name: &str) -> Option<Arc<LocalPathVolume>> {
+    fn cached(&self, name: &str) -> Option<Arc<api::LocalPathVolume>> {
         self.caches.volumes.get(&ObjectRef::new(name))
     }
 
@@ -437,7 +440,7 @@ impl KubeStore {
         &self,
         name: &str,
         within: Duration,
-        seen: impl Fn(Option<&LocalPathVolume>) -> bool,
+        seen: impl Fn(Option<&api::LocalPathVolume>) -> bool,
     ) -> bool {
         let deadline = Instant::now() + within;
         loop {
@@ -452,10 +455,10 @@ impl KubeStore {
     }
 
     /// Returns when the cache shows the write that left the volume as `written`.
-    async fn shown(&self, written: &LocalPathVolume, write: Write) -> Result<(), StoreError> {
+    async fn shown(&self, written: &api::LocalPathVolume, write: Write) -> Result<(), StoreError> {
         let name = written.metadata.name.as_deref().unwrap_or_default();
         let version = written.metadata.resource_version.as_deref();
-        let seen = |cached: Option<&LocalPathVolume>| match cached {
+        let seen = |cached: Option<&api::LocalPathVolume>| match cached {
             Some(cached) => caught_up(cached.metadata.resource_version.as_deref(), version),
             // A volume that was there before the write and is gone from the cache has been
             // deleted since: the cache is past the write then.
@@ -490,7 +493,10 @@ fn not_found(error: &kube::Error) -> bool {
 /// resource version in a patch is a condition to the API server. A volume without one cannot
 /// be patched this way: `null` in its place is no condition at all, and the patch would be
 /// applied whatever has happened to the volume.
-fn unless_changed(volume: &LocalPathVolume, mut patch: serde_json::Value) -> Result<serde_json::Value, StoreError> {
+fn unless_changed(
+    volume: &api::LocalPathVolume,
+    mut patch: serde_json::Value,
+) -> Result<serde_json::Value, StoreError> {
     let name = volume.metadata.name.as_deref().unwrap_or_default();
     let version = volume.metadata.resource_version.as_deref().filter(|version| !version.is_empty());
     let version = version.ok_or_else(|| StoreError::Unversioned { volume: name.to_string() })?;
@@ -503,7 +509,7 @@ impl KubeStore {
     /// `volume` was read.
     async fn patch_unchanged(
         &self,
-        volume: &LocalPathVolume,
+        volume: &api::LocalPathVolume,
         part: Part,
         patch: serde_json::Value,
     ) -> Result<bool, StoreError> {
@@ -520,7 +526,7 @@ impl KubeStore {
                 // The caller reads the volume again and decides anew: it must not read the one it
                 // has just lost with. When the watch is slow it does, and loses once more.
                 let read = volume.metadata.resource_version.as_deref();
-                let moved = |cached: Option<&LocalPathVolume>| {
+                let moved = |cached: Option<&api::LocalPathVolume>| {
                     cached.is_none_or(|cached| cached.metadata.resource_version.as_deref() != read)
                 };
                 self.until_cached(name, self.moved_within, moved).await;
@@ -532,31 +538,31 @@ impl KubeStore {
 }
 
 impl Inventory for KubeStore {
-    async fn volume(&self, name: &str) -> Result<Option<LocalPathVolume>, StoreError> {
+    async fn volume(&self, name: &str) -> Result<Option<api::LocalPathVolume>, StoreError> {
         Ok(self.cached(name).map(|volume| volume.as_ref().clone()))
     }
 
-    async fn volumes(&self) -> Result<Vec<LocalPathVolume>, StoreError> {
+    async fn volumes(&self) -> Result<Vec<api::LocalPathVolume>, StoreError> {
         Ok(self.caches.volumes.state().iter().map(|volume| volume.as_ref().clone()).collect())
     }
 
-    async fn node(&self, name: &str) -> Result<Option<LocalPathNode>, StoreError> {
+    async fn node(&self, name: &str) -> Result<Option<api::LocalPathNode>, StoreError> {
         Ok(self.caches.nodes.get(&ObjectRef::new(name)).map(|node| self.as_seen(&node)))
     }
 
-    async fn nodes(&self) -> Result<Vec<LocalPathNode>, StoreError> {
+    async fn nodes(&self) -> Result<Vec<api::LocalPathNode>, StoreError> {
         Ok(self.caches.nodes.state().iter().map(|node| self.as_seen(node)).collect())
     }
 }
 
 impl Operations for KubeStore {
-    async fn operations(&self) -> Result<Vec<LocalCSIAgentOperation>, StoreError> {
+    async fn operations(&self) -> Result<Vec<api::LocalCSIAgentOperation>, StoreError> {
         Ok(self.caches.operations.state().iter().map(|operation| operation.as_ref().clone()).collect())
     }
 
-    async fn create_operation(&self, operation: &LocalCSIAgentOperation) -> Result<(), StoreError> {
+    async fn create_operation(&self, operation: &api::LocalCSIAgentOperation) -> Result<(), StoreError> {
         let name = operation.metadata.name.as_deref().ok_or(StoreError::Unnamed)?;
-        let api = Api::<LocalCSIAgentOperation>::all(self.client.clone());
+        let api = Api::<api::LocalCSIAgentOperation>::all(self.client.clone());
         match api.create(&PostParams::default(), operation).await {
             Ok(_) => {}
             Err(kube::Error::Api(status)) if status.is_already_exists() => {}
@@ -573,7 +579,7 @@ impl Operations for KubeStore {
     }
 
     async fn delete_operation(&self, name: &str) -> Result<(), StoreError> {
-        let api = Api::<LocalCSIAgentOperation>::all(self.client.clone());
+        let api = Api::<api::LocalCSIAgentOperation>::all(self.client.clone());
         match api.delete(name, &DeleteParams::default()).await {
             Ok(_) => Ok(()),
             Err(e) if not_found(&e) => Ok(()),
@@ -583,8 +589,8 @@ impl Operations for KubeStore {
 }
 
 impl Volumes for KubeStore {
-    async fn create_volume(&self, name: &str, spec: LocalPathVolumeSpec) -> Result<(), StoreError> {
-        let mut volume = LocalPathVolume::new(name, spec);
+    async fn create_volume(&self, name: &str, spec: api::LocalPathVolumeSpec) -> Result<(), StoreError> {
+        let mut volume = api::LocalPathVolume::new(name, spec);
         volume.metadata.finalizers = Some(vec![crate::finalizer().to_string()]);
         let created = self.volumes.create(&PostParams::default(), &volume).await?;
         self.shown(&created, Write::Create).await
@@ -615,15 +621,15 @@ impl Volumes for KubeStore {
         }
     }
 
-    async fn set_size(&self, volume: &LocalPathVolume, size_bytes: u64) -> Result<bool, StoreError> {
+    async fn set_size(&self, volume: &api::LocalPathVolume, size_bytes: u64) -> Result<bool, StoreError> {
         self.patch_unchanged(volume, Part::Spec, json!({"spec": {"sizeBytes": size_bytes}})).await
     }
 
-    async fn set_target(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+    async fn set_target(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
         self.patch_unchanged(volume, Part::Spec, json!({"spec": {"node": node}})).await
     }
 
-    async fn commit_move(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+    async fn commit_move(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
         // What the agent of the former node reported does not describe the copy on the new one.
         // `transfer` is where agents of earlier versions reported a copy.
         let status = json!({
@@ -634,15 +640,15 @@ impl Volumes for KubeStore {
         self.patch_unchanged(volume, Part::Status, json!({"status": status})).await
     }
 
-    async fn attach(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+    async fn attach(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
         self.patch_unchanged(volume, Part::Status, json!({"status": {"attachedNode": node}})).await
     }
 
-    async fn detach(&self, volume: &LocalPathVolume) -> Result<bool, StoreError> {
+    async fn detach(&self, volume: &api::LocalPathVolume) -> Result<bool, StoreError> {
         self.patch_unchanged(volume, Part::Status, json!({"status": {"attachedNode": null}})).await
     }
 
-    async fn record_data_node(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+    async fn record_data_node(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
         self.patch_unchanged(volume, Part::Status, json!({"status": {"node": node}})).await
     }
 }
@@ -692,21 +698,21 @@ impl Cluster for KubeStore {
 }
 
 impl Migrations for KubeStore {
-    async fn migrations(&self) -> Result<Vec<LocalVolumeMigration>, StoreError> {
+    async fn migrations(&self) -> Result<Vec<api::LocalVolumeMigration>, StoreError> {
         Ok(self.caches.migrations.state().iter().map(|migration| migration.as_ref().clone()).collect())
     }
 
     async fn set_migration_status(
         &self,
-        migration: &LocalVolumeMigration,
-        status: &LocalVolumeMigrationStatus,
+        migration: &api::LocalVolumeMigration,
+        status: &api::LocalVolumeMigrationStatus,
     ) -> Result<bool, StoreError> {
         let name = migration.metadata.name.as_deref().ok_or(StoreError::Unnamed)?;
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         if migration.metadata.resource_version.as_deref().is_none_or(str::is_empty) {
             return Err(StoreError::Unversioned { volume: name.to_string() });
         }
-        let api = Api::<LocalVolumeMigration>::namespaced(self.client.clone(), namespace);
+        let api = Api::<api::LocalVolumeMigration>::namespaced(self.client.clone(), namespace);
         // The whole object with the version it was read at: the API server takes it only while
         // the migration is still at that version.
         let mut written = migration.clone();
@@ -857,7 +863,7 @@ mod tests {
     use serde_json::json;
 
     use super::{pod_waits_for, unless_changed};
-    use crate::api::LocalPathVolume;
+    use crate::api;
 
     fn pod(extra: serde_json::Value) -> Pod {
         let mut pod = json!({
@@ -877,7 +883,7 @@ mod tests {
     #[test]
     fn patch_with_a_condition_is_not_sent_without_one() {
         let spec = serde_json::from_value(json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"}));
-        let mut volume = LocalPathVolume::new("pv-1", spec.unwrap());
+        let mut volume = api::LocalPathVolume::new("pv-1", spec.unwrap());
         let patch = || json!({"status": {"attachedNode": "b"}});
         // An object that did not come from the API server, or came without its version.
         for missing in [None, Some(String::new())] {
@@ -923,10 +929,6 @@ pub mod memory {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::api::{
-        CAPABILITY_OPERATIONS, LocalCSIAgentOperationStatus, LocalPathNodeStatus, LocalPathVolumeStatus, Phase,
-        PoolState, PoolStatus, TransferState,
-    };
 
     /// A refusal as the API server words one.
     fn refusal(code: StatusCode, reason: &str, message: String) -> StoreError {
@@ -936,8 +938,8 @@ pub mod memory {
     #[derive(Default)]
     pub struct MemoryStore {
         pub agent: bool,
-        pub volumes: Mutex<BTreeMap<String, LocalPathVolume>>,
-        pub nodes: Mutex<BTreeMap<String, LocalPathNode>>,
+        pub volumes: Mutex<BTreeMap<String, api::LocalPathVolume>>,
+        pub nodes: Mutex<BTreeMap<String, api::LocalPathNode>>,
         /// Names of the Node objects of the cluster.
         pub cluster_nodes: Mutex<BTreeSet<String>>,
         /// StorageClass of claims, by (namespace, name).
@@ -946,14 +948,14 @@ pub mod memory {
         pub bound: Mutex<BTreeMap<(String, String), String>>,
         /// Attachments the cluster has given up on, as (volume, node).
         pub unwanted: Mutex<BTreeSet<(String, String)>>,
-        pub operations: Mutex<BTreeMap<String, LocalCSIAgentOperation>>,
+        pub operations: Mutex<BTreeMap<String, api::LocalCSIAgentOperation>>,
         /// Counts the changes: every one gives the volume a new resource version.
         pub version: Mutex<u64>,
         /// What somebody else does between a read of a call and the write that follows it: run
         /// once, right before the next write.
         pub meanwhile: Mutex<Option<Interference>>,
         /// Migrations by (namespace, name).
-        pub migrations: Mutex<BTreeMap<(String, String), LocalVolumeMigration>>,
+        pub migrations: Mutex<BTreeMap<(String, String), api::LocalVolumeMigration>>,
         /// Pods by (namespace, name).
         pub pods: Mutex<BTreeMap<(String, String), k8s_openapi::api::core::v1::Pod>>,
         /// Pods evicted, in order, as (namespace, name).
@@ -983,17 +985,18 @@ pub mod memory {
 
         /// Adds a node with one ready pool of `allocatable_bytes`.
         pub fn add_pool(&self, node: &str, pool: &str, allocatable_bytes: u64) {
-            self.add_pool_in_state(node, pool, allocatable_bytes, PoolState::Ready);
+            self.add_pool_in_state(node, pool, allocatable_bytes, api::PoolState::Ready);
         }
 
-        pub fn add_pool_in_state(&self, node: &str, pool: &str, allocatable_bytes: u64, state: PoolState) {
+        pub fn add_pool_in_state(&self, node: &str, pool: &str, allocatable_bytes: u64, state: api::PoolState) {
             self.cluster_nodes.lock().unwrap().insert(node.to_string());
             let mut nodes = self.nodes.lock().unwrap();
-            let entry = nodes.entry(node.to_string()).or_insert_with(|| LocalPathNode::new(node, Default::default()));
-            let status = entry.status.get_or_insert_with(LocalPathNodeStatus::default);
+            let entry =
+                nodes.entry(node.to_string()).or_insert_with(|| api::LocalPathNode::new(node, Default::default()));
+            let status = entry.status.get_or_insert_with(api::LocalPathNodeStatus::default);
             status.reported_at = Some(crate::api::time(crate::unix_now()));
-            status.capabilities = vec![CAPABILITY_OPERATIONS.to_string()];
-            status.pools.push(PoolStatus {
+            status.capabilities = vec![api::CAPABILITY_OPERATIONS.to_string()];
+            status.pools.push(api::PoolStatus {
                 name: pool.to_string(),
                 path: format!("/mnt/{pool}"),
                 state,
@@ -1012,12 +1015,12 @@ pub mod memory {
             status.reported_at = seconds.map(|s| crate::api::time(crate::unix_now() - s));
         }
 
-        pub fn get(&self, name: &str) -> Option<LocalPathVolume> {
+        pub fn get(&self, name: &str) -> Option<api::LocalPathVolume> {
             self.volumes.lock().unwrap().get(name).cloned()
         }
 
         /// Changes a volume the way another writer would: with a new resource version.
-        pub fn change(&self, name: &str, change: impl FnOnce(&mut LocalPathVolume)) {
+        pub fn change(&self, name: &str, change: impl FnOnce(&mut api::LocalPathVolume)) {
             self.update(name, change).expect("the volume");
         }
 
@@ -1029,16 +1032,16 @@ pub mod memory {
             }
         }
 
-        fn update(&self, name: &str, change: impl FnOnce(&mut LocalPathVolume)) -> Result<(), StoreError> {
+        fn update(&self, name: &str, change: impl FnOnce(&mut api::LocalPathVolume)) -> Result<(), StoreError> {
             self.update_held(&mut self.volumes.lock().unwrap(), name, change)
         }
 
         /// `update` by a caller that holds the volumes.
         fn update_held(
             &self,
-            volumes: &mut BTreeMap<String, LocalPathVolume>,
+            volumes: &mut BTreeMap<String, api::LocalPathVolume>,
             name: &str,
-            change: impl FnOnce(&mut LocalPathVolume),
+            change: impl FnOnce(&mut api::LocalPathVolume),
         ) -> Result<(), StoreError> {
             let volume = volumes.get_mut(name).ok_or_else(|| {
                 refusal(StatusCode::NOT_FOUND, "NotFound", format!("localpathvolumes {name:?} not found"))
@@ -1051,8 +1054,8 @@ pub mod memory {
             }
             if self.agent {
                 let (size, holder) = (volume.spec.size_bytes, volume.data_node().to_string());
-                let status = volume.status.get_or_insert_with(LocalPathVolumeStatus::default);
-                status.phase = Some(Phase::Ready);
+                let status = volume.status.get_or_insert_with(api::LocalPathVolumeStatus::default);
+                status.phase = Some(api::Phase::Ready);
                 status.capacity_bytes = Some(size);
                 status.reported_by = Some(holder);
             }
@@ -1060,7 +1063,7 @@ pub mod memory {
             Ok(())
         }
 
-        fn stamp(&self, volume: &mut LocalPathVolume) {
+        fn stamp(&self, volume: &mut api::LocalPathVolume) {
             let mut version = self.version.lock().unwrap();
             *version += 1;
             volume.metadata.resource_version = Some(version.to_string());
@@ -1069,8 +1072,8 @@ pub mod memory {
         /// `update`, unless the volume has changed since `read` was read.
         fn update_unchanged(
             &self,
-            read: &LocalPathVolume,
-            change: impl FnOnce(&mut LocalPathVolume),
+            read: &api::LocalPathVolume,
+            change: impl FnOnce(&mut api::LocalPathVolume),
         ) -> Result<bool, StoreError> {
             let name = read.metadata.name.as_deref().unwrap_or_default();
             // As the API server does: the version is compared and the volume written in one step.
@@ -1084,14 +1087,15 @@ pub mod memory {
 
         /// What the agent of the node a volume is sent to reports about its copy, in the
         /// operation that asks for the copy of the volume as it is now.
-        pub fn report_transfer(&self, name: &str, state: TransferState, message: Option<&str>) {
+        pub fn report_transfer(&self, name: &str, state: api::TransferState, message: Option<&str>) {
             let volume = self.get(name).expect("the volume");
             let asked = crate::controller::sync_operation(&volume).expect("the volume is on its way");
             let mut operations = self.operations.lock().unwrap();
             let key = asked.metadata.name.clone().unwrap_or_default();
             let operation = operations.entry(key).or_insert(asked);
             let message = message.map(str::to_string);
-            operation.status = Some(LocalCSIAgentOperationStatus { state: Some(state), message, ..Default::default() });
+            operation.status =
+                Some(api::LocalCSIAgentOperationStatus { state: Some(state), message, ..Default::default() });
         }
 
         /// What an agent of today writes with the phase: the condition `Ready`, about the
@@ -1110,7 +1114,7 @@ pub mod memory {
                     k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
                 ),
             };
-            volume.status.get_or_insert_with(LocalPathVolumeStatus::default).conditions = vec![condition];
+            volume.status.get_or_insert_with(api::LocalPathVolumeStatus::default).conditions = vec![condition];
             self.stamp(volume);
         }
 
@@ -1119,9 +1123,9 @@ pub mod memory {
             let mut volumes = self.volumes.lock().unwrap();
             let volume = volumes.get_mut(name).expect("the volume");
             let size = volume.spec.size_bytes;
-            let status = volume.status.get_or_insert_with(LocalPathVolumeStatus::default);
+            let status = volume.status.get_or_insert_with(api::LocalPathVolumeStatus::default);
             (status.phase, status.capacity_bytes, status.reported_by) =
-                (Some(Phase::Ready), Some(size), Some(node.to_string()));
+                (Some(api::Phase::Ready), Some(size), Some(node.to_string()));
             self.stamp(volume);
         }
     }
@@ -1133,29 +1137,29 @@ pub mod memory {
     }
 
     impl Inventory for MemoryStore {
-        async fn volume(&self, name: &str) -> Result<Option<LocalPathVolume>, StoreError> {
+        async fn volume(&self, name: &str) -> Result<Option<api::LocalPathVolume>, StoreError> {
             round_trip().await;
             Ok(self.get(name))
         }
 
-        async fn volumes(&self) -> Result<Vec<LocalPathVolume>, StoreError> {
+        async fn volumes(&self) -> Result<Vec<api::LocalPathVolume>, StoreError> {
             round_trip().await;
             Ok(self.volumes.lock().unwrap().values().cloned().collect())
         }
 
-        async fn node(&self, name: &str) -> Result<Option<LocalPathNode>, StoreError> {
+        async fn node(&self, name: &str) -> Result<Option<api::LocalPathNode>, StoreError> {
             round_trip().await;
             Ok(self.nodes.lock().unwrap().get(name).cloned())
         }
 
-        async fn nodes(&self) -> Result<Vec<LocalPathNode>, StoreError> {
+        async fn nodes(&self) -> Result<Vec<api::LocalPathNode>, StoreError> {
             round_trip().await;
             Ok(self.nodes.lock().unwrap().values().cloned().collect())
         }
     }
 
     impl Volumes for MemoryStore {
-        async fn create_volume(&self, name: &str, spec: LocalPathVolumeSpec) -> Result<(), StoreError> {
+        async fn create_volume(&self, name: &str, spec: api::LocalPathVolumeSpec) -> Result<(), StoreError> {
             round_trip().await;
             self.interfere();
             let mut volumes = self.volumes.lock().unwrap();
@@ -1167,7 +1171,7 @@ pub mod memory {
                     format!("localpathvolumes {name:?} already exists"),
                 ));
             }
-            let mut volume = LocalPathVolume::new(name, spec);
+            let mut volume = api::LocalPathVolume::new(name, spec);
             volume.metadata.finalizers = Some(vec![crate::finalizer().to_string()]);
             volume.metadata.generation = Some(1);
             self.stamp(&mut volume);
@@ -1179,7 +1183,7 @@ pub mod memory {
             round_trip().await;
             self.interfere();
             self.update(name, |v| {
-                v.status.get_or_insert_with(LocalPathVolumeStatus::default).node = Some(node.to_string())
+                v.status.get_or_insert_with(api::LocalPathVolumeStatus::default).node = Some(node.to_string())
             })
         }
 
@@ -1207,71 +1211,73 @@ pub mod memory {
             Ok(())
         }
 
-        async fn set_size(&self, volume: &LocalPathVolume, size_bytes: u64) -> Result<bool, StoreError> {
+        async fn set_size(&self, volume: &api::LocalPathVolume, size_bytes: u64) -> Result<bool, StoreError> {
             round_trip().await;
             self.interfere();
             self.update_unchanged(volume, |v| v.spec.size_bytes = size_bytes)
         }
 
-        async fn set_target(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+        async fn set_target(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
             round_trip().await;
             self.interfere();
             self.update_unchanged(volume, |v| v.spec.node = node.to_string())
         }
 
-        async fn commit_move(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+        async fn commit_move(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
             round_trip().await;
             self.interfere();
             self.update_unchanged(volume, |v| {
-                let status = v.status.get_or_insert_with(LocalPathVolumeStatus::default);
-                *status = LocalPathVolumeStatus {
+                let status = v.status.get_or_insert_with(api::LocalPathVolumeStatus::default);
+                *status = api::LocalPathVolumeStatus {
                     node: Some(node.to_string()),
                     attached_node: status.attached_node.clone(),
-                    phase: Some(Phase::Pending),
+                    phase: Some(api::Phase::Pending),
                     moves: status.moves + 1,
                     ..Default::default()
                 };
             })
         }
 
-        async fn attach(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+        async fn attach(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
             round_trip().await;
             self.interfere();
             let node = Some(node.to_string());
             self.update_unchanged(volume, |v| {
-                v.status.get_or_insert_with(LocalPathVolumeStatus::default).attached_node = node
+                v.status.get_or_insert_with(api::LocalPathVolumeStatus::default).attached_node = node
             })
         }
 
-        async fn detach(&self, volume: &LocalPathVolume) -> Result<bool, StoreError> {
+        async fn detach(&self, volume: &api::LocalPathVolume) -> Result<bool, StoreError> {
             round_trip().await;
             self.interfere();
             self.update_unchanged(volume, |v| {
-                v.status.get_or_insert_with(LocalPathVolumeStatus::default).attached_node = None
+                v.status.get_or_insert_with(api::LocalPathVolumeStatus::default).attached_node = None
             })
         }
 
-        async fn record_data_node(&self, volume: &LocalPathVolume, node: &str) -> Result<bool, StoreError> {
+        async fn record_data_node(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
             round_trip().await;
             self.interfere();
             let node = Some(node.to_string());
-            self.update_unchanged(volume, |v| v.status.get_or_insert_with(LocalPathVolumeStatus::default).node = node)
+            self.update_unchanged(volume, |v| {
+                v.status.get_or_insert_with(api::LocalPathVolumeStatus::default).node = node
+            })
         }
     }
 
     impl Operations for MemoryStore {
-        async fn operations(&self) -> Result<Vec<LocalCSIAgentOperation>, StoreError> {
+        async fn operations(&self) -> Result<Vec<api::LocalCSIAgentOperation>, StoreError> {
             round_trip().await;
             Ok(self.operations.lock().unwrap().values().cloned().collect())
         }
 
-        async fn create_operation(&self, operation: &LocalCSIAgentOperation) -> Result<(), StoreError> {
+        async fn create_operation(&self, operation: &api::LocalCSIAgentOperation) -> Result<(), StoreError> {
             round_trip().await;
             let mut operation = operation.clone();
             if self.agent {
                 // The agent of the node copies at once.
-                let state = Some(TransferState::Copied);
-                operation.status = Some(LocalCSIAgentOperationStatus { state, ..Default::default() });
+                let state = Some(api::TransferState::Copied);
+                operation.status = Some(api::LocalCSIAgentOperationStatus { state, ..Default::default() });
             }
             let name = operation.metadata.name.clone().ok_or(StoreError::Unnamed)?;
             self.operations.lock().unwrap().entry(name).or_insert(operation);
@@ -1309,7 +1315,7 @@ pub mod memory {
 
     impl MemoryStore {
         /// Adds a migration as a user creates it: with a uid and a version.
-        pub fn add_migration(&self, mut migration: LocalVolumeMigration) {
+        pub fn add_migration(&self, mut migration: api::LocalVolumeMigration) {
             let namespace = migration.metadata.namespace.get_or_insert_with(|| "default".into()).clone();
             let name = migration.metadata.name.clone().unwrap_or_default();
             migration.metadata.uid.get_or_insert_with(|| format!("uid-of-{name}"));
@@ -1317,7 +1323,7 @@ pub mod memory {
             self.migrations.lock().unwrap().insert((namespace, name), migration);
         }
 
-        pub fn migration(&self, namespace: &str, name: &str) -> Option<LocalVolumeMigration> {
+        pub fn migration(&self, namespace: &str, name: &str) -> Option<api::LocalVolumeMigration> {
             self.migrations.lock().unwrap().get(&(namespace.to_string(), name.to_string())).cloned()
         }
 
@@ -1374,15 +1380,15 @@ pub mod memory {
     }
 
     impl Migrations for MemoryStore {
-        async fn migrations(&self) -> Result<Vec<LocalVolumeMigration>, StoreError> {
+        async fn migrations(&self) -> Result<Vec<api::LocalVolumeMigration>, StoreError> {
             round_trip().await;
             Ok(self.migrations.lock().unwrap().values().cloned().collect())
         }
 
         async fn set_migration_status(
             &self,
-            migration: &LocalVolumeMigration,
-            status: &LocalVolumeMigrationStatus,
+            migration: &api::LocalVolumeMigration,
+            status: &api::LocalVolumeMigrationStatus,
         ) -> Result<bool, StoreError> {
             round_trip().await;
             let key = (
@@ -1510,7 +1516,7 @@ pub mod memory {
 
         use super::*;
 
-        fn spec(size_bytes: u64) -> LocalPathVolumeSpec {
+        fn spec(size_bytes: u64) -> api::LocalPathVolumeSpec {
             let spec = serde_json::json!({"pool": "default", "sizeBytes": size_bytes, "node": "a", "dirMode": "0770"});
             serde_json::from_value(spec).unwrap()
         }
@@ -1535,7 +1541,7 @@ pub mod memory {
         fn of_the_writes_based_on_one_read_one_goes_through() {
             const WRITERS: usize = 8;
             let store = MemoryStore::default();
-            let mut volume = LocalPathVolume::new("pv-1", spec(0));
+            let mut volume = api::LocalPathVolume::new("pv-1", spec(0));
             store.stamp(&mut volume);
             store.volumes.lock().unwrap().insert("pv-1".into(), volume);
             for round in 0..2000 {

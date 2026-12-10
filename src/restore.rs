@@ -18,25 +18,22 @@ use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
 use serde_json::json;
 use tokio::sync::watch;
 
-use crate::api::{AccessMode, LocalPathVolume, Mobility, Phase};
-use crate::controller::CONTEXT_POOL;
-use crate::events::{Events, Notice};
-use crate::{driver_name, restore_approval, restore_label, topology_node, topology_storage};
+use crate::{api, controller, events};
 
 const INTERVAL: Duration = Duration::from_secs(10);
 
 /// The PersistentVolume of a volume that was brought back from its directory.
-pub fn persistent_volume(volume: &LocalPathVolume) -> Option<PersistentVolume> {
+pub fn persistent_volume(volume: &api::LocalPathVolume) -> Option<PersistentVolume> {
     let name = volume.metadata.name.clone()?;
     let spec = &volume.spec;
     let (key, value) = match spec.mobility {
-        Mobility::Pinned => (topology_node(), volume.data_node().to_string()),
-        Mobility::Floating => (topology_storage(), "true".to_string()),
+        api::Mobility::Pinned => (crate::topology_node(), volume.data_node().to_string()),
+        api::Mobility::Floating => (crate::topology_storage(), "true".to_string()),
     };
     let node = NodeSelectorRequirement { key: key.into(), operator: "In".into(), values: Some(vec![value]) };
     let access_mode = match spec.access_mode {
-        AccessMode::ReadWriteOnce => "ReadWriteOnce",
-        AccessMode::ReadWriteOncePod => "ReadWriteOncePod",
+        api::AccessMode::ReadWriteOnce => "ReadWriteOnce",
+        api::AccessMode::ReadWriteOncePod => "ReadWriteOncePod",
     };
     let mut persistent_volume = PersistentVolume::default();
     persistent_volume.metadata.name = Some(name.clone());
@@ -56,9 +53,9 @@ pub fn persistent_volume(volume: &LocalPathVolume) -> Option<PersistentVolume> {
             ..Default::default()
         }),
         csi: Some(CSIPersistentVolumeSource {
-            driver: driver_name().into(),
+            driver: crate::driver_name().into(),
             volume_handle: name,
-            volume_attributes: Some(BTreeMap::from([(CONTEXT_POOL.to_string(), spec.pool.clone())])),
+            volume_attributes: Some(BTreeMap::from([(controller::CONTEXT_POOL.to_string(), spec.pool.clone())])),
             ..Default::default()
         }),
         node_affinity: Some(VolumeNodeAffinity {
@@ -77,7 +74,7 @@ pub fn persistent_volume(volume: &LocalPathVolume) -> Option<PersistentVolume> {
 /// An agent is not let to say where the data of a volume is, so the volume comes without the
 /// record. Left without it, the volume would count as being wherever it is sent: the node a pod
 /// takes it to first would be taken for the one that holds its data.
-pub fn data_node_patch(volume: &LocalPathVolume) -> Option<serde_json::Value> {
+pub fn data_node_patch(volume: &api::LocalPathVolume) -> Option<serde_json::Value> {
     let on_record = volume.status.as_ref().is_some_and(|status| status.node.is_some());
     (!on_record).then(|| json!({"status": {"node": volume.spec.node}}))
 }
@@ -94,9 +91,9 @@ pub enum Step {
 }
 
 /// Whether an administrator has approved the volume: the annotation, with the value `true`.
-pub fn approved(volume: &LocalPathVolume) -> bool {
+pub fn approved(volume: &api::LocalPathVolume) -> bool {
     let annotations = volume.metadata.annotations.as_ref();
-    annotations.and_then(|all| all.get(restore_approval())).is_some_and(|value| value == "true")
+    annotations.and_then(|all| all.get(crate::restore_approval())).is_some_and(|value| value == "true")
 }
 
 /// What is done about `volume`, which an agent brought back from a directory.
@@ -108,7 +105,7 @@ pub fn approved(volume: &LocalPathVolume) -> bool {
 /// decides: not the claim that still names the volume, not the PersistentVolume that is still
 /// there. An administrator does - an agent is not let to write the annotation - and until then
 /// the volume is counted, measured and can be deleted, and no pod is given it.
-pub fn step(volume: &LocalPathVolume, has_persistent_volume: bool) -> Step {
+pub fn step(volume: &api::LocalPathVolume, has_persistent_volume: bool) -> Step {
     match (approved(volume), has_persistent_volume) {
         (false, _) => Step::Wait,
         (true, false) => Step::Restore,
@@ -119,9 +116,9 @@ pub fn step(volume: &LocalPathVolume, has_persistent_volume: bool) -> Step {
 /// Runs until the process is stopped, in the replica that leads. Should two replicas run it for
 /// a moment, nothing is lost: creating a PersistentVolume that exists and removing a label that
 /// is gone change nothing.
-pub async fn run(client: kube::Client, events: Arc<Events>, mut leading: watch::Receiver<bool>) {
-    let volumes: Api<LocalPathVolume> = Api::all(client.clone());
-    let restored = ListParams::default().labels(restore_label());
+pub async fn run(client: kube::Client, events: Arc<events::Events>, mut leading: watch::Receiver<bool>) {
+    let volumes: Api<api::LocalPathVolume> = Api::all(client.clone());
+    let restored = ListParams::default().labels(crate::restore_label());
     loop {
         if leading.wait_for(|leads| *leads).await.is_err() {
             return;
@@ -129,7 +126,7 @@ pub async fn run(client: kube::Client, events: Arc<Events>, mut leading: watch::
         match volumes.list(&restored).await {
             Ok(list) => {
                 // In place, with its limits: the agent says so before anything is built on it.
-                for volume in list.items.iter().filter(|v| v.phase() == Some(Phase::Orphaned)) {
+                for volume in list.items.iter().filter(|v| v.phase() == Some(api::Phase::Orphaned)) {
                     if let Err(e) = restore(&client, &events, volume).await {
                         let name = volume.metadata.name.as_deref().unwrap_or_default();
                         tracing::warn!(volume = name, error = %e, "cannot bring back the PersistentVolume");
@@ -142,8 +139,12 @@ pub async fn run(client: kube::Client, events: Arc<Events>, mut leading: watch::
     }
 }
 
-async fn restore(client: &kube::Client, events: &Events, volume: &LocalPathVolume) -> Result<(), kube::Error> {
-    let volumes: Api<LocalPathVolume> = Api::all(client.clone());
+async fn restore(
+    client: &kube::Client,
+    events: &events::Events,
+    volume: &api::LocalPathVolume,
+) -> Result<(), kube::Error> {
+    let volumes: Api<api::LocalPathVolume> = Api::all(client.clone());
     let persistent_volumes: Api<PersistentVolume> = Api::all(client.clone());
     let Some(name) = volume.metadata.name.clone() else { return Ok(()) };
     let existing = persistent_volumes.get_opt(&name).await?;
@@ -165,7 +166,7 @@ async fn restore(client: &kube::Client, events: &Events, volume: &LocalPathVolum
                     let note = format!(
                         "PersistentVolume {name} is brought back with reclaimPolicy Retain, {reserved}, as approved on the LocalPathVolume"
                     );
-                    events.volume(volume, &Notice::normal("PersistentVolumeRestored", &note)).await;
+                    events.volume(volume, &events::Notice::normal("PersistentVolumeRestored", &note)).await;
                 }
                 Err(kube::Error::Api(status)) if status.is_already_exists() => {}
                 Err(e) => return Err(e),
@@ -177,7 +178,7 @@ async fn restore(client: &kube::Client, events: &Events, volume: &LocalPathVolum
     if let Some(patch) = data_node_patch(volume) {
         volumes.patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
     }
-    let patch = json!({"metadata": {"labels": {restore_label(): null}}});
+    let patch = json!({"metadata": {"labels": {crate::restore_label(): null}}});
     volumes.patch(&name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
     Ok(())
 }
@@ -185,10 +186,9 @@ async fn restore(client: &kube::Client, events: &Events, volume: &LocalPathVolum
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Claim, LocalPathVolumeSpec, LocalPathVolumeStatus};
 
-    fn volume(mobility: Mobility, access_mode: AccessMode) -> LocalPathVolume {
-        let spec = LocalPathVolumeSpec {
+    fn volume(mobility: api::Mobility, access_mode: api::AccessMode) -> api::LocalPathVolume {
+        let spec = api::LocalPathVolumeSpec {
             pool: "default".into(),
             size_bytes: 50 << 30,
             mobility,
@@ -198,16 +198,17 @@ mod tests {
             delete_grace_seconds: 0,
             access_mode,
             storage_class: Some("local".into()),
-            claim: Some(Claim { namespace: "infra".into(), name: "storage-postgres-0".into() }),
+            claim: Some(api::Claim { namespace: "infra".into(), name: "storage-postgres-0".into() }),
         };
-        let mut volume = LocalPathVolume::new("pvc-1", spec);
-        volume.status = Some(LocalPathVolumeStatus { phase: Some(Phase::Ready), ..Default::default() });
+        let mut volume = api::LocalPathVolume::new("pvc-1", spec);
+        volume.status = Some(api::LocalPathVolumeStatus { phase: Some(api::Phase::Ready), ..Default::default() });
         volume
     }
 
     #[test]
     fn restored_volume_keeps_its_data_and_waits_for_its_former_claim() {
-        let persistent_volume = persistent_volume(&volume(Mobility::Pinned, AccessMode::ReadWriteOnce)).unwrap();
+        let persistent_volume =
+            persistent_volume(&volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce)).unwrap();
         assert_eq!(persistent_volume.metadata.name.as_deref(), Some("pvc-1"));
         let spec = persistent_volume.spec.unwrap();
         assert_eq!(spec.persistent_volume_reclaim_policy.as_deref(), Some("Retain"));
@@ -219,8 +220,8 @@ mod tests {
         // No uid: the claim that binds is a new object with the old name.
         assert_eq!(claim.uid, None);
         let csi = spec.csi.unwrap();
-        assert_eq!((csi.driver.as_str(), csi.volume_handle.as_str()), (driver_name(), "pvc-1"));
-        assert_eq!(csi.volume_attributes.unwrap()[CONTEXT_POOL], "default");
+        assert_eq!((csi.driver.as_str(), csi.volume_handle.as_str()), (crate::driver_name(), "pvc-1"));
+        assert_eq!(csi.volume_attributes.unwrap()[controller::CONTEXT_POOL], "default");
     }
 
     fn affinity(persistent_volume: PersistentVolume) -> (String, Vec<String>) {
@@ -231,21 +232,21 @@ mod tests {
 
     #[test]
     fn restored_volume_is_reachable_from_where_its_mobility_says() {
-        let pinned = persistent_volume(&volume(Mobility::Pinned, AccessMode::ReadWriteOnce)).unwrap();
-        assert_eq!(affinity(pinned), (topology_node().to_string(), vec!["a".to_string()]));
-        let floating = persistent_volume(&volume(Mobility::Floating, AccessMode::ReadWriteOnce)).unwrap();
-        assert_eq!(affinity(floating), (topology_storage().to_string(), vec!["true".to_string()]));
+        let pinned = persistent_volume(&volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce)).unwrap();
+        assert_eq!(affinity(pinned), (crate::topology_node().to_string(), vec!["a".to_string()]));
+        let floating = persistent_volume(&volume(api::Mobility::Floating, api::AccessMode::ReadWriteOnce)).unwrap();
+        assert_eq!(affinity(floating), (crate::topology_storage().to_string(), vec!["true".to_string()]));
     }
 
     #[test]
     fn restored_volume_keeps_the_access_mode_of_its_claim() {
-        let single_pod = persistent_volume(&volume(Mobility::Pinned, AccessMode::ReadWriteOncePod)).unwrap();
+        let single_pod = persistent_volume(&volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOncePod)).unwrap();
         assert_eq!(single_pod.spec.unwrap().access_modes.unwrap(), ["ReadWriteOncePod"]);
     }
 
     /// The claim `infra/storage-postgres-0` - the one the directory of `volume()` names - as
     /// the API server has it.
-    fn approved(mut volume: LocalPathVolume, value: &str) -> LocalPathVolume {
+    fn approved(mut volume: api::LocalPathVolume, value: &str) -> api::LocalPathVolume {
         volume.metadata.annotations = Some([(crate::restore_approval().to_string(), value.to_string())].into());
         volume
     }
@@ -259,7 +260,7 @@ mod tests {
     fn what_a_directory_says_of_its_claim_is_not_enough_for_a_persistent_volume() {
         // The directory, and so the agent of its node, names the claim: anybody who has taken
         // the node over could name any claim of the cluster there.
-        let volume = volume(Mobility::Pinned, AccessMode::ReadWriteOnce);
+        let volume = volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce);
         assert_eq!(step(&volume, false), Step::Wait);
     }
 
@@ -267,7 +268,7 @@ mod tests {
     fn persistent_volume_that_is_still_there_does_not_speak_for_the_volume() {
         // Only the LocalPathVolume was lost. Which directory is the volume of that name is
         // still the word of an agent: the pods of its claim would be given whatever is in it.
-        let volume = volume(Mobility::Pinned, AccessMode::ReadWriteOnce);
+        let volume = volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce);
         assert_eq!(step(&volume, true), Step::Wait);
         // Approved, it lacks nothing.
         assert_eq!(step(&approved(volume, "true"), true), Step::Admit);
@@ -275,14 +276,14 @@ mod tests {
 
     #[test]
     fn administrator_approves_a_volume_for_the_claim_its_directory_names() {
-        let volume = approved(volume(Mobility::Pinned, AccessMode::ReadWriteOnce), "true");
+        let volume = approved(volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce), "true");
         assert_eq!(step(&volume, false), Step::Restore);
         // Reserved by name, for a claim that is yet to be created.
         let persistent_volume = persistent_volume(&volume).unwrap();
         assert_eq!(reserved_for(persistent_volume), Some(("infra".into(), "storage-postgres-0".into(), None)));
         // Only `true` is an approval.
         for value in ["", "false", "yes", "True"] {
-            let volume = approved(self::volume(Mobility::Pinned, AccessMode::ReadWriteOnce), value);
+            let volume = approved(self::volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce), value);
             for has_persistent_volume in [false, true] {
                 assert_eq!(step(&volume, has_persistent_volume), Step::Wait, "{value:?} was taken for an approval");
             }
@@ -292,8 +293,9 @@ mod tests {
     #[test]
     fn approved_volume_has_the_node_of_its_directory_put_on_record() {
         // As the agent of node a creates it: it is not let to write `status.node`.
-        let mut brought_back = volume(Mobility::Floating, AccessMode::ReadWriteOnce);
-        brought_back.status = Some(LocalPathVolumeStatus { phase: Some(Phase::Orphaned), ..Default::default() });
+        let mut brought_back = volume(api::Mobility::Floating, api::AccessMode::ReadWriteOnce);
+        brought_back.status =
+            Some(api::LocalPathVolumeStatus { phase: Some(api::Phase::Orphaned), ..Default::default() });
         assert_eq!(data_node_patch(&brought_back), Some(json!({"status": {"node": "a"}})));
         // A volume without a status is no different.
         brought_back.status = None;
@@ -302,14 +304,14 @@ mod tests {
 
     #[test]
     fn node_on_record_is_left_as_it_is() {
-        let mut moved = volume(Mobility::Floating, AccessMode::ReadWriteOnce);
+        let mut moved = volume(api::Mobility::Floating, api::AccessMode::ReadWriteOnce);
         moved.status.as_mut().unwrap().node = Some("b".into());
         assert_eq!(data_node_patch(&moved), None);
     }
 
     #[test]
     fn volume_without_a_claim_on_record_comes_back_only_when_approved() {
-        let mut nameless = volume(Mobility::Pinned, AccessMode::ReadWriteOnce);
+        let mut nameless = volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce);
         nameless.spec.claim = None;
         assert_eq!(step(&nameless, false), Step::Wait);
         let nameless = approved(nameless, "true");

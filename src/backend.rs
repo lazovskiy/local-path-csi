@@ -12,9 +12,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::api::PoolStatus;
-use crate::config::{Config, Pool};
-use crate::quota::Usage;
+use crate::{api, config, quota};
 
 // A volume of any pool is created with these, and is put away as one of those.
 pub use crate::volumes::{Params, Trashed};
@@ -22,11 +20,11 @@ pub use crate::volumes::{Params, Trashed};
 /// One pool of the node and the way it keeps its volumes.
 pub trait Backend: Send + Sync {
     /// The pool as it is configured.
-    fn pool(&self) -> &Pool;
+    fn pool(&self) -> &config::Pool;
 
     /// The state of the pool, its size and its free space. `mountinfo` is what
     /// `/proc/self/mountinfo` said a moment ago.
-    fn examine(&self, mountinfo: &str) -> PoolStatus;
+    fn examine(&self, mountinfo: &str) -> api::PoolStatus;
 
     /// Whether the pool can keep a volume of this name.
     fn valid_name(&self, volume: &str) -> bool;
@@ -59,7 +57,7 @@ pub trait Backend: Send + Sync {
     fn purge(&self, entry: &Trashed) -> io::Result<()>;
 
     /// What the volume occupies; `None` when the pool does not account volumes one by one.
-    fn usage(&self, volume: &str) -> io::Result<Option<Usage>>;
+    fn usage(&self, volume: &str) -> io::Result<Option<quota::Usage>>;
 
     /// What a pod is given of the volume, when the volume is there.
     fn source(&self, volume: &str) -> io::Result<Option<PathBuf>>;
@@ -94,15 +92,15 @@ pub trait Backend: Send + Sync {
 #[derive(Clone)]
 pub struct Pools(Arc<[Arc<dyn Backend>]>);
 
-impl From<&Config> for Pools {
-    fn from(config: &Config) -> Self {
+impl From<&config::Config> for Pools {
+    fn from(config: &config::Config) -> Self {
         Self::new(config)
     }
 }
 
 impl Pools {
-    pub fn new(config: &Config) -> Self {
-        let all: Arc<[Pool]> = config.pools.clone().into();
+    pub fn new(config: &config::Config) -> Self {
+        let all: Arc<[config::Pool]> = config.pools.clone().into();
         let backends = config.pools.iter().map(|pool| {
             let backend = directory::Directory::new(pool.clone(), all.clone(), config.project_id_base);
             Arc::new(backend) as Arc<dyn Backend>

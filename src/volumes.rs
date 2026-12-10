@@ -17,8 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::config::Pool;
-use crate::quota::{self, Limits};
+use crate::{config, quota};
 
 const VOLUMES: &str = "volumes";
 const TRASH: &str = "trash";
@@ -31,23 +30,23 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0']) && name.len() <= 253
 }
 
-fn volume_dir(pool: &Pool, volume: &str) -> PathBuf {
+fn volume_dir(pool: &config::Pool, volume: &str) -> PathBuf {
     pool.path.join(VOLUMES).join(volume)
 }
 
 /// Directory mounted into the pod.
-pub fn data_dir(pool: &Pool, volume: &str) -> PathBuf {
+pub fn data_dir(pool: &config::Pool, volume: &str) -> PathBuf {
     volume_dir(pool, volume).join(DATA)
 }
 
-pub fn exists(pool: &Pool, volume: &str) -> bool {
+pub fn exists(pool: &config::Pool, volume: &str) -> bool {
     data_dir(pool, volume).is_dir()
 }
 
 /// What a volume directory is created with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Params<'a> {
-    pub limits: Limits,
+    pub limits: quota::Limits,
     /// Permissions of the data directory.
     pub mode: u32,
     /// Passport of the volume, a JSON document.
@@ -73,7 +72,7 @@ fn subdirectories(dir: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// Project ids of all volume directories of `pools`, the ones in the trash included: they are
 /// still charged for their data.
-fn used_projects(pools: &[Pool]) -> io::Result<BTreeSet<u32>> {
+fn used_projects(pools: &[config::Pool]) -> io::Result<BTreeSet<u32>> {
     let mut used = BTreeSet::new();
     for pool in pools.iter().filter(|p| p.quota) {
         for parent in [VOLUMES, TRASH, INCOMING] {
@@ -93,7 +92,7 @@ fn used_projects(pools: &[Pool]) -> io::Result<BTreeSet<u32>> {
 
 /// The lowest free project id at or above `base`. Ids are unique across all pools of the node:
 /// two pools may share a filesystem.
-fn free_project(pools: &[Pool], base: u32) -> io::Result<u32> {
+fn free_project(pools: &[config::Pool], base: u32) -> io::Result<u32> {
     let used = used_projects(pools)?;
     (base.max(1)..=u32::MAX).find(|id| !used.contains(id)).ok_or_else(|| io::Error::other("no free project id"))
 }
@@ -112,7 +111,7 @@ fn lock_projects() -> MutexGuard<'static, ()> {
 /// Looking for a free id and taking it is one step: the main loop of the agent creates volumes
 /// while its receiving tasks prepare copies, and two directories that found the same id free
 /// would share their accounting and their limit.
-fn assign_project(pools: &[Pool], base: u32, data: &Path) -> io::Result<u32> {
+fn assign_project(pools: &[config::Pool], base: u32, data: &Path) -> io::Result<u32> {
     let _picking = lock_projects();
     let current = quota::project(data)?.id;
     if current != 0 {
@@ -144,7 +143,13 @@ fn write_passport(dir: &Path, passport: &str) -> io::Result<()> {
 
 /// Creates the volume directory if it is missing and brings its limits and passport in line with
 /// `params`. Safe to repeat. `pools` and `project_id_base` are where a new project id comes from.
-pub fn ensure(pools: &[Pool], project_id_base: u32, pool: &Pool, volume: &str, params: &Params) -> io::Result<()> {
+pub fn ensure(
+    pools: &[config::Pool],
+    project_id_base: u32,
+    pool: &config::Pool,
+    volume: &str,
+    params: &Params,
+) -> io::Result<()> {
     let dir = volume_dir(pool, volume);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let data = dir.join(DATA);
@@ -173,7 +178,7 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Returns only when the project is charged nothing: XFS frees the blocks of removed files in
 /// the background, and a volume that got the same project id meanwhile would start with the
 /// usage of the removed one.
-fn remove_directory(pool: &Pool, dir: &Path) -> io::Result<()> {
+fn remove_directory(pool: &config::Pool, dir: &Path) -> io::Result<()> {
     let project = match quota::project(&dir.join(DATA)) {
         Ok(project) if pool.quota => Some(project.id).filter(|id| *id != 0),
         _ => None,
@@ -199,18 +204,18 @@ fn remove_directory(pool: &Pool, dir: &Path) -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     // A limit left behind would apply to the next volume that gets this project id.
-    quota::set_limits(&pool.path, project, Limits::default())
+    quota::set_limits(&pool.path, project, quota::Limits::default())
 }
 
 /// Removes the volume and its data. Safe to repeat.
-pub fn remove(pool: &Pool, volume: &str) -> io::Result<()> {
+pub fn remove(pool: &config::Pool, volume: &str) -> io::Result<()> {
     remove_directory(pool, &volume_dir(pool, volume))
 }
 
 /// Moves the volume to the trash of its pool, where it stays until `expires` (Unix seconds).
 /// The data keeps its project and stays charged to it. Safe to repeat: a volume that is not
 /// there has been moved already.
-pub fn trash(pool: &Pool, volume: &str, expires: u64) -> io::Result<()> {
+pub fn trash(pool: &config::Pool, volume: &str, expires: u64) -> io::Result<()> {
     let from = volume_dir(pool, volume);
     if !from.exists() {
         return Ok(());
@@ -238,7 +243,7 @@ pub struct Trashed {
 }
 
 /// What is in the trash of the pool, the entry that expires first coming first.
-pub fn trashed(pool: &Pool) -> io::Result<Vec<Trashed>> {
+pub fn trashed(pool: &config::Pool) -> io::Result<Vec<Trashed>> {
     let mut entries = Vec::new();
     for path in subdirectories(&pool.path.join(TRASH))? {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -253,12 +258,12 @@ pub fn trashed(pool: &Pool) -> io::Result<Vec<Trashed>> {
 }
 
 /// Removes an entry of the trash for good.
-pub fn purge(pool: &Pool, entry: &Trashed) -> io::Result<()> {
+pub fn purge(pool: &config::Pool, entry: &Trashed) -> io::Result<()> {
     remove_directory(pool, &entry.path)
 }
 
 /// Bytes an entry of the trash occupies, when the pool accounts them.
-pub fn trashed_bytes(pool: &Pool, entry: &Trashed) -> io::Result<Option<u64>> {
+pub fn trashed_bytes(pool: &config::Pool, entry: &Trashed) -> io::Result<Option<u64>> {
     if !pool.quota {
         return Ok(None);
     }
@@ -287,7 +292,7 @@ pub fn purge_candidates(
     candidates
 }
 
-fn incoming_dir(pool: &Pool, volume: &str) -> PathBuf {
+fn incoming_dir(pool: &config::Pool, volume: &str) -> PathBuf {
     pool.path.join(INCOMING).join(volume)
 }
 
@@ -298,9 +303,9 @@ fn incoming_dir(pool: &Pool, volume: &str) -> PathBuf {
 /// of its own, so that it is accounted, and no limit: the limit is set when the volume is handed
 /// over. Safe to repeat; a copy that was complete is complete no more.
 pub fn prepare_incoming(
-    pools: &[Pool],
+    pools: &[config::Pool],
     project_id_base: u32,
-    pool: &Pool,
+    pool: &config::Pool,
     volume: &str,
     mode: u32,
 ) -> io::Result<PathBuf> {
@@ -325,26 +330,26 @@ pub fn prepare_incoming(
     }
     if pool.quota {
         let project = assign_project(pools, project_id_base, &data)?;
-        quota::set_limits(&pool.path, project, Limits::default())?;
+        quota::set_limits(&pool.path, project, quota::Limits::default())?;
     }
     Ok(data)
 }
 
 /// Declares the received copy complete: it is flushed to the disk and gets its passport.
-pub fn seal_incoming(pool: &Pool, volume: &str, passport: &str) -> io::Result<()> {
+pub fn seal_incoming(pool: &config::Pool, volume: &str, passport: &str) -> io::Result<()> {
     let dir = incoming_dir(pool, volume);
     rustix::fs::syncfs(fs::File::open(dir.join(DATA))?)?;
     write_passport(&dir, passport)
 }
 
 /// Whether a complete copy of the volume waits to be handed over.
-pub fn arrived(pool: &Pool, volume: &str) -> bool {
+pub fn arrived(pool: &config::Pool, volume: &str) -> bool {
     let dir = incoming_dir(pool, volume);
     dir.join(DATA).is_dir() && dir.join(PASSPORT).is_file()
 }
 
 /// Makes the received copy the volume. Fails when the pool already has a volume of this name.
-pub fn accept(pool: &Pool, volume: &str) -> io::Result<()> {
+pub fn accept(pool: &config::Pool, volume: &str) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(pool.path.join(VOLUMES))?;
     // Ids in use are looked for in `volumes`, then `trash`, then `incoming`. Every other move
     // goes along that order and is seen on one side or the other; this one goes against it,
@@ -354,18 +359,18 @@ pub fn accept(pool: &Pool, volume: &str) -> io::Result<()> {
 }
 
 /// Removes a received copy, complete or not. Safe to repeat.
-pub fn discard_incoming(pool: &Pool, volume: &str) -> io::Result<()> {
+pub fn discard_incoming(pool: &config::Pool, volume: &str) -> io::Result<()> {
     remove_directory(pool, &incoming_dir(pool, volume))
 }
 
 /// Names of the volumes that have a copy, complete or not, in `incoming`.
-pub fn incoming(pool: &Pool) -> io::Result<Vec<String>> {
+pub fn incoming(pool: &config::Pool) -> io::Result<Vec<String>> {
     let directories = subdirectories(&pool.path.join(INCOMING))?;
     Ok(directories.iter().filter_map(|d| d.file_name()?.to_str().map(str::to_string)).collect())
 }
 
 /// Bytes the received copy occupies so far, when the pool accounts them.
-pub fn received_bytes(pool: &Pool, volume: &str) -> io::Result<Option<u64>> {
+pub fn received_bytes(pool: &config::Pool, volume: &str) -> io::Result<Option<u64>> {
     if !pool.quota {
         return Ok(None);
     }
@@ -374,19 +379,19 @@ pub fn received_bytes(pool: &Pool, volume: &str) -> io::Result<Option<u64>> {
 }
 
 /// Names of the volume directories of the pool.
-pub fn list(pool: &Pool) -> io::Result<Vec<String>> {
+pub fn list(pool: &config::Pool) -> io::Result<Vec<String>> {
     let directories = subdirectories(&pool.path.join(VOLUMES))?;
     Ok(directories.iter().filter_map(|d| d.file_name()?.to_str().map(str::to_string)).collect())
 }
 
 /// The passport of the volume, as it was written next to its data.
-pub fn passport(pool: &Pool, volume: &str) -> io::Result<String> {
+pub fn passport(pool: &config::Pool, volume: &str) -> io::Result<String> {
     fs::read_to_string(volume_dir(pool, volume).join(PASSPORT))
 }
 
 /// What the volume occupies, read from the quota; `None` in a pool without quota, where only the
 /// whole filesystem is accounted.
-pub fn usage(pool: &Pool, volume: &str) -> io::Result<Option<quota::Usage>> {
+pub fn usage(pool: &config::Pool, volume: &str) -> io::Result<Option<quota::Usage>> {
     if !pool.quota {
         return Ok(None);
     }
@@ -395,7 +400,7 @@ pub fn usage(pool: &Pool, volume: &str) -> io::Result<Option<quota::Usage>> {
 }
 
 /// Bytes the volume occupies, when the pool accounts them.
-pub fn used_bytes(pool: &Pool, volume: &str) -> io::Result<Option<u64>> {
+pub fn used_bytes(pool: &config::Pool, volume: &str) -> io::Result<Option<u64>> {
     Ok(usage(pool, volume)?.map(|usage| usage.used_bytes))
 }
 
@@ -404,15 +409,15 @@ mod tests {
     use super::*;
 
     /// A pool without quota works on any filesystem, the one of the temporary directory included.
-    fn plain_pool(name: &str) -> Pool {
+    fn plain_pool(name: &str) -> config::Pool {
         let path = std::env::temp_dir().join(format!("local-path-csi-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
-        Pool { name: name.into(), path, quota: false, require_mountpoint: false, overcommit: 1.0 }
+        config::Pool { name: name.into(), path, quota: false, require_mountpoint: false, overcommit: 1.0 }
     }
 
     fn params(passport: &str) -> Params<'_> {
-        Params { limits: Limits::default(), mode: 0o770, passport }
+        Params { limits: quota::Limits::default(), mode: 0o770, passport }
     }
 
     #[test]

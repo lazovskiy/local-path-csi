@@ -31,10 +31,7 @@ use kube::ResourceExt;
 use kube::api::{Api, Patch, PatchParams, PostParams};
 use serde_json::json;
 
-use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility};
-use crate::controller::room_in_pool;
-use crate::store::{Cluster, Inventory, Operations, StoreError};
-use crate::tls;
+use crate::{api, controller, store, tls};
 
 /// What the scheduler is asked for on behalf of one volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,29 +45,30 @@ pub struct Advice {
 /// What to ask for `volume`; `None` for a volume the scheduler needs no help with. What
 /// `operations` copy to a node takes room there.
 pub fn advice(
-    volume: &LocalPathVolume,
-    nodes: &[LocalPathNode],
-    volumes: &[LocalPathVolume],
-    operations: &[LocalCSIAgentOperation],
+    volume: &api::LocalPathVolume,
+    nodes: &[api::LocalPathNode],
+    volumes: &[api::LocalPathVolume],
+    operations: &[api::LocalCSIAgentOperation],
     unix_now: u64,
     agent_timeout_seconds: u64,
 ) -> Option<Advice> {
-    if volume.spec.mobility != Mobility::Floating || volume.metadata.deletion_timestamp.is_some() {
+    if volume.spec.mobility != api::Mobility::Floating || volume.metadata.deletion_timestamp.is_some() {
         return None;
     }
     let holder = volume.data_node();
     // The volume itself must not count against the node it may already be on its way to, or
     // be copied to.
-    let others: Vec<LocalPathVolume> =
+    let others: Vec<api::LocalPathVolume> =
         volumes.iter().filter(|v| v.metadata.name != volume.metadata.name).cloned().collect();
-    let operations: Vec<LocalCSIAgentOperation> = operations
+    let operations: Vec<api::LocalCSIAgentOperation> = operations
         .iter()
         .filter(|o| volume.metadata.name.as_deref() != Some(o.spec.volume.as_str()))
         .cloned()
         .collect();
-    let fits = |node: &LocalPathNode, name: &str| {
+    let fits = |node: &api::LocalPathNode, name: &str| {
         let pool = &volume.spec.pool;
-        let free = room_in_pool(Some(node), &others, &operations, name, pool, unix_now, agent_timeout_seconds);
+        let free =
+            controller::room_in_pool(Some(node), &others, &operations, name, pool, unix_now, agent_timeout_seconds);
         free.is_ok_and(|free| free >= volume.spec.size_bytes)
     };
     let avoid: BTreeSet<String> = nodes
@@ -175,24 +173,24 @@ pub struct Admission {
 }
 
 /// The affinity to give a pod created in `namespace`, or `None` to leave it as it is.
-pub async fn affinity_for<S: Inventory + Cluster + Operations>(
+pub async fn affinity_for<S: store::Inventory + store::Cluster + store::Operations>(
     store: &S,
     namespace: &str,
     pod: &Pod,
     agent_timeout_seconds: u64,
-) -> Result<Option<Affinity>, StoreError> {
+) -> Result<Option<Affinity>, store::StoreError> {
     Ok(admission_for(store, namespace, pod, agent_timeout_seconds).await?.affinity)
 }
 
 /// What to do to a pod created in `namespace`. A volume being migrated binds the pod to the
 /// target of the migration: on any other node the pod would not get the volume. Any other
 /// `Floating` volume draws it to its data.
-pub async fn admission_for<S: Inventory + Cluster + Operations>(
+pub async fn admission_for<S: store::Inventory + store::Cluster + store::Operations>(
     store: &S,
     namespace: &str,
     pod: &Pod,
     agent_timeout_seconds: u64,
-) -> Result<Admission, StoreError> {
+) -> Result<Admission, store::StoreError> {
     let spec = pod.spec.as_ref();
     // A pod that names its node is not placed by the scheduler.
     if spec.is_none_or(|spec| spec.node_name.as_ref().is_some_and(|node| !node.is_empty())) {
@@ -217,9 +215,9 @@ pub async fn admission_for<S: Inventory + Cluster + Operations>(
         .filter(|op| op.of_a_migration())
         .map(|op| (op.spec.node.clone(), op.spec.client_ref.uid.clone()))
         .collect();
-    let floating: Vec<&LocalPathVolume> = volumes_of_pod
+    let floating: Vec<&api::LocalPathVolume> = volumes_of_pod
         .iter()
-        .filter(|v| v.spec.mobility == Mobility::Floating && v.migration(operations.iter()).is_none())
+        .filter(|v| v.spec.mobility == api::Mobility::Floating && v.migration(operations.iter()).is_none())
         .collect();
     let original = spec.and_then(|spec| spec.affinity.as_ref());
     let mut affinity = None;
@@ -227,7 +225,7 @@ pub async fn admission_for<S: Inventory + Cluster + Operations>(
         let (nodes, volumes) = (store.nodes().await?, store.volumes().await?);
         let now = crate::unix_now();
         let advise =
-            |volume: &&LocalPathVolume| advice(volume, &nodes, &volumes, &operations, now, agent_timeout_seconds);
+            |volume: &&api::LocalPathVolume| advice(volume, &nodes, &volumes, &operations, now, agent_timeout_seconds);
         let advice: Vec<Advice> = floating.iter().filter_map(advise).collect();
         affinity = with_advice(original, &advice);
     }
@@ -264,7 +262,7 @@ pub enum ReviewError {
 }
 
 /// Answers an admission review of a pod. Whatever goes wrong, the pod is let through unchanged.
-pub async fn review<S: Inventory + Cluster + Operations>(
+pub async fn review<S: store::Inventory + store::Cluster + store::Operations>(
     store: &S,
     body: &[u8],
     agent_timeout_seconds: u64,
@@ -310,7 +308,7 @@ pub async fn review<S: Inventory + Cluster + Operations>(
 /// Admission reviews are small; a pod with everything in it stays far below this.
 const BODY_LIMIT: usize = 8 << 20;
 
-async fn mutate<S: Inventory + Cluster + Operations>(
+async fn mutate<S: store::Inventory + store::Cluster + store::Operations>(
     State((store, agent_timeout_seconds)): State<(Arc<S>, u64)>,
     body: Bytes,
 ) -> Response {
@@ -321,7 +319,7 @@ async fn mutate<S: Inventory + Cluster + Operations>(
 }
 
 /// `POST /mutate`, the admission reviews of new pods.
-pub fn router<S: Inventory + Cluster + Operations + Send + Sync + 'static>(
+pub fn router<S: store::Inventory + store::Cluster + store::Operations + Send + Sync + 'static>(
     store: Arc<S>,
     agent_timeout_seconds: u64,
 ) -> Router {
@@ -333,7 +331,7 @@ pub fn router<S: Inventory + Cluster + Operations + Send + Sync + 'static>(
 }
 
 /// Serves the webhook over TLS until the process is stopped.
-pub async fn serve<S: Inventory + Cluster + Operations + Send + Sync + 'static>(
+pub async fn serve<S: store::Inventory + store::Cluster + store::Operations + Send + Sync + 'static>(
     address: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     store: Arc<S>,
@@ -445,13 +443,12 @@ pub async fn keep_trusted(client: kube::Client, registration: Registration, auth
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{LocalPathVolumeSpec, LocalPathVolumeStatus};
-    use crate::store::memory::MemoryStore;
+    use crate::store::memory;
 
     const GIB: u64 = 1 << 30;
 
-    fn volume(name: &str, mobility: Mobility, node: &str, size: u64) -> LocalPathVolume {
-        let spec = LocalPathVolumeSpec {
+    fn volume(name: &str, mobility: api::Mobility, node: &str, size: u64) -> api::LocalPathVolume {
+        let spec = api::LocalPathVolumeSpec {
             pool: "default".into(),
             size_bytes: size,
             mobility,
@@ -463,14 +460,14 @@ mod tests {
             storage_class: None,
             claim: None,
         };
-        let mut volume = LocalPathVolume::new(name, spec);
-        volume.status = Some(LocalPathVolumeStatus { node: Some(node.into()), ..Default::default() });
+        let mut volume = api::LocalPathVolume::new(name, spec);
+        volume.status = Some(api::LocalPathVolumeStatus { node: Some(node.into()), ..Default::default() });
         volume
     }
 
     /// Nodes a, b and c with 100 GiB pools; `volumes` are in the store, claims named like them.
-    fn cluster(volumes: &[LocalPathVolume]) -> MemoryStore {
-        let store = MemoryStore::default();
+    fn cluster(volumes: &[api::LocalPathVolume]) -> memory::MemoryStore {
+        let store = memory::MemoryStore::default();
         for node in ["a", "b", "c"] {
             store.add_pool(node, "default", 100 * GIB);
         }
@@ -503,7 +500,7 @@ mod tests {
 
     #[tokio::test]
     async fn pod_is_drawn_to_the_node_that_holds_its_floating_volume() {
-        let store = cluster(&[volume("data", Mobility::Floating, "b", GIB)]);
+        let store = cluster(&[volume("data", api::Mobility::Floating, "b", GIB)]);
         let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
@@ -514,9 +511,9 @@ mod tests {
     #[tokio::test]
     async fn pod_is_kept_off_the_nodes_its_volume_cannot_move_to() {
         let store = cluster(&[
-            volume("data", Mobility::Floating, "a", 60 * GIB),
+            volume("data", api::Mobility::Floating, "a", 60 * GIB),
             // Node b is nearly full; node c has room but its agent is silent.
-            volume("other", Mobility::Pinned, "b", 70 * GIB),
+            volume("other", api::Mobility::Pinned, "b", 70 * GIB),
         ]);
         store.age_report("c", Some(600));
         let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
@@ -533,8 +530,8 @@ mod tests {
     async fn node_that_holds_the_data_is_never_avoided() {
         // The pool of node a is overbooked (it shrank): the volume is there all the same.
         let store = cluster(&[
-            volume("data", Mobility::Floating, "a", 80 * GIB),
-            volume("other", Mobility::Pinned, "a", 80 * GIB),
+            volume("data", api::Mobility::Floating, "a", 80 * GIB),
+            volume("other", api::Mobility::Pinned, "a", 80 * GIB),
         ]);
         let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
         assert_eq!(
@@ -546,7 +543,7 @@ mod tests {
     #[tokio::test]
     async fn volume_on_its_way_to_a_node_fits_there() {
         // 60 of the 100 GiB of node b are spoken for by this very volume.
-        let mut moving = volume("data", Mobility::Floating, "a", 60 * GIB);
+        let mut moving = volume("data", api::Mobility::Floating, "a", 60 * GIB);
         moving.spec.node = "b".into();
         let store = cluster(&[moving]);
         let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
@@ -558,8 +555,10 @@ mod tests {
 
     #[tokio::test]
     async fn pods_the_webhook_has_nothing_to_say_about_are_left_alone() {
-        let store =
-            cluster(&[volume("pinned", Mobility::Pinned, "a", GIB), volume("data", Mobility::Floating, "a", GIB)]);
+        let store = cluster(&[
+            volume("pinned", api::Mobility::Pinned, "a", GIB),
+            volume("data", api::Mobility::Floating, "a", GIB),
+        ]);
         // No volumes, a pinned volume, a claim that is not bound, a claim of another driver.
         for claims in [&[][..], &["pinned"], &["unbound"]] {
             assert_eq!(affinity_for(&store, "apps", &pod(claims), 120).await.unwrap(), None, "{claims:?}");
@@ -619,7 +618,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_answers_with_a_patch_of_the_affinity_and_lets_everything_else_through() {
-        let store = cluster(&[volume("data", Mobility::Floating, "b", GIB)]);
+        let store = cluster(&[volume("data", api::Mobility::Floating, "b", GIB)]);
         let ask = |pod: &Pod| {
             serde_json::to_vec(&json!({
                 "apiVersion": "admission.k8s.io/v1",
@@ -669,14 +668,14 @@ mod tests {
 
     #[tokio::test]
     async fn pod_is_kept_off_a_node_another_volume_is_copied_to_but_not_off_one_its_own_is() {
-        use crate::api::OperationType;
-        use crate::api::testing::operation;
+        use crate::api::testing;
         let store = cluster(&[
-            volume("data", Mobility::Floating, "a", 60 * GIB),
+            volume("data", api::Mobility::Floating, "a", 60 * GIB),
             // Node b has room for one of the two, and is where `big` is copied.
-            volume("big", Mobility::Pinned, "c", 50 * GIB),
+            volume("big", api::Mobility::Pinned, "c", 50 * GIB),
         ]);
-        let copy = |name: &str, volume: &str| operation(name, OperationType::Copy, "b", "m-1", volume, 1, "c");
+        let copy =
+            |name: &str, volume: &str| testing::operation(name, api::OperationType::Copy, "b", "m-1", volume, 1, "c");
         store.operations.lock().unwrap().insert("big-copy".into(), copy("big-copy", "big"));
         let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
         assert_eq!(

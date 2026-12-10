@@ -37,8 +37,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::compression::{self, Traffic, ZSTD};
-use crate::tls::AGENT_NAME;
+use crate::{compression, tls};
 
 /// Environment variable that tells `local-path-csi rsh` the socket of its agent.
 pub const SOCKET_ENV: &str = "LOCAL_PATH_CSI_RSH_SOCKET";
@@ -295,8 +294,9 @@ async fn give_out<G: Gate>(
         }
     };
     // An agent that does not name zstd is one that cannot unpack it.
-    let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == ZSTD));
-    write_frame(&mut stream, &Reply { error: None, compression: zstd_level.map(|_| ZSTD.to_string()) }).await?;
+    let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == compression::ZSTD));
+    write_frame(&mut stream, &Reply { error: None, compression: zstd_level.map(|_| compression::ZSTD.to_string()) })
+        .await?;
     tracing::info!(node = %request.node, volume = %request.volume, ?zstd_level, "giving out the volume");
 
     let (mut stdin, mut stdout) = (pipe(child.stdin.take())?, pipe(child.stdout.take())?);
@@ -306,7 +306,7 @@ async fn give_out<G: Gate>(
     let mut upstream = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut from_peer, &mut stdin).await;
     });
-    let traffic = Traffic::default();
+    let traffic = compression::Traffic::default();
     let sent = {
         let passing = async {
             match zstd_level {
@@ -394,7 +394,7 @@ pub struct Pull {
     /// KiB per second the copy may take of the network; zero is no limit.
     pub bwlimit_kib: u64,
     /// Counts what arrives, while it arrives.
-    pub traffic: Arc<Traffic>,
+    pub traffic: Arc<compression::Traffic>,
 }
 
 /// An end of a child that was asked for when the child was started.
@@ -460,7 +460,7 @@ async fn bridge(
     node: String,
     volume: String,
     operation: Option<String>,
-    traffic: Arc<Traffic>,
+    traffic: Arc<compression::Traffic>,
 ) -> Result<(), PullError> {
     let (mut local, _) = listener.accept().await.map_err(PullError::NoTransport)?;
     drop(listener);
@@ -473,13 +473,14 @@ async fn bridge(
         if let Err(e) = keep_alive(&stream) {
             tracing::warn!(%address, error = %e, "cannot have the connection watched over");
         }
-        let name = ServerName::try_from(AGENT_NAME)
+        let name = ServerName::try_from(tls::AGENT_NAME)
             .map_err(|e| PullError::Stranger { address: at(), source: io::Error::other(e) })?;
         let mut stream = TlsConnector::from(source.tls.clone())
             .connect(name, stream)
             .await
             .map_err(|source| PullError::Stranger { address: at(), source })?;
-        let request = Request { node, volume: volume.clone(), args, compression: vec![ZSTD.to_string()], operation };
+        let request =
+            Request { node, volume: volume.clone(), args, compression: vec![compression::ZSTD.to_string()], operation };
         let exchange = |source| PullError::Exchange { address: at(), source };
         write_frame(&mut stream, &request).await.map_err(exchange)?;
         let reply: Reply = read_frame(&mut stream).await.map_err(exchange)?;
@@ -488,7 +489,7 @@ async fn bridge(
         }
         match reply.compression.as_deref() {
             None => Ok((stream, false)),
-            Some(ZSTD) => Ok((stream, true)),
+            Some(compression::ZSTD) => Ok((stream, true)),
             Some(other) => Err(PullError::Compression { address: at(), way: other.to_string() }),
         }
     };

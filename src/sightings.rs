@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
-use crate::api::LocalPathNode;
+use crate::api;
 
 struct Sighting {
     /// The time the agent wrote, as it wrote it.
@@ -30,7 +30,7 @@ impl Sightings {
     /// the one case in which the written time is believed, read at `unix_now`: without it every
     /// node would look alive for a whole timeout after each start of the controller, the ones
     /// whose agents are long gone among them.
-    pub fn observe(&self, node: &LocalPathNode, now: Instant, unix_now: u64) {
+    pub fn observe(&self, node: &api::LocalPathNode, now: Instant, unix_now: u64) {
         let Some(name) = node.metadata.name.as_deref() else { return };
         let status = node.status.as_ref();
         let reported_at = status.and_then(|status| status.reported_at.as_ref());
@@ -61,7 +61,6 @@ impl Sightings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{LocalPathNodeStatus, time};
 
     /// The time of the controller when a test starts, by the calendar.
     const NOW: u64 = 1_795_000_000;
@@ -69,9 +68,9 @@ mod tests {
 
     /// The node as its agent leaves it with a report written at `reported_at`, Unix seconds by
     /// the clock of the node.
-    fn node(reported_at: Option<u64>) -> LocalPathNode {
-        let mut node = LocalPathNode::new("a", Default::default());
-        node.status = Some(LocalPathNodeStatus { reported_at: reported_at.map(time), ..Default::default() });
+    fn node(reported_at: Option<u64>) -> api::LocalPathNode {
+        let mut node = api::LocalPathNode::new("a", Default::default());
+        node.status = Some(api::LocalPathNodeStatus { reported_at: reported_at.map(api::time), ..Default::default() });
         node
     }
 

@@ -19,20 +19,7 @@ use kube::runtime::{WatchStreamExt, reflector, watcher};
 use serde_json::json;
 use tokio::sync::Notify;
 
-use crate::api::{
-    CAPABILITY_OPERATIONS, LocalCSIAgentOperation, LocalPathNode, LocalPathNodeStatus, LocalPathVolume, Passport,
-    Phase, PoolState, PoolStatus,
-};
-use crate::backend::{Backend, Pools};
-use crate::config::{Config, Pool};
-use crate::events::{Events, Notice};
-use crate::metrics::{AgentCounters, TrashSample, VolumeSample, count};
-use crate::moving::{Receiver, sent, wanted};
-use crate::pool::{self, Unusable};
-use crate::quota::Limits;
-use crate::tls::Identity;
-use crate::volumes::{self, Params};
-use crate::{api, blocking, unix_now};
+use crate::{api, backend, config, events, metrics, moving, pool, quota, tls, volumes};
 
 /// How often pools are re-examined and usage is refreshed when nothing changes.
 const RESYNC: Duration = Duration::from_secs(30);
@@ -45,7 +32,7 @@ const REPORT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Create the directory if needed and apply limits.
-    Ensure { limits: Limits, mode: u32 },
+    Ensure { limits: quota::Limits, mode: u32 },
     /// Remove the directory and release the volume.
     Remove,
     /// Move the directory to the trash for this many seconds and release the volume.
@@ -58,11 +45,11 @@ pub enum Action {
 
 /// Decides what to do about `volume`, whose data belongs on this node. `pool` is the pool of
 /// the volume with its state, `exists` tells whether the volume directory is there.
-pub fn plan(volume: &LocalPathVolume, pool: Option<&PoolStatus>, exists: bool) -> Action {
+pub fn plan(volume: &api::LocalPathVolume, pool: Option<&api::PoolStatus>, exists: bool) -> Action {
     let Some(pool) = pool else {
         return Action::Wait(format!("this node has no pool {}", volume.spec.pool));
     };
-    if pool.state != PoolState::Ready {
+    if pool.state != api::PoolState::Ready {
         // A path that failed its checks is never written to, not even to delete.
         return Action::Wait(format!("pool {} at {} is {:?}", pool.name, pool.path, pool.state));
     }
@@ -73,14 +60,15 @@ pub fn plan(volume: &LocalPathVolume, pool: Option<&PoolStatus>, exists: bool) -
         };
     }
     // A volume that has moved between nodes has data somewhere, whatever its phase says.
-    let had_data = matches!(volume.phase(), Some(Phase::Ready | Phase::Orphaned | Phase::Lost)) || volume.moves() > 0;
+    let had_data = matches!(volume.phase(), Some(api::Phase::Ready | api::Phase::Orphaned | api::Phase::Lost))
+        || volume.moves() > 0;
     if !exists && had_data {
         return Action::MarkLost;
     }
     let Some(mode) = volume.spec.mode() else {
         return Action::Wait(format!("dirMode {:?} is not an octal mode", volume.spec.dir_mode));
     };
-    let limits = Limits { bytes: volume.spec.size_bytes, inodes: volume.spec.inode_limit() };
+    let limits = quota::Limits { bytes: volume.spec.size_bytes, inodes: volume.spec.inode_limit() };
     Action::Ensure { limits, mode }
 }
 
@@ -89,13 +77,13 @@ pub fn plan(volume: &LocalPathVolume, pool: Option<&PoolStatus>, exists: bool) -
 /// The cache may be behind: a volume it shows as marked for deletion may have been released
 /// already (its node was taken for gone), or replaced by a new volume of the same name. Acting
 /// on such a view would remove data that is to be kept.
-pub fn still_the_same(cached: &LocalPathVolume, fresh: Option<&LocalPathVolume>) -> bool {
+pub fn still_the_same(cached: &api::LocalPathVolume, fresh: Option<&api::LocalPathVolume>) -> bool {
     fresh.is_some_and(|fresh| fresh.metadata.uid.is_some() && fresh.metadata.uid == cached.metadata.uid)
 }
 
 /// Bytes the volumes may still write within their sizes. Usage that is not known (a volume not
 /// measured yet) counts as none.
-pub fn unclaimed_bytes<'a>(volumes: impl IntoIterator<Item = &'a LocalPathVolume>) -> u64 {
+pub fn unclaimed_bytes<'a>(volumes: impl IntoIterator<Item = &'a api::LocalPathVolume>) -> u64 {
     volumes
         .into_iter()
         .map(|v| v.spec.size_bytes.saturating_sub(v.status.as_ref().and_then(|s| s.used_bytes).unwrap_or(0)))
@@ -107,16 +95,16 @@ pub fn unclaimed_bytes<'a>(volumes: impl IntoIterator<Item = &'a LocalPathVolume
 /// entry of the trash holds: every volume would count as empty, and with less free space than
 /// the sizes add up to the whole trash would go, entry after entry, each freeing nothing that
 /// is known. Nothing there says that the trash is in the way: it is kept until it expires.
-pub fn room_owed<'a>(pool: &Pool, volumes: impl IntoIterator<Item = &'a LocalPathVolume>) -> u64 {
+pub fn room_owed<'a>(pool: &config::Pool, volumes: impl IntoIterator<Item = &'a api::LocalPathVolume>) -> u64 {
     if pool.quota { unclaimed_bytes(volumes) } else { 0 }
 }
 
 /// Whether a `Copy` keeps a copy of `volume` on `node`: one of the volume as it is now, not
 /// called off, and either not complete or completed less than its `retainForSeconds` ago.
 pub fn kept_copy(
-    volume: &LocalPathVolume,
+    volume: &api::LocalPathVolume,
     node: &str,
-    operations: &[Arc<LocalCSIAgentOperation>],
+    operations: &[Arc<api::LocalCSIAgentOperation>],
     unix_now: u64,
 ) -> bool {
     let all = || operations.iter().map(AsRef::as_ref);
@@ -131,9 +119,9 @@ pub fn kept_copy(
 /// The phase of a volume whose directory is in place with its limits, and what is said with
 /// it. A volume an agent brought back from a directory is `Orphaned` for as long as it carries
 /// the mark of that: until an administrator has approved it.
-pub fn standing(volume: &LocalPathVolume) -> (Phase, Option<String>) {
+pub fn standing(volume: &api::LocalPathVolume) -> (api::Phase, Option<String>) {
     if !volume.brought_back() {
-        return (Phase::Ready, None);
+        return (api::Phase::Ready, None);
     }
     let was = match &volume.spec.claim {
         Some(claim) => format!("its directory says it was the volume of claim {}/{}", claim.namespace, claim.name),
@@ -143,7 +131,7 @@ pub fn standing(volume: &LocalPathVolume) -> (Phase, Option<String>) {
         "the volume was brought back from its directory, and {was}: it is given to no pod, and has no PersistentVolume made for it, until an administrator approves it by annotating the volume {}=true",
         crate::restore_approval()
     );
-    (Phase::Orphaned, Some(message))
+    (api::Phase::Orphaned, Some(message))
 }
 
 /// The condition `Ready` an agent writes with the phase of a volume: the same in the form the
@@ -154,25 +142,25 @@ pub fn standing(volume: &LocalPathVolume) -> (Phase, Option<String>) {
 /// The phase is then the one the volume had: of a volume that was ready the agent cannot say
 /// whether it still is, and the condition is `Unknown`.
 pub fn readiness(
-    volume: &LocalPathVolume,
-    pool: Option<&PoolStatus>,
-    phase: Phase,
+    volume: &api::LocalPathVolume,
+    pool: Option<&api::PoolStatus>,
+    phase: api::Phase,
     waiting: bool,
     message: Option<&str>,
     now: Time,
 ) -> Condition {
     let reason = match (waiting, phase) {
-        (false, Phase::Ready) => api::REASON_PROVISIONED,
-        (false, Phase::Orphaned) => api::REASON_AWAITING_APPROVAL,
-        (false, Phase::Lost) => api::REASON_DIRECTORY_LOST,
+        (false, api::Phase::Ready) => api::REASON_PROVISIONED,
+        (false, api::Phase::Orphaned) => api::REASON_AWAITING_APPROVAL,
+        (false, api::Phase::Lost) => api::REASON_DIRECTORY_LOST,
         // The agent waits: a volume is `Pending` in no other case.
-        _ if pool.is_none_or(|pool| pool.state != PoolState::Ready) => api::REASON_POOL_NOT_READY,
+        _ if pool.is_none_or(|pool| pool.state != api::PoolState::Ready) => api::REASON_POOL_NOT_READY,
         _ if volume.spec.mode().is_none() => api::REASON_INVALID_DIR_MODE,
         _ => api::REASON_COPY_INCOMPLETE,
     };
     let status = match (waiting, phase) {
-        (false, Phase::Ready) => "True",
-        (true, Phase::Ready | Phase::Orphaned | Phase::Lost) => "Unknown",
+        (false, api::Phase::Ready) => "True",
+        (true, api::Phase::Ready | api::Phase::Orphaned | api::Phase::Lost) => "Unknown",
         _ => "False",
     };
     // The time of the last change of the status, not of the last report.
@@ -203,7 +191,7 @@ pub struct Concern {
 }
 
 impl Concern {
-    pub fn of(volume: &LocalPathVolume) -> Self {
+    pub fn of(volume: &api::LocalPathVolume) -> Self {
         let status = volume.status.as_ref();
         Self {
             uid: volume.metadata.uid.clone(),
@@ -222,7 +210,7 @@ impl Concern {
 /// Every agent watches every volume, and an agent reports the usage of the volumes of its node:
 /// were each report a reason for a pass, a pod that writes would keep the agents of all nodes
 /// reading their disks, and its own agent reporting again what the pass before had changed.
-pub fn worth_a_pass(seen: &mut HashMap<String, Concern>, event: &watcher::Event<LocalPathVolume>) -> bool {
+pub fn worth_a_pass(seen: &mut HashMap<String, Concern>, event: &watcher::Event<api::LocalPathVolume>) -> bool {
     match event {
         watcher::Event::Apply(volume) | watcher::Event::InitApply(volume) => {
             let concern = Concern::of(volume);
@@ -242,11 +230,11 @@ pub fn worth_a_pass(seen: &mut HashMap<String, Concern>, event: &watcher::Event<
 }
 
 /// Examines a pool of the configuration on this node.
-pub fn pool_status(pool: &Pool, mountinfo: &str) -> PoolStatus {
-    let mut status = PoolStatus {
+pub fn pool_status(pool: &config::Pool, mountinfo: &str) -> api::PoolStatus {
+    let mut status = api::PoolStatus {
         name: pool.name.clone(),
         path: pool.path.display().to_string(),
-        state: PoolState::Missing,
+        state: api::PoolState::Missing,
         quota: pool.quota,
         fs_type: None,
         capacity_bytes: 0,
@@ -259,16 +247,16 @@ pub fn pool_status(pool: &Pool, mountinfo: &str) -> PoolStatus {
     status.state = match pool::check(mountinfo, &pool.path, pool.requirements()) {
         Ok(mount) => {
             status.fs_type = mount.map(|m| m.fs_type);
-            PoolState::Ready
+            api::PoolState::Ready
         }
-        Err(Unusable::NotMountpoint) => PoolState::NotMountpoint,
-        Err(Unusable::NoQuota) => PoolState::NoQuota,
+        Err(pool::Unusable::NotMountpoint) => api::PoolState::NotMountpoint,
+        Err(pool::Unusable::NoQuota) => api::PoolState::NoQuota,
     };
     if let Ok(stats) = pool::stats(&pool.path) {
         status.capacity_bytes = stats.total_bytes;
         status.available_bytes = stats.available_bytes;
         // A pool that failed its checks holds no volumes: there is nothing to allocate in it.
-        if status.state == PoolState::Ready {
+        if status.state == api::PoolState::Ready {
             status.allocatable_bytes = (stats.total_bytes as f64 * pool.overcommit) as u64;
         }
     }
@@ -294,32 +282,34 @@ pub enum Error {
 }
 
 /// The event that tells the state of a pool: what is wrong and what to do about it.
-pub fn pool_event(pool: &PoolStatus) -> Notice {
+pub fn pool_event(pool: &api::PoolStatus) -> events::Notice {
     let (name, path) = (&pool.name, &pool.path);
-    let not_ready = |note: String| Notice::warning("PoolNotReady", note);
+    let not_ready = |note: String| events::Notice::warning("PoolNotReady", note);
     match pool.state {
-        PoolState::Ready => Notice::normal("PoolReady", format!("pool {name} at {path} holds volumes")),
-        PoolState::Missing => not_ready(format!("pool {name}: {path} does not exist on the node")),
-        PoolState::NotMountpoint => not_ready(format!(
+        api::PoolState::Ready => events::Notice::normal("PoolReady", format!("pool {name} at {path} holds volumes")),
+        api::PoolState::Missing => not_ready(format!("pool {name}: {path} does not exist on the node")),
+        api::PoolState::NotMountpoint => not_ready(format!(
             "pool {name}: {path} is not the root of a mounted filesystem; mount the disk of the pool there, or set requireMountpoint: false to use a plain directory"
         )),
-        PoolState::NoQuota => not_ready(format!(
+        api::PoolState::NoQuota => not_ready(format!(
             "pool {name}: the filesystem at {path} is mounted without project quota; unmount it and mount it with the prjquota option, or set quota: false to give up limits"
         )),
     }
 }
 
 /// What is on the disks of the node, for the metrics page: pools, volume directories, trash.
-pub fn samples(config: &Config) -> (Vec<PoolStatus>, Vec<VolumeSample>, Vec<TrashSample>) {
-    let backends = Pools::new(config);
+pub fn samples(
+    config: &config::Config,
+) -> (Vec<api::PoolStatus>, Vec<metrics::VolumeSample>, Vec<metrics::TrashSample>) {
+    let backends = backend::Pools::new(config);
     let statuses = pools(&backends);
     let (mut volume_samples, mut trash_samples) = (Vec::new(), Vec::new());
-    for status in statuses.iter().filter(|p| p.state == PoolState::Ready) {
+    for status in statuses.iter().filter(|p| p.state == api::PoolState::Ready) {
         let Some(backend) = backends.get(&status.name) else { continue };
         let pool = backend.pool();
         for volume in backend.list().unwrap_or_default() {
-            let passport = backend.passport(&volume).ok().and_then(|json| Passport::parse(&json));
-            volume_samples.push(VolumeSample {
+            let passport = backend.passport(&volume).ok().and_then(|json| api::Passport::parse(&json));
+            volume_samples.push(metrics::VolumeSample {
                 pool: pool.name.clone(),
                 claim: passport
                     .as_ref()
@@ -332,7 +322,7 @@ pub fn samples(config: &Config) -> (Vec<PoolStatus>, Vec<VolumeSample>, Vec<Tras
             });
         }
         let trashed = backend.trashed().unwrap_or_default();
-        trash_samples.push(TrashSample {
+        trash_samples.push(metrics::TrashSample {
             pool: pool.name.clone(),
             volumes: trashed.len() as u64,
             bytes: pool.quota.then(|| trashed.iter().filter_map(|(_, bytes)| *bytes).sum()),
@@ -341,53 +331,53 @@ pub fn samples(config: &Config) -> (Vec<PoolStatus>, Vec<VolumeSample>, Vec<Tras
     (statuses, volume_samples, trash_samples)
 }
 
-fn pools(backends: &Pools) -> Vec<PoolStatus> {
+fn pools(backends: &backend::Pools) -> Vec<api::PoolStatus> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     backends.iter().map(|backend| backend.examine(&mountinfo)).collect()
 }
 
 /// [`pools`], read off the threads of the runtime: a pool on a disk that hangs must not stop
 /// the report of the node, the server of the kubelet and the copies under way.
-async fn examine_pools(backends: &Pools) -> Vec<PoolStatus> {
+async fn examine_pools(backends: &backend::Pools) -> Vec<api::PoolStatus> {
     let backends = backends.clone();
-    blocking(move || pools(&backends)).await
+    crate::blocking(move || pools(&backends)).await
 }
 
 /// What `work` does with the pool of `backend`, done off the threads of the runtime.
 async fn on_disk<T: Send + 'static>(
-    backend: &Arc<dyn Backend>,
-    work: impl FnOnce(&dyn Backend) -> T + Send + 'static,
+    backend: &Arc<dyn backend::Backend>,
+    work: impl FnOnce(&dyn backend::Backend) -> T + Send + 'static,
 ) -> T {
     let backend = backend.clone();
-    blocking(move || work(backend.as_ref())).await
+    crate::blocking(move || work(backend.as_ref())).await
 }
 
 /// Keeps the LocalPathNode of the node up to date, until the process is stopped. A change of a pool
 /// is reported at once, free space and the time of the report every `REPORT`.
 async fn report_node(
     node: String,
-    backends: Pools,
-    nodes: Api<LocalPathNode>,
+    backends: backend::Pools,
+    nodes: Api<api::LocalPathNode>,
     cluster_nodes: Api<Node>,
-    events: Arc<Events>,
-    counters: Arc<AgentCounters>,
+    events: Arc<events::Events>,
+    counters: Arc<metrics::AgentCounters>,
     transport: Arc<Transport>,
 ) {
-    let mut reported: Option<(Vec<PoolStatus>, Instant)> = None;
+    let mut reported: Option<(Vec<api::PoolStatus>, Instant)> = None;
     loop {
         let pools = examine_pools(&backends).await;
         let changed = reported.as_ref().is_none_or(|(last, _)| !same_but_free_space(last, &pools));
         if changed || reported.as_ref().is_some_and(|(_, at)| at.elapsed() >= REPORT) {
-            let status = LocalPathNodeStatus {
+            let status = api::LocalPathNodeStatus {
                 pools: pools.clone(),
-                reported_at: Some(api::time(unix_now())),
+                reported_at: Some(api::time(crate::unix_now())),
                 transfer_address: transport.address.clone(),
                 // Without an address nobody connects: the certificate would only mislead.
                 transfer_certificate: transport
                     .address
                     .as_ref()
                     .map(|_| transport.identity.certificate_pem().to_string()),
-                capabilities: vec![CAPABILITY_OPERATIONS.to_string()],
+                capabilities: vec![api::CAPABILITY_OPERATIONS.to_string()],
             };
             match report(&node, &nodes, &cluster_nodes, &status).await {
                 Ok(()) => {
@@ -398,7 +388,7 @@ async fn report_node(
                     reported = Some((pools, Instant::now()));
                 }
                 Err(e) => {
-                    count(&counters.report_errors);
+                    metrics::count(&counters.report_errors);
                     tracing::warn!(error = %e, "cannot report the pools of the node");
                 }
             }
@@ -409,9 +399,9 @@ async fn report_node(
 
 async fn report(
     node: &str,
-    nodes: &Api<LocalPathNode>,
+    nodes: &Api<api::LocalPathNode>,
     cluster_nodes: &Api<Node>,
-    status: &LocalPathNodeStatus,
+    status: &api::LocalPathNodeStatus,
 ) -> Result<(), Error> {
     let existing = nodes.get_opt(node).await?;
     let owned = existing.as_ref().is_some_and(|n| n.metadata.owner_references.as_ref().is_some_and(|o| !o.is_empty()));
@@ -422,7 +412,7 @@ async fn report(
         let owner = owner.ok_or_else(|| Error::NoNode(node.to_string()))?;
         match existing {
             None => {
-                let mut local_node = LocalPathNode::new(node, Default::default());
+                let mut local_node = api::LocalPathNode::new(node, Default::default());
                 local_node.metadata.owner_references = Some(vec![owner]);
                 nodes.create(&PostParams::default(), &local_node).await?;
             }
@@ -440,7 +430,7 @@ async fn report(
 /// keeps what it does not mention, and the status itself leaves out what it has not. An agent
 /// that gives volumes out no more would leave its former address and certificate in the object,
 /// for the other agents to go by.
-fn report_patch(status: &LocalPathNodeStatus) -> serde_json::Value {
+fn report_patch(status: &api::LocalPathNodeStatus) -> serde_json::Value {
     json!({"status": {
         "pools": status.pools,
         "reportedAt": status.reported_at,
@@ -451,9 +441,9 @@ fn report_patch(status: &LocalPathNodeStatus) -> serde_json::Value {
 }
 
 /// Whether two sets of pools differ in nothing but their free space.
-fn same_but_free_space(a: &[PoolStatus], b: &[PoolStatus]) -> bool {
-    let without_free_space = |pools: &[PoolStatus]| -> Vec<PoolStatus> {
-        pools.iter().cloned().map(|pool| PoolStatus { available_bytes: 0, ..pool }).collect()
+fn same_but_free_space(a: &[api::PoolStatus], b: &[api::PoolStatus]) -> bool {
+    let without_free_space = |pools: &[api::PoolStatus]| -> Vec<api::PoolStatus> {
+        pools.iter().cloned().map(|pool| api::PoolStatus { available_bytes: 0, ..pool }).collect()
     };
     without_free_space(a) == without_free_space(b)
 }
@@ -476,7 +466,7 @@ pub fn owner_reference(node: &Node) -> Option<OwnerReference> {
 pub struct Transport {
     /// Where this agent gives volumes out, `host:port`; `None` when it does not.
     pub address: Option<String>,
-    pub identity: Arc<Identity>,
+    pub identity: Arc<tls::Identity>,
     /// The rsync binary.
     pub rsync: PathBuf,
 }
@@ -484,13 +474,13 @@ pub struct Transport {
 pub struct Agent {
     client: kube::Client,
     node: String,
-    config: Arc<Config>,
-    pools: Pools,
-    volumes: Api<LocalPathVolume>,
-    nodes: Api<LocalPathNode>,
+    config: Arc<config::Config>,
+    pools: backend::Pools,
+    volumes: Api<api::LocalPathVolume>,
+    nodes: Api<api::LocalPathNode>,
     cluster_nodes: Api<Node>,
-    events: Arc<Events>,
-    counters: Arc<AgentCounters>,
+    events: Arc<events::Events>,
+    counters: Arc<metrics::AgentCounters>,
     transport: Arc<Transport>,
 }
 
@@ -498,16 +488,16 @@ impl Agent {
     pub fn new(
         client: kube::Client,
         node: String,
-        config: Arc<Config>,
-        counters: Arc<AgentCounters>,
+        config: Arc<config::Config>,
+        counters: Arc<metrics::AgentCounters>,
         transport: Arc<Transport>,
     ) -> Self {
         Self {
-            events: Arc::new(Events::new(client.clone(), "local-path-csi-agent", Some(node.clone()))),
+            events: Arc::new(events::Events::new(client.clone(), "local-path-csi-agent", Some(node.clone()))),
             counters,
             transport,
             node,
-            pools: Pools::new(&config),
+            pools: backend::Pools::new(&config),
             config,
             volumes: Api::all(client.clone()),
             nodes: Api::all(client.clone()),
@@ -539,11 +529,11 @@ impl Agent {
         // The operations of this node: the controller asks for a copy there.
         let (operations, operations_writer) = reflector::store();
         tokio::spawn({
-            let api: Api<LocalCSIAgentOperation> = Api::all(self.client.clone());
+            let api: Api<api::LocalCSIAgentOperation> = Api::all(self.client.clone());
             let (changed, node) = (changed.clone(), self.node.clone());
             async move {
                 let stream = watcher(api, watcher::Config::default()).default_backoff();
-                let mine = move |operation: &LocalCSIAgentOperation| operation.spec.node == node;
+                let mine = move |operation: &api::LocalCSIAgentOperation| operation.spec.node == node;
                 let stream = stream.try_filter(move |event| {
                     std::future::ready(match event {
                         watcher::Event::Apply(o) | watcher::Event::InitApply(o) | watcher::Event::Delete(o) => mine(o),
@@ -575,7 +565,7 @@ impl Agent {
             self.counters.clone(),
             self.transport.clone(),
         ));
-        let mut receiver = match Receiver::new(
+        let mut receiver = match moving::Receiver::new(
             self.client.clone(),
             self.node.clone(),
             self.config.clone(),
@@ -610,25 +600,25 @@ impl Agent {
                     continue;
                 }
                 if let Err(e) = self.reconcile(volume, &pools, measure).await {
-                    count(&self.counters.reconcile_errors);
+                    metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(volume = name, error = %e, "cannot reconcile the volume");
                 }
             }
             let known: HashSet<&str> = all.iter().filter_map(|v| v.metadata.name.as_deref()).collect();
-            let ready: Vec<(&PoolStatus, &Arc<dyn Backend>)> = pools
+            let ready: Vec<(&api::PoolStatus, &Arc<dyn backend::Backend>)> = pools
                 .iter()
-                .filter(|p| p.state == PoolState::Ready)
+                .filter(|p| p.state == api::PoolState::Ready)
                 .filter_map(|status| Some((status, self.pools.get(&status.name)?)))
                 .collect();
             for (_, pool) in &ready {
                 if let Err(e) = self.adopt_orphans(pool, &known, &mut unreadable).await {
-                    count(&self.counters.reconcile_errors);
+                    metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.pool().name, error = %e, "cannot look for volumes without a LocalPathVolume");
                 }
                 // Before copies are started: a copy this node kept of a volume that comes back is
                 // what the new copy starts from.
                 if let Err(e) = self.retire_copies(pool, &all, &mut unreadable).await {
-                    count(&self.counters.reconcile_errors);
+                    metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.pool().name, error = %e, "cannot put away the copies of volumes that have moved");
                 }
             }
@@ -639,22 +629,24 @@ impl Agent {
             let busy = |name: &str| receiver.as_ref().is_some_and(|r| r.busy(name));
             // A migration sends the volume here after its `Copy`, and so makes another generation
             // of it: the copy is kept as the base of the `Sync` that comes next.
-            let kept = |volume: &LocalPathVolume| {
-                kept_copy(volume, &self.node, &asked, unix_now()) || sent(volume, &self.node, &asked).is_some()
+            let kept = |volume: &api::LocalPathVolume| {
+                kept_copy(volume, &self.node, &asked, crate::unix_now())
+                    || moving::sent(volume, &self.node, &asked).is_some()
             };
             for (status, backend) in ready {
                 let pool = backend.pool();
                 if let Err(e) = self.clear_incoming(backend, &all, &busy, &kept).await {
-                    count(&self.counters.reconcile_errors);
+                    metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot remove the copies nobody waits for");
                 }
                 // Room for the volumes that live here, for the ones on their way here, and for the
                 // copies kept here.
                 let mine = all.iter().filter(|v| v.spec.pool == pool.name);
-                let mine = mine.filter(|v| v.data_node() == self.node || wanted(v, &self.node).is_some() || kept(v));
+                let mine =
+                    mine.filter(|v| v.data_node() == self.node || moving::wanted(v, &self.node).is_some() || kept(v));
                 let owed = room_owed(pool, mine.map(|v| v.as_ref()));
                 if let Err(e) = self.empty_trash(backend, status.available_bytes, owed).await {
-                    count(&self.counters.reconcile_errors);
+                    metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot empty the trash");
                 }
             }
@@ -667,7 +659,7 @@ impl Agent {
     /// Lets a volume go whose data is off the node: takes the finalizer of the driver off it.
     /// The volume is the one just read from the API server; when its finalizers have changed
     /// since, the patch fails and the next pass comes here again.
-    async fn release(&self, volume: &LocalPathVolume) -> Result<(), kube::Error> {
+    async fn release(&self, volume: &api::LocalPathVolume) -> Result<(), kube::Error> {
         let Some(patch) = volume.without_finalizer() else { return Ok(()) };
         self.volumes.patch(&volume.name_any(), &PatchParams::default(), &Patch::Json::<()>(patch)).await?;
         Ok(())
@@ -675,11 +667,16 @@ impl Agent {
 
     /// Brings the directory of `volume` in line with it and reports. `measure` says whether
     /// this is a pass that reads the usage anew.
-    async fn reconcile(&self, volume: &LocalPathVolume, pools: &[PoolStatus], measure: bool) -> Result<(), Error> {
+    async fn reconcile(
+        &self,
+        volume: &api::LocalPathVolume,
+        pools: &[api::PoolStatus],
+        measure: bool,
+    ) -> Result<(), Error> {
         let name = volume.metadata.name.clone().ok_or(Error::Unnamed)?;
         let pool = self.pools.get(&volume.spec.pool).filter(|backend| backend.valid_name(&name));
         let pool_state = pools.iter().find(|p| p.name == volume.spec.pool);
-        let usable = pool.filter(|_| pool_state.is_some_and(|p| p.state == PoolState::Ready));
+        let usable = pool.filter(|_| pool_state.is_some_and(|p| p.state == api::PoolState::Ready));
         // A pool that cannot be looked at says nothing about the volume: it is not marked lost
         // for that. A pool that is not ready is never looked at.
         let mut exists = match usable {
@@ -695,12 +692,12 @@ impl Agent {
                 return Ok(());
             }
             on_disk(pool, with(&name, |b, n| b.accept(n))).await?;
-            count(&self.counters.accepted);
+            metrics::count(&self.counters.accepted);
             tracing::info!(volume = %name, pool = %pool.pool().name, "the copy that arrived is the volume now");
             exists = true;
         }
         let mut action = plan(volume, pool_state.filter(|_| pool.is_some()), exists);
-        let unfinished = |b: &dyn Backend, name: &str| b.incoming().is_ok_and(|i| i.iter().any(|n| n == name));
+        let unfinished = |b: &dyn backend::Backend, name: &str| b.incoming().is_ok_and(|i| i.iter().any(|n| n == name));
         if action == Action::MarkLost
             && let Some(pool) = usable
             && on_disk(pool, with(&name, unfinished)).await
@@ -735,43 +732,46 @@ impl Agent {
 
         let (phase, message) = match (&action, pool) {
             (Action::Ensure { limits, mode }, Some(pool)) => {
-                let passport = Passport::of(volume).ok_or(Error::Unnamed)?.to_json();
+                let passport = api::Passport::of(volume).ok_or(Error::Unnamed)?.to_json();
                 let (limits, mode) = (*limits, *mode);
-                on_disk(pool, with(&name, move |b, n| b.ensure(n, &Params { limits, mode, passport: &passport })))
-                    .await?;
+                on_disk(
+                    pool,
+                    with(&name, move |b, n| b.ensure(n, &volumes::Params { limits, mode, passport: &passport })),
+                )
+                .await?;
                 standing(volume)
             }
             (Action::Remove, Some(pool)) => {
                 on_disk(pool, with(&name, |b, n| b.remove(n))).await?;
                 self.release(volume).await?;
-                count(&self.counters.removed);
+                metrics::count(&self.counters.removed);
                 tracing::info!(volume = %name, pool = %pool.pool().name, "volume removed");
                 return Ok(());
             }
             (Action::Trash { grace_seconds }, Some(pool)) => {
-                let expires = unix_now() + grace_seconds;
+                let expires = crate::unix_now() + grace_seconds;
                 on_disk(pool, with(&name, move |b, n| b.trash(n, expires))).await?;
                 self.release(volume).await?;
-                count(&self.counters.trashed);
+                metrics::count(&self.counters.trashed);
                 let pool = pool.pool();
                 tracing::info!(volume = %name, pool = %pool.name, grace_seconds, "volume moved to the trash");
                 let until = api::timestamp(expires);
                 let note =
                     format!("the data is kept in the trash of pool {} on node {} until {until}", pool.name, self.node);
-                self.events.volume(volume, &Notice::normal("MovedToTrash", &note)).await;
+                self.events.volume(volume, &events::Notice::normal("MovedToTrash", &note)).await;
                 return Ok(());
             }
             (Action::MarkLost, _) => {
-                (Phase::Lost, Some(format!("the directory of the volume is gone from node {}", self.node)))
+                (api::Phase::Lost, Some(format!("the directory of the volume is gone from node {}", self.node)))
             }
-            (Action::Wait(reason), _) => (current.phase.unwrap_or(Phase::Pending), Some(reason.clone())),
+            (Action::Wait(reason), _) => (current.phase.unwrap_or(api::Phase::Pending), Some(reason.clone())),
             // `plan` waits with a volume whose pool is not on the node.
             (Action::Ensure { .. } | Action::Remove | Action::Trash { .. }, None) => {
                 return Err(Error::NoPool { volume: name, pool: volume.spec.pool.clone() });
             }
         };
 
-        let in_place = matches!(phase, Phase::Ready | Phase::Orphaned);
+        let in_place = matches!(phase, api::Phase::Ready | api::Phase::Orphaned);
         let capacity_bytes = if in_place { Some(volume.spec.size_bytes) } else { current.capacity_bytes };
         let used_bytes = match pool.filter(|_| in_place) {
             Some(pool) if measure || current.used_bytes.is_none() => {
@@ -798,11 +798,11 @@ impl Agent {
             }});
             self.volumes.patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
             match (&action, &message) {
-                (Action::MarkLost, Some(note)) if current.phase != Some(Phase::Lost) => {
-                    self.events.volume(volume, &Notice::warning("VolumeLost", note)).await;
+                (Action::MarkLost, Some(note)) if current.phase != Some(api::Phase::Lost) => {
+                    self.events.volume(volume, &events::Notice::warning("VolumeLost", note)).await;
                 }
                 (Action::Wait(_), Some(note)) if current.message.as_ref() != Some(note) => {
-                    self.events.volume(volume, &Notice::warning("VolumeWaiting", note)).await;
+                    self.events.volume(volume, &events::Notice::warning("VolumeWaiting", note)).await;
                 }
                 _ => {}
             }
@@ -820,7 +820,7 @@ impl Agent {
     /// restored from an older backup.
     async fn adopt_orphans(
         &self,
-        backend: &Arc<dyn Backend>,
+        backend: &Arc<dyn backend::Backend>,
         known: &HashSet<&str>,
         unreadable: &mut HashSet<String>,
     ) -> Result<(), Error> {
@@ -831,14 +831,14 @@ impl Agent {
                 continue;
             }
             let passport = on_disk(backend, with(&name, |b, n| b.passport(n))).await;
-            let passport = passport.ok().and_then(|json| Passport::parse(&json));
+            let passport = passport.ok().and_then(|json| api::Passport::parse(&json));
             let Some(passport) = passport.filter(|p| p.name == name && backend.valid_name(&name)) else {
                 if unreadable.insert(format!("{}/{name}", pool.name)) {
                     tracing::warn!(volume = %name, pool = %pool.name, "a volume directory has neither a LocalPathVolume nor a readable volume.json: it is left alone");
                 }
                 continue;
             };
-            let mut volume = LocalPathVolume::new(&name, passport.spec);
+            let mut volume = api::LocalPathVolume::new(&name, passport.spec);
             volume.spec.pool = pool.name.clone();
             volume.spec.node = self.node.clone();
             volume.metadata.finalizers = Some(vec![crate::finalizer().to_string()]);
@@ -849,13 +849,13 @@ impl Agent {
                 let patch = json!({"status": {"moves": passport.moves}});
                 self.volumes.patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
             }
-            count(&self.counters.restored);
+            metrics::count(&self.counters.restored);
             tracing::info!(volume = %name, pool = %pool.name, "volume brought back from its directory");
             let note = format!(
                 "a directory of pool {} on node {} had no LocalPathVolume: the volume is brought back, and waits for an administrator to approve it before any pod is given it",
                 pool.name, self.node
             );
-            self.events.volume(&created, &Notice::normal("VolumeRestored", &note)).await;
+            self.events.volume(&created, &events::Notice::normal("VolumeRestored", &note)).await;
         }
         Ok(())
     }
@@ -865,12 +865,12 @@ impl Agent {
     /// and as the start of the next copy should the volume return.
     async fn retire_copies(
         &self,
-        backend: &Arc<dyn Backend>,
-        all: &[Arc<LocalPathVolume>],
+        backend: &Arc<dyn backend::Backend>,
+        all: &[Arc<api::LocalPathVolume>],
         complained: &mut HashSet<String>,
     ) -> Result<(), Error> {
         let pool = backend.pool();
-        let elsewhere = |volume: &LocalPathVolume| {
+        let elsewhere = |volume: &api::LocalPathVolume| {
             let holder = volume.status.as_ref().and_then(|s| s.node.as_deref());
             volume.spec.pool == pool.name && holder.is_some_and(|holder| holder != self.node)
         };
@@ -885,7 +885,7 @@ impl Agent {
             // Of two copies the one that has seen fewer moves is the older. A copy that is not
             // older than what the cluster believes in is evidence of a rollback: it stays.
             let passport = on_disk(backend, with(&name, |b, n| b.passport(n))).await;
-            let passport = passport.ok().and_then(|json| Passport::parse(&json));
+            let passport = passport.ok().and_then(|json| api::Passport::parse(&json));
             if passport.is_none_or(|passport| passport.moves >= fresh.moves()) {
                 if complained.insert(format!("copy:{}/{name}", pool.name)) {
                     let note = format!(
@@ -893,12 +893,12 @@ impl Agent {
                         pool.name, self.node
                     );
                     tracing::warn!(volume = %name, "{note}");
-                    self.events.volume(&fresh, &Notice::warning("VolumeCopyKept", &note)).await;
+                    self.events.volume(&fresh, &events::Notice::warning("VolumeCopyKept", &note)).await;
                 }
                 continue;
             }
             let keep = self.config.transfer.keep_source_seconds;
-            let expires = unix_now() + keep;
+            let expires = crate::unix_now() + keep;
             on_disk(
                 backend,
                 with(&name, move |b, n| match keep {
@@ -909,17 +909,17 @@ impl Agent {
             .await?;
             tracing::info!(volume = %name, pool = %pool.name, %holder, keep_seconds = keep, "the volume has moved: its copy here is put away");
             if keep == 0 {
-                count(&self.counters.removed);
+                metrics::count(&self.counters.removed);
                 continue;
             }
-            count(&self.counters.trashed);
+            metrics::count(&self.counters.trashed);
             let note = format!(
                 "the volume is on node {holder} now: the copy it left in pool {} on node {} is kept in the trash until {}",
                 pool.name,
                 self.node,
                 api::timestamp(expires)
             );
-            self.events.volume(&fresh, &Notice::normal("MovedToTrash", &note)).await;
+            self.events.volume(&fresh, &events::Notice::normal("MovedToTrash", &note)).await;
         }
         Ok(())
     }
@@ -928,17 +928,17 @@ impl Agent {
     /// node it came from, or is gone, and no `Copy` keeps the copy (see [`kept_copy`]).
     async fn clear_incoming(
         &self,
-        backend: &Arc<dyn Backend>,
-        all: &[Arc<LocalPathVolume>],
+        backend: &Arc<dyn backend::Backend>,
+        all: &[Arc<api::LocalPathVolume>],
         busy: &impl Fn(&str) -> bool,
-        kept: &impl Fn(&LocalPathVolume) -> bool,
+        kept: &impl Fn(&api::LocalPathVolume) -> bool,
     ) -> Result<(), Error> {
         let pool = backend.pool();
         // A copy is needed while the volume is on its way here, from the moment it is handed
         // over until it has become the volume, and while a `Copy` keeps it.
-        let needed = |volume: &LocalPathVolume| {
+        let needed = |volume: &api::LocalPathVolume| {
             let here = volume.data_node() == self.node && volume.metadata.deletion_timestamp.is_none();
-            volume.spec.pool == pool.name && (here || wanted(volume, &self.node).is_some() || kept(volume))
+            volume.spec.pool == pool.name && (here || moving::wanted(volume, &self.node).is_some() || kept(volume))
         };
         for name in on_disk(backend, |b| b.incoming()).await? {
             if busy(&name) {
@@ -961,16 +961,16 @@ impl Agent {
     /// Removes what has expired in the trash of the pool, and more when the volumes need the room.
     async fn empty_trash(
         &self,
-        backend: &Arc<dyn Backend>,
+        backend: &Arc<dyn backend::Backend>,
         available_bytes: u64,
         unclaimed_bytes: u64,
     ) -> Result<(), Error> {
         let counters = self.counters.clone();
         on_disk(backend, move |b| -> std::io::Result<()> {
             let trashed = b.trashed()?;
-            for entry in volumes::purge_candidates(&trashed, unix_now(), available_bytes, unclaimed_bytes) {
+            for entry in volumes::purge_candidates(&trashed, crate::unix_now(), available_bytes, unclaimed_bytes) {
                 b.purge(&entry)?;
-                count(&counters.purged);
+                metrics::count(&counters.purged);
                 let pool = &b.pool().name;
                 tracing::info!(volume = %entry.volume, pool = %pool, expires = entry.expires, "removed from the trash");
             }
@@ -984,8 +984,8 @@ impl Agent {
 /// A call of `work` with the name of a volume, for [`on_disk`].
 fn with<T>(
     volume: &str,
-    work: impl FnOnce(&dyn Backend, &str) -> T + Send + 'static,
-) -> impl FnOnce(&dyn Backend) -> T + Send + 'static {
+    work: impl FnOnce(&dyn backend::Backend, &str) -> T + Send + 'static,
+) -> impl FnOnce(&dyn backend::Backend) -> T + Send + 'static {
     let volume = volume.to_string();
     move |backend| work(backend, &volume)
 }
@@ -993,15 +993,14 @@ fn with<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{LocalPathVolumeSpec, LocalPathVolumeStatus, Mobility};
 
     const GIB: u64 = 1 << 30;
 
-    fn volume(phase: Option<Phase>) -> LocalPathVolume {
-        let spec = LocalPathVolumeSpec {
+    fn volume(phase: Option<api::Phase>) -> api::LocalPathVolume {
+        let spec = api::LocalPathVolumeSpec {
             pool: "default".into(),
             size_bytes: 10 * GIB,
-            mobility: Mobility::Pinned,
+            mobility: api::Mobility::Pinned,
             node: "a".into(),
             inodes_per_gib: 100,
             dir_mode: "0750".into(),
@@ -1010,19 +1009,19 @@ mod tests {
             storage_class: None,
             claim: None,
         };
-        let mut volume = LocalPathVolume::new("pv-1", spec);
-        volume.status = Some(LocalPathVolumeStatus { node: Some("a".into()), phase, ..Default::default() });
+        let mut volume = api::LocalPathVolume::new("pv-1", spec);
+        volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), phase, ..Default::default() });
         volume
     }
 
-    fn deleted(mut volume: LocalPathVolume) -> LocalPathVolume {
+    fn deleted(mut volume: api::LocalPathVolume) -> api::LocalPathVolume {
         let epoch = k8s_openapi::jiff::Timestamp::UNIX_EPOCH;
         volume.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(epoch));
         volume
     }
 
-    fn pool(state: PoolState) -> PoolStatus {
-        PoolStatus {
+    fn pool(state: api::PoolState) -> api::PoolStatus {
+        api::PoolStatus {
             name: "default".into(),
             path: "/mnt/pool".into(),
             state,
@@ -1036,37 +1035,37 @@ mod tests {
 
     #[test]
     fn new_volume_gets_a_directory_with_its_size_inode_limit_and_mode() {
-        let action = plan(&volume(None), Some(&pool(PoolState::Ready)), false);
-        assert_eq!(action, Action::Ensure { limits: Limits { bytes: 10 * GIB, inodes: 1000 }, mode: 0o750 });
+        let action = plan(&volume(None), Some(&pool(api::PoolState::Ready)), false);
+        assert_eq!(action, Action::Ensure { limits: quota::Limits { bytes: 10 * GIB, inodes: 1000 }, mode: 0o750 });
     }
 
     #[test]
     fn ready_volume_keeps_being_brought_to_its_spec() {
         // This is how a resize reaches the quota: the directory exists, the size in the spec changed.
-        let mut resized = volume(Some(Phase::Ready));
+        let mut resized = volume(Some(api::Phase::Ready));
         resized.spec.size_bytes = 20 * GIB;
-        let action = plan(&resized, Some(&pool(PoolState::Ready)), true);
-        assert_eq!(action, Action::Ensure { limits: Limits { bytes: 20 * GIB, inodes: 2000 }, mode: 0o750 });
+        let action = plan(&resized, Some(&pool(api::PoolState::Ready)), true);
+        assert_eq!(action, Action::Ensure { limits: quota::Limits { bytes: 20 * GIB, inodes: 2000 }, mode: 0o750 });
     }
 
     #[test]
     fn vanished_directory_of_a_ready_volume_is_not_replaced_by_an_empty_one() {
-        assert_eq!(plan(&volume(Some(Phase::Ready)), Some(&pool(PoolState::Ready)), false), Action::MarkLost);
-        assert_eq!(plan(&volume(Some(Phase::Lost)), Some(&pool(PoolState::Ready)), false), Action::MarkLost);
+        assert_eq!(plan(&volume(Some(api::Phase::Ready)), Some(&pool(api::PoolState::Ready)), false), Action::MarkLost);
+        assert_eq!(plan(&volume(Some(api::Phase::Lost)), Some(&pool(api::PoolState::Ready)), false), Action::MarkLost);
     }
 
     #[test]
     fn volume_marked_for_deletion_is_removed_whatever_its_phase() {
-        for phase in [None, Some(Phase::Pending), Some(Phase::Ready), Some(Phase::Lost)] {
+        for phase in [None, Some(api::Phase::Pending), Some(api::Phase::Ready), Some(api::Phase::Lost)] {
             for exists in [true, false] {
-                assert_eq!(plan(&deleted(volume(phase)), Some(&pool(PoolState::Ready)), exists), Action::Remove);
+                assert_eq!(plan(&deleted(volume(phase)), Some(&pool(api::PoolState::Ready)), exists), Action::Remove);
             }
         }
     }
 
     #[test]
     fn cached_volume_is_trusted_only_while_the_api_server_has_the_same_one() {
-        let mut cached = deleted(volume(Some(Phase::Ready)));
+        let mut cached = deleted(volume(Some(api::Phase::Ready)));
         cached.metadata.uid = Some("one".into());
         assert!(still_the_same(&cached, Some(&cached.clone())));
         // Released while the agent was away: the object is gone.
@@ -1082,12 +1081,12 @@ mod tests {
     #[test]
     fn agent_makes_a_pass_for_what_it_acts_on_and_not_for_reports_of_usage() {
         let mut seen = HashMap::new();
-        let mut volume = volume(Some(Phase::Ready));
+        let mut volume = volume(Some(api::Phase::Ready));
         (volume.metadata.uid, volume.metadata.generation) = (Some("one".into()), Some(1));
-        fn news(seen: &mut HashMap<String, Concern>, volume: &LocalPathVolume) -> bool {
+        fn news(seen: &mut HashMap<String, Concern>, volume: &api::LocalPathVolume) -> bool {
             worth_a_pass(seen, &watcher::Event::Apply(volume.clone()))
         }
-        let mut news = |volume: &LocalPathVolume| news(&mut seen, volume);
+        let mut news = |volume: &api::LocalPathVolume| news(&mut seen, volume);
         assert!(news(&volume), "a volume the agent has not seen");
         assert!(!news(&volume));
 
@@ -1119,17 +1118,17 @@ mod tests {
 
     #[test]
     fn pool_event_names_the_problem_and_the_way_out() {
-        assert!(!pool_event(&pool(PoolState::Ready)).is_warning());
-        let notice = pool_event(&pool(PoolState::NoQuota));
+        assert!(!pool_event(&pool(api::PoolState::Ready)).is_warning());
+        let notice = pool_event(&pool(api::PoolState::NoQuota));
         let (warning, reason, note) = (notice.is_warning(), notice.reason, notice.note);
         assert!(
             warning && reason == "PoolNotReady" && note.contains("prjquota") && note.contains("quota: false"),
             "{note}"
         );
-        let notice = pool_event(&pool(PoolState::NotMountpoint));
+        let notice = pool_event(&pool(api::PoolState::NotMountpoint));
         let (warning, note) = (notice.is_warning(), notice.note);
         assert!(warning && note.contains("/mnt/pool") && note.contains("requireMountpoint: false"), "{note}");
-        assert!(pool_event(&pool(PoolState::Missing)).note.contains("does not exist"));
+        assert!(pool_event(&pool(api::PoolState::Missing)).note.contains("does not exist"));
     }
 
     #[test]
@@ -1137,13 +1136,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("local-path-csi-samples-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
-        let plain =
-            Pool { name: "plain".into(), path: path.clone(), quota: false, require_mountpoint: false, overcommit: 1.0 };
-        let config = Config { pools: vec![plain.clone()], project_id_base: 1000, transfer: Default::default() };
-        let mut with_claim = volume(Some(Phase::Ready));
+        let plain = config::Pool {
+            name: "plain".into(),
+            path: path.clone(),
+            quota: false,
+            require_mountpoint: false,
+            overcommit: 1.0,
+        };
+        let config = config::Config { pools: vec![plain.clone()], project_id_base: 1000, transfer: Default::default() };
+        let mut with_claim = volume(Some(api::Phase::Ready));
         with_claim.spec.claim = Some(api::Claim { namespace: "infra".into(), name: "data".into() });
-        let passport = Passport::of(&with_claim).unwrap().to_json();
-        let params = Params { limits: Limits::default(), mode: 0o770, passport: &passport };
+        let passport = api::Passport::of(&with_claim).unwrap().to_json();
+        let params = volumes::Params { limits: quota::Limits::default(), mode: 0o770, passport: &passport };
         volumes::ensure(&config.pools, 1000, &plain, "pv-1", &params).unwrap();
         volumes::ensure(&config.pools, 1000, &plain, "pv-old", &params).unwrap();
         volumes::trash(&plain, "pv-old", 100).unwrap();
@@ -1152,7 +1156,7 @@ mod tests {
         assert_eq!(pools.len(), 1);
         assert_eq!(
             volume_samples,
-            [VolumeSample {
+            [metrics::VolumeSample {
                 pool: "plain".into(),
                 volume: "pv-1".into(),
                 claim: Some(("infra".into(), "data".into())),
@@ -1161,7 +1165,7 @@ mod tests {
                 usage: None,
             }]
         );
-        assert_eq!(trash, [TrashSample { pool: "plain".into(), volumes: 1, bytes: None }]);
+        assert_eq!(trash, [metrics::TrashSample { pool: "plain".into(), volumes: 1, bytes: None }]);
         std::fs::remove_dir_all(&path).unwrap();
     }
 
@@ -1181,12 +1185,12 @@ mod tests {
 
     #[test]
     fn report_of_a_node_takes_back_what_the_node_has_no_more() {
-        let serving = LocalPathNodeStatus {
-            pools: vec![pool(PoolState::Ready)],
+        let serving = api::LocalPathNodeStatus {
+            pools: vec![pool(api::PoolState::Ready)],
             reported_at: Some(api::time(1_795_000_000)),
             transfer_address: Some("10.0.0.7:9754".into()),
             transfer_certificate: Some("-----BEGIN CERTIFICATE-----".into()),
-            capabilities: vec![CAPABILITY_OPERATIONS.into()],
+            capabilities: vec![api::CAPABILITY_OPERATIONS.into()],
         };
         // Every field the status has is in the patch: one that is added and forgotten here
         // would be reported once and never taken back.
@@ -1194,7 +1198,7 @@ mod tests {
         assert_eq!(patch["status"], serde_json::to_value(&serving).unwrap());
 
         // The agent was started again without an address: null is what removes a field.
-        let silent = LocalPathNodeStatus { transfer_address: None, transfer_certificate: None, ..serving };
+        let silent = api::LocalPathNodeStatus { transfer_address: None, transfer_certificate: None, ..serving };
         let patch = report_patch(&silent);
         let status = patch["status"].as_object().unwrap();
         for field in ["transferAddress", "transferCertificate"] {
@@ -1206,31 +1210,31 @@ mod tests {
 
     #[test]
     fn free_space_alone_is_not_a_change_of_a_pool() {
-        let ready = pool(PoolState::Ready);
+        let ready = pool(api::PoolState::Ready);
         let ready = [ready];
-        let less_free = [PoolStatus { available_bytes: GIB, ..ready[0].clone() }];
+        let less_free = [api::PoolStatus { available_bytes: GIB, ..ready[0].clone() }];
         assert!(same_but_free_space(&ready, &less_free));
-        assert!(!same_but_free_space(&ready, &[pool(PoolState::NoQuota)]));
+        assert!(!same_but_free_space(&ready, &[pool(api::PoolState::NoQuota)]));
         assert!(!same_but_free_space(&ready, &[]));
     }
 
     #[test]
     fn deleted_volume_with_a_grace_period_goes_to_the_trash() {
-        let mut kept = deleted(volume(Some(Phase::Ready)));
+        let mut kept = deleted(volume(Some(api::Phase::Ready)));
         kept.spec.delete_grace_seconds = 3600;
-        assert_eq!(plan(&kept, Some(&pool(PoolState::Ready)), true), Action::Trash { grace_seconds: 3600 });
+        assert_eq!(plan(&kept, Some(&pool(api::PoolState::Ready)), true), Action::Trash { grace_seconds: 3600 });
         // A volume that is not deleted is not touched by its grace period.
-        let mut alive = volume(Some(Phase::Ready));
+        let mut alive = volume(Some(api::Phase::Ready));
         alive.spec.delete_grace_seconds = 3600;
-        assert!(matches!(plan(&alive, Some(&pool(PoolState::Ready)), true), Action::Ensure { .. }));
+        assert!(matches!(plan(&alive, Some(&pool(api::PoolState::Ready)), true), Action::Ensure { .. }));
     }
 
     #[test]
     fn unclaimed_bytes_are_what_volumes_may_still_write() {
-        let mut half_full = volume(Some(Phase::Ready));
+        let mut half_full = volume(Some(api::Phase::Ready));
         half_full.status.as_mut().unwrap().used_bytes = Some(4 * GIB);
-        let unmeasured = volume(Some(Phase::Ready));
-        let mut overfull = volume(Some(Phase::Ready));
+        let unmeasured = volume(Some(api::Phase::Ready));
+        let mut overfull = volume(Some(api::Phase::Ready));
         overfull.status.as_mut().unwrap().used_bytes = Some(11 * GIB);
         assert_eq!(unclaimed_bytes([&half_full, &unmeasured, &overfull]), 6 * GIB + 10 * GIB);
         assert_eq!(unclaimed_bytes([]), 0);
@@ -1239,10 +1243,11 @@ mod tests {
     #[test]
     fn trash_of_a_pool_without_quota_goes_only_when_it_expires() {
         let path = PathBuf::from("/var/lib/plain");
-        let plain = Pool { name: "default".into(), path, quota: false, require_mountpoint: false, overcommit: 1.0 };
-        let accounted = Pool { quota: true, ..plain.clone() };
+        let plain =
+            config::Pool { name: "default".into(), path, quota: false, require_mountpoint: false, overcommit: 1.0 };
+        let accounted = config::Pool { quota: true, ..plain.clone() };
         // Nobody knows what a volume of a pool without quota has written.
-        let unmeasured = [volume(Some(Phase::Ready)), volume(Some(Phase::Ready))];
+        let unmeasured = [volume(Some(api::Phase::Ready)), volume(Some(api::Phase::Ready))];
         assert_eq!(room_owed(&accounted, &unmeasured), 20 * GIB);
         assert_eq!(room_owed(&plain, &unmeasured), 0);
 
@@ -1261,8 +1266,8 @@ mod tests {
 
     #[test]
     fn nothing_is_written_to_a_pool_that_failed_its_checks() {
-        for state in [PoolState::Missing, PoolState::NotMountpoint, PoolState::NoQuota] {
-            for candidate in [volume(None), volume(Some(Phase::Ready)), deleted(volume(Some(Phase::Ready)))] {
+        for state in [api::PoolState::Missing, api::PoolState::NotMountpoint, api::PoolState::NoQuota] {
+            for candidate in [volume(None), volume(Some(api::Phase::Ready)), deleted(volume(Some(api::Phase::Ready)))] {
                 assert!(matches!(plan(&candidate, Some(&pool(state)), true), Action::Wait(_)), "{state:?}");
             }
         }
@@ -1273,12 +1278,12 @@ mod tests {
     fn malformed_mode_keeps_the_volume_waiting() {
         let mut broken = volume(None);
         broken.spec.dir_mode = "rwx".into();
-        assert!(matches!(plan(&broken, Some(&pool(PoolState::Ready)), false), Action::Wait(_)));
+        assert!(matches!(plan(&broken, Some(&pool(api::PoolState::Ready)), false), Action::Wait(_)));
     }
 
     #[test]
     fn pool_path_that_is_not_there_is_missing() {
-        let pool = Pool {
+        let pool = config::Pool {
             name: "default".into(),
             path: "/nonexistent/local-path-csi-pool".into(),
             quota: true,
@@ -1286,29 +1291,34 @@ mod tests {
             overcommit: 1.0,
         };
         let status = pool_status(&pool, "");
-        assert_eq!((status.state, status.allocatable_bytes), (PoolState::Missing, 0));
+        assert_eq!((status.state, status.allocatable_bytes), (api::PoolState::Missing, 0));
     }
 
     #[test]
     fn plain_directory_is_a_pool_only_when_both_checks_are_off_and_overcommit_scales_it() {
         let path = std::env::temp_dir();
-        let strict =
-            Pool { name: "p".into(), path: path.clone(), quota: true, require_mountpoint: true, overcommit: 1.0 };
+        let strict = config::Pool {
+            name: "p".into(),
+            path: path.clone(),
+            quota: true,
+            require_mountpoint: true,
+            overcommit: 1.0,
+        };
         let refused = pool_status(&strict, "");
-        assert_eq!(refused.state, PoolState::NotMountpoint);
+        assert_eq!(refused.state, api::PoolState::NotMountpoint);
         // The filesystem is still measured, but nothing may be allocated in a refused pool.
         assert!(refused.capacity_bytes > 0);
         assert_eq!(refused.allocatable_bytes, 0);
-        let no_mount_check = Pool { require_mountpoint: false, ..strict.clone() };
-        assert_eq!(pool_status(&no_mount_check, "").state, PoolState::NoQuota);
-        let relaxed = Pool { quota: false, require_mountpoint: false, overcommit: 2.0, ..strict };
+        let no_mount_check = config::Pool { require_mountpoint: false, ..strict.clone() };
+        assert_eq!(pool_status(&no_mount_check, "").state, api::PoolState::NoQuota);
+        let relaxed = config::Pool { quota: false, require_mountpoint: false, overcommit: 2.0, ..strict };
         let status = pool_status(&relaxed, "");
-        assert_eq!(status.state, PoolState::Ready);
+        assert_eq!(status.state, api::PoolState::Ready);
         assert!(status.capacity_bytes > 0);
         assert_eq!(status.allocatable_bytes, status.capacity_bytes * 2);
     }
 
-    fn brought_back(mut volume: LocalPathVolume) -> LocalPathVolume {
+    fn brought_back(mut volume: api::LocalPathVolume) -> api::LocalPathVolume {
         volume.metadata.labels = Some([(crate::restore_label().to_string(), "true".to_string())].into());
         volume
     }
@@ -1318,7 +1328,7 @@ mod tests {
         let mut orphan = brought_back(volume(None));
         orphan.spec.claim = Some(api::Claim { namespace: "infra".into(), name: "storage-postgres-0".into() });
         let (phase, message) = standing(&orphan);
-        assert_eq!(phase, Phase::Orphaned);
+        assert_eq!(phase, api::Phase::Orphaned);
         // Whoever looks at the volume is told what it waits for, and whose it says it was.
         let message = message.expect("an orphaned volume says what it waits for");
         assert!(message.contains("infra/storage-postgres-0"), "{message}");
@@ -1328,28 +1338,28 @@ mod tests {
 
         // The controller takes the mark off when the volume is approved.
         orphan.metadata.labels = None;
-        assert_eq!(standing(&orphan), (Phase::Ready, None));
+        assert_eq!(standing(&orphan), (api::Phase::Ready, None));
     }
 
     #[test]
     fn orphaned_volume_with_no_claim_on_record_waits_for_an_administrator_only() {
         let (phase, message) = standing(&brought_back(volume(None)));
         let message = message.unwrap();
-        assert_eq!(phase, Phase::Orphaned);
+        assert_eq!(phase, api::Phase::Orphaned);
         assert!(!message.contains("spec.volumeName"), "{message}");
         assert!(message.contains(&format!("{}=true", crate::restore_approval())), "{message}");
     }
 
     #[test]
     fn orphaned_volume_whose_directory_is_gone_is_lost_not_given_an_empty_one() {
-        let orphan = brought_back(volume(Some(Phase::Orphaned)));
-        assert_eq!(plan(&orphan, Some(&pool(PoolState::Ready)), false), Action::MarkLost);
+        let orphan = brought_back(volume(Some(api::Phase::Orphaned)));
+        assert_eq!(plan(&orphan, Some(&pool(api::PoolState::Ready)), false), Action::MarkLost);
     }
 
     #[test]
     fn agent_makes_a_pass_when_a_volume_it_brought_back_gets_its_persistent_volume() {
         let mut seen = HashMap::new();
-        let mut orphan = brought_back(volume(Some(Phase::Orphaned)));
+        let mut orphan = brought_back(volume(Some(api::Phase::Orphaned)));
         assert!(worth_a_pass(&mut seen, &watcher::Event::Apply(orphan.clone())));
         assert!(!worth_a_pass(&mut seen, &watcher::Event::Apply(orphan.clone())));
         // The mark is gone: the phase is for the agent to write anew.
@@ -1363,14 +1373,19 @@ mod tests {
 
     /// The condition an agent writes of `volume` when it has brought it to `phase`, or could
     /// not look at it (`waiting`).
-    fn condition(volume: &LocalPathVolume, pool: PoolState, phase: Phase, waiting: bool) -> (String, String) {
+    fn condition(
+        volume: &api::LocalPathVolume,
+        pool: api::PoolState,
+        phase: api::Phase,
+        waiting: bool,
+    ) -> (String, String) {
         let ready = readiness(volume, Some(&pool_in(pool)), phase, waiting, None, at("2026-11-27T10:00:00Z"));
         assert_eq!(ready.type_, "Ready");
         (ready.status, ready.reason)
     }
 
-    fn pool_in(state: PoolState) -> PoolStatus {
-        PoolStatus { state, ..pool(PoolState::Ready) }
+    fn pool_in(state: api::PoolState) -> api::PoolStatus {
+        api::PoolStatus { state, ..pool(api::PoolState::Ready) }
     }
 
     fn told(status: &str, reason: &str) -> (String, String) {
@@ -1380,26 +1395,42 @@ mod tests {
     #[test]
     fn condition_says_in_a_word_what_the_phase_and_its_message_say() {
         let plain = volume(None);
-        assert_eq!(condition(&plain, PoolState::Ready, Phase::Ready, false), told("True", "Provisioned"));
-        assert_eq!(condition(&plain, PoolState::Ready, Phase::Lost, false), told("False", "DirectoryLost"));
-        assert_eq!(condition(&plain, PoolState::Ready, Phase::Orphaned, false), told("False", "AwaitingApproval"));
+        assert_eq!(condition(&plain, api::PoolState::Ready, api::Phase::Ready, false), told("True", "Provisioned"));
+        assert_eq!(condition(&plain, api::PoolState::Ready, api::Phase::Lost, false), told("False", "DirectoryLost"));
+        assert_eq!(
+            condition(&plain, api::PoolState::Ready, api::Phase::Orphaned, false),
+            told("False", "AwaitingApproval")
+        );
         // The agent could not make the directory.
-        assert_eq!(condition(&plain, PoolState::Missing, Phase::Pending, true), told("False", "PoolNotReady"));
+        assert_eq!(
+            condition(&plain, api::PoolState::Missing, api::Phase::Pending, true),
+            told("False", "PoolNotReady")
+        );
         let mut malformed = volume(None);
         malformed.spec.dir_mode = "rwx".into();
-        assert_eq!(condition(&malformed, PoolState::Ready, Phase::Pending, true), told("False", "InvalidDirMode"));
-        assert_eq!(condition(&plain, PoolState::Ready, Phase::Pending, true), told("False", "CopyIncomplete"));
+        assert_eq!(
+            condition(&malformed, api::PoolState::Ready, api::Phase::Pending, true),
+            told("False", "InvalidDirMode")
+        );
+        assert_eq!(
+            condition(&plain, api::PoolState::Ready, api::Phase::Pending, true),
+            told("False", "CopyIncomplete")
+        );
     }
 
     #[test]
     fn condition_of_a_volume_the_agent_cannot_look_at_is_unknown() {
         // The pool has failed its checks: the phase stays what it was, and that is all that is known.
-        for phase in [Phase::Ready, Phase::Lost, Phase::Orphaned] {
+        for phase in [api::Phase::Ready, api::Phase::Lost, api::Phase::Orphaned] {
             let was = volume(Some(phase));
-            assert_eq!(condition(&was, PoolState::NoQuota, phase, true), told("Unknown", "PoolNotReady"), "{phase:?}");
+            assert_eq!(
+                condition(&was, api::PoolState::NoQuota, phase, true),
+                told("Unknown", "PoolNotReady"),
+                "{phase:?}"
+            );
         }
         let node_without_the_pool =
-            readiness(&volume(None), None, Phase::Pending, true, None, at("2026-11-27T10:00:00Z"));
+            readiness(&volume(None), None, api::Phase::Pending, true, None, at("2026-11-27T10:00:00Z"));
         assert_eq!(
             (node_without_the_pool.status.as_str(), node_without_the_pool.reason.as_str()),
             ("False", "PoolNotReady")
@@ -1408,16 +1439,22 @@ mod tests {
 
     #[test]
     fn condition_names_the_generation_it_is_about_and_carries_the_message() {
-        let mut resized = volume(Some(Phase::Ready));
+        let mut resized = volume(Some(api::Phase::Ready));
         resized.metadata.generation = Some(7);
-        let ready =
-            readiness(&resized, Some(&pool(PoolState::Ready)), Phase::Ready, false, None, at("2026-11-27T10:00:00Z"));
+        let ready = readiness(
+            &resized,
+            Some(&pool(api::PoolState::Ready)),
+            api::Phase::Ready,
+            false,
+            None,
+            at("2026-11-27T10:00:00Z"),
+        );
         assert_eq!((ready.observed_generation, ready.message.as_str()), (Some(7), ""));
         let why = "pool default at /mnt/default is Missing";
         let waiting = readiness(
             &resized,
-            Some(&pool_in(PoolState::Missing)),
-            Phase::Ready,
+            Some(&pool_in(api::PoolState::Missing)),
+            api::Phase::Ready,
             true,
             Some(why),
             at("2026-11-27T10:00:00Z"),
@@ -1429,46 +1466,45 @@ mod tests {
     fn condition_keeps_the_time_of_its_last_change_while_its_status_stays() {
         let (first, later, much_later) =
             (at("2026-11-27T10:00:00Z"), at("2026-11-27T10:05:00Z"), at("2026-11-27T11:00:00Z"));
-        let ready_pool = pool(PoolState::Ready);
-        let mut seen = volume(Some(Phase::Ready));
-        let report = |seen: &LocalPathVolume, phase: Phase, waiting: bool, now: &Time| {
+        let ready_pool = pool(api::PoolState::Ready);
+        let mut seen = volume(Some(api::Phase::Ready));
+        let report = |seen: &api::LocalPathVolume, phase: api::Phase, waiting: bool, now: &Time| {
             readiness(seen, Some(&ready_pool), phase, waiting, None, now.clone())
         };
-        let became_ready = report(&seen, Phase::Ready, false, &first);
+        let became_ready = report(&seen, api::Phase::Ready, false, &first);
         assert_eq!(became_ready.last_transition_time, first);
         seen.status.as_mut().unwrap().conditions = vec![became_ready];
 
         // Resized: another generation, the same status.
         seen.metadata.generation = Some(2);
-        let still_ready = report(&seen, Phase::Ready, false, &later);
+        let still_ready = report(&seen, api::Phase::Ready, false, &later);
         assert_eq!((still_ready.observed_generation, &still_ready.last_transition_time), (Some(2), &first));
         seen.status.as_mut().unwrap().conditions = vec![still_ready];
 
-        let lost = report(&seen, Phase::Lost, false, &much_later);
+        let lost = report(&seen, api::Phase::Lost, false, &much_later);
         assert_eq!((lost.status.as_str(), &lost.last_transition_time), ("False", &much_later));
     }
 
     #[test]
     fn copy_is_kept_on_the_node_a_copy_operation_made_it_for_its_time() {
-        use crate::api::testing::{operation, reported};
-        use crate::api::{OperationType, TransferState};
+        use crate::api::testing;
         let spec = serde_json::json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"});
-        let mut volume = LocalPathVolume::new("pv-1", serde_json::from_value(spec).unwrap());
+        let mut volume = api::LocalPathVolume::new("pv-1", serde_json::from_value(spec).unwrap());
         volume.metadata.generation = Some(3);
         volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
-        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
-        let kept = |operations: Vec<LocalCSIAgentOperation>, node: &str, now: u64| {
-            let operations: Vec<Arc<LocalCSIAgentOperation>> = operations.into_iter().map(Arc::new).collect();
+        let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
+        let kept = |operations: Vec<api::LocalCSIAgentOperation>, node: &str, now: u64| {
+            let operations: Vec<Arc<api::LocalCSIAgentOperation>> = operations.into_iter().map(Arc::new).collect();
             kept_copy(&volume, node, &operations, now)
         };
         assert!(kept(vec![copy.clone()], "b", 0), "while it is made");
         assert!(!kept(vec![copy.clone()], "c", 0), "on another node");
-        let complete = reported(copy.clone(), TransferState::Copied, Some(1_000));
+        let complete = testing::reported(copy.clone(), api::TransferState::Copied, Some(1_000));
         assert!(kept(vec![complete.clone()], "b", 1_599));
         assert!(!kept(vec![complete.clone()], "b", 1_600), "it has waited its time");
-        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", 3, "");
+        let cancel = testing::operation("pv-1-cancel", api::OperationType::Cancel, "b", "m-1", "pv-1", 3, "");
         assert!(!kept(vec![complete, cancel], "b", 1_100), "called off");
-        let resized = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 2, "a");
+        let resized = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", 2, "a");
         assert!(!kept(vec![resized], "b", 0), "a copy of the volume before it changed");
     }
 }

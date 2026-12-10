@@ -3,9 +3,8 @@
 use tonic::Status;
 
 use super::ControllerService;
-use super::provision::when_ready;
-use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, PoolState};
-use crate::store::Store;
+use super::provision;
+use crate::{api, store};
 
 /// Why a pool of a node takes no volumes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -21,14 +20,14 @@ pub enum Closed {
     #[error("node {node} has no pool {pool}")]
     NoPool { node: String, pool: String },
     #[error("pool {pool} on node {node} is {state:?}")]
-    NotReady { node: String, pool: String, state: PoolState },
+    NotReady { node: String, pool: String, state: api::PoolState },
 }
 
 /// [`room_in_pool`] with no operations: what is reserved for volumes in the middle of a copy is
 /// not counted.
 pub fn free_in_pool(
-    local_node: Option<&LocalPathNode>,
-    volumes: &[LocalPathVolume],
+    local_node: Option<&api::LocalPathNode>,
+    volumes: &[api::LocalPathVolume],
     node: &str,
     pool: &str,
     unix_now: u64,
@@ -40,9 +39,9 @@ pub fn free_in_pool(
 /// Bytes volumes of `pool` on `node` may still take: what the agent reports as allocatable minus
 /// what [`taken_in_pool`] counts. `Err` says why the pool takes no volumes.
 pub fn room_in_pool(
-    local_node: Option<&LocalPathNode>,
-    volumes: &[LocalPathVolume],
-    operations: &[LocalCSIAgentOperation],
+    local_node: Option<&api::LocalPathNode>,
+    volumes: &[api::LocalPathVolume],
+    operations: &[api::LocalCSIAgentOperation],
     node: &str,
     pool: &str,
     unix_now: u64,
@@ -59,7 +58,7 @@ pub fn room_in_pool(
     let Some(status) = reported.and_then(|reported| reported.pools.iter().find(|p| p.name == pool)) else {
         return Err(Closed::NoPool { node, pool });
     };
-    if status.state != PoolState::Ready {
+    if status.state != api::PoolState::Ready {
         return Err(Closed::NotReady { node, pool, state: status.state });
     }
     let (node, pool) = (node.as_str(), pool.as_str());
@@ -67,7 +66,7 @@ pub fn room_in_pool(
 }
 
 /// [`taken_in_pool`] with no operations.
-pub fn allocated_in_pool(volumes: &[LocalPathVolume], node: &str, pool: &str) -> u64 {
+pub fn allocated_in_pool(volumes: &[api::LocalPathVolume], node: &str, pool: &str) -> u64 {
     taken_in_pool(volumes, &[], node, pool)
 }
 
@@ -76,25 +75,25 @@ pub fn allocated_in_pool(volumes: &[LocalPathVolume], node: &str, pool: &str) ->
 /// is the limit of the volume, not what it holds: the copy may grow to that before the chain
 /// is closed.
 pub fn taken_in_pool(
-    volumes: &[LocalPathVolume],
-    operations: &[LocalCSIAgentOperation],
+    volumes: &[api::LocalPathVolume],
+    operations: &[api::LocalCSIAgentOperation],
     node: &str,
     pool: &str,
 ) -> u64 {
-    let there = |v: &&LocalPathVolume| {
+    let there = |v: &&api::LocalPathVolume| {
         v.spec.pool == pool && (v.data_node() == node || v.spec.node == node || copied_to(v, operations, node))
     };
     volumes.iter().filter(there).map(|v| v.spec.size_bytes).sum()
 }
 
 /// Whether an open chain of operations copies `volume` to `node`.
-pub fn copied_to(volume: &LocalPathVolume, operations: &[LocalCSIAgentOperation], node: &str) -> bool {
+pub fn copied_to(volume: &api::LocalPathVolume, operations: &[api::LocalCSIAgentOperation], node: &str) -> bool {
     let name = volume.metadata.name.as_deref().unwrap_or_default();
     operations.iter().any(|operation| operation.spec.node == node && operation.reserves(name, operations))
 }
 
 /// The nodes an open chain of operations copies `volume` to.
-fn copy_targets<'a>(volume: &LocalPathVolume, operations: &'a [LocalCSIAgentOperation]) -> Vec<&'a str> {
+fn copy_targets<'a>(volume: &api::LocalPathVolume, operations: &'a [api::LocalCSIAgentOperation]) -> Vec<&'a str> {
     let name = volume.metadata.name.as_deref().unwrap_or_default();
     let mut nodes: Vec<&str> = operations
         .iter()
@@ -106,7 +105,7 @@ fn copy_targets<'a>(volume: &LocalPathVolume, operations: &'a [LocalCSIAgentOper
     nodes
 }
 
-impl<S: Store> ControllerService<S> {
+impl<S: store::Store> ControllerService<S> {
     /// See [`free_in_pool`]; an error of the inner result says why the pool takes no volumes.
     pub(super) async fn free_bytes(&self, node: &str, pool: &str) -> Result<Result<u64, Closed>, Status> {
         let local_node = self.store.node(node).await?;
@@ -159,33 +158,32 @@ impl<S: Store> ControllerService<S> {
     }
 
     /// Makes `requested` the size of the volume and waits for the agent of its node to apply it.
-    pub(super) async fn expand(&self, name: &str, requested: u64) -> Result<LocalPathVolume, Status> {
+    pub(super) async fn expand(&self, name: &str, requested: u64) -> Result<api::LocalPathVolume, Status> {
         self.grow(name, requested).await?;
-        self.wait_for(name, "apply the new size", when_ready).await
+        self.wait_for(name, "apply the new size", provision::when_ready).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::testing::{operation, reported};
-    use crate::api::{LocalPathVolumeStatus, OperationType, TransferState};
+    use crate::api::testing;
 
     const GIB: u64 = 1 << 30;
 
     /// Volume `name` of `size` in pool `default`, its data on `data`, sent to `target`.
-    fn volume(name: &str, data: &str, target: &str, size: u64) -> LocalPathVolume {
+    fn volume(name: &str, data: &str, target: &str, size: u64) -> api::LocalPathVolume {
         let spec = serde_json::json!({"pool": "default", "sizeBytes": size, "node": target, "dirMode": "0770"});
-        let mut volume = LocalPathVolume::new(name, serde_json::from_value(spec).unwrap());
-        volume.status = Some(LocalPathVolumeStatus { node: Some(data.into()), ..Default::default() });
+        let mut volume = api::LocalPathVolume::new(name, serde_json::from_value(spec).unwrap());
+        volume.status = Some(api::LocalPathVolumeStatus { node: Some(data.into()), ..Default::default() });
         volume
     }
 
     #[test]
     fn volume_copied_to_a_node_counts_there_until_its_chain_is_closed() {
         let volumes = [volume("pv-1", "a", "a", 10 * GIB), volume("pv-2", "b", "b", GIB)];
-        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 1, "a");
-        let taken = |volumes: &[LocalPathVolume], operations: &[LocalCSIAgentOperation], node: &str| {
+        let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", 1, "a");
+        let taken = |volumes: &[api::LocalPathVolume], operations: &[api::LocalCSIAgentOperation], node: &str| {
             taken_in_pool(volumes, operations, node, "default")
         };
         assert_eq!(taken(&volumes, &[], "b"), GIB);
@@ -195,16 +193,16 @@ mod tests {
         assert!(copied_to(&volumes[0], std::slice::from_ref(&copy), "b"));
         assert!(!copied_to(&volumes[1], std::slice::from_ref(&copy), "b"));
 
-        let complete = reported(copy.clone(), TransferState::Copied, Some(1));
+        let complete = testing::reported(copy.clone(), api::TransferState::Copied, Some(1));
         assert_eq!(taken(&volumes, std::slice::from_ref(&complete), "b"), 11 * GIB, "a complete copy keeps its room");
-        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", 1, "");
-        let cancelled = [complete.clone(), reported(cancel, TransferState::Completed, Some(2))];
+        let cancel = testing::operation("pv-1-cancel", api::OperationType::Cancel, "b", "m-1", "pv-1", 1, "");
+        let cancelled = [complete.clone(), testing::reported(cancel, api::TransferState::Completed, Some(2))];
         assert_eq!(taken(&volumes, &cancelled, "b"), GIB);
 
         // Handed over: the volume counts on node b once, as its own.
         let moved = [volume("pv-1", "b", "b", 10 * GIB), volume("pv-2", "b", "b", GIB)];
-        let sync = operation("pv-1-sync-1", OperationType::Sync, "b", "m-1", "pv-1", 1, "a");
-        let synced = [complete, reported(sync, TransferState::Copied, Some(3))];
+        let sync = testing::operation("pv-1-sync-1", api::OperationType::Sync, "b", "m-1", "pv-1", 1, "a");
+        let synced = [complete, testing::reported(sync, api::TransferState::Copied, Some(3))];
         assert_eq!(taken(&moved, &synced, "b"), 11 * GIB);
         assert_eq!(taken(&moved, &synced, "a"), 0);
     }
@@ -213,8 +211,8 @@ mod tests {
     fn copies_of_one_volume_to_two_nodes_take_room_on_both() {
         let volumes = [volume("pv-1", "a", "a", 10 * GIB)];
         let operations = [
-            operation("to-b", OperationType::Copy, "b", "m-1", "pv-1", 1, "a"),
-            operation("to-c", OperationType::Copy, "c", "m-2", "pv-1", 1, "a"),
+            testing::operation("to-b", api::OperationType::Copy, "b", "m-1", "pv-1", 1, "a"),
+            testing::operation("to-c", api::OperationType::Copy, "c", "m-2", "pv-1", 1, "a"),
         ];
         for node in ["a", "b", "c"] {
             assert_eq!(taken_in_pool(&volumes, &operations, node, "default"), 10 * GIB, "{node}");
