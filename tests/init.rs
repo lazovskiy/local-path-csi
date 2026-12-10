@@ -10,6 +10,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use local_path_csi as app;
+
+use app::init;
+
 /// Tells the copy what the agent it plays does.
 const ROLE: &str = "LOCAL_PATH_CSI_TEST_AGENT";
 
@@ -21,7 +25,7 @@ extern "C" fn stop(_signal: libc::c_int) {
 
 /// What the copy of the binary does: an agent, started the way `local-path-csi agent` starts.
 fn agent(role: &str) -> ! {
-    local_path_csi::init::supervise().expect("supervise");
+    init::supervise().expect("supervise");
     match role {
         "leaves-a-process-behind" => {
             // SAFETY: the process has one thread; the calls are plain system calls.

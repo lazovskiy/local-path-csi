@@ -8,8 +8,10 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use local_path_csi::pool::{self, Requirements};
-use local_path_csi::quota::{self, Limits, Project};
+use local_path_csi as app;
+
+use app::pool;
+use app::quota;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -20,13 +22,13 @@ struct Pool {
 fn test_pool() -> Pool {
     let path = PathBuf::from(std::env::var("LOCAL_PATH_CSI_TEST_POOL").expect("LOCAL_PATH_CSI_TEST_POOL is not set"));
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
-    pool::check(&mountinfo, &path, Requirements { mountpoint: true, quota: true })
+    pool::check(&mountinfo, &path, pool::Requirements { mountpoint: true, quota: true })
         .expect("the test pool must be a mountpoint with project quota");
     Pool { path }
 }
 
 /// A fresh volume directory in its own project.
-fn volume(pool: &Pool, project: u32, limits: Limits) -> PathBuf {
+fn volume(pool: &Pool, project: u32, limits: quota::Limits) -> PathBuf {
     let dir = pool.path.join(format!("volume-{project}"));
     fs::create_dir(&dir).unwrap();
     quota::set_project(&dir, project).unwrap();
@@ -56,12 +58,12 @@ fn fill(file: &Path, megabytes: u64) -> (u64, Option<std::io::Error>) {
 #[ignore = "needs root and a pool with project quota"]
 fn directory_gets_its_project_and_the_inherit_flag() {
     let pool = test_pool();
-    let dir = volume(&pool, 2001, Limits::default());
-    assert_eq!(quota::project(&dir).unwrap(), Project { id: 2001, inherit: true });
+    let dir = volume(&pool, 2001, quota::Limits::default());
+    assert_eq!(quota::project(&dir).unwrap(), quota::Project { id: 2001, inherit: true });
 
     fs::create_dir(dir.join("sub")).unwrap();
     File::create(dir.join("sub/file")).unwrap();
-    assert_eq!(quota::project(&dir.join("sub")).unwrap(), Project { id: 2001, inherit: true });
+    assert_eq!(quota::project(&dir.join("sub")).unwrap(), quota::Project { id: 2001, inherit: true });
     assert_eq!(quota::project(&dir.join("sub/file")).unwrap().id, 2001);
 }
 
@@ -69,7 +71,7 @@ fn directory_gets_its_project_and_the_inherit_flag() {
 #[ignore = "needs root and a pool with project quota"]
 fn volume_reports_its_limit_as_its_size() {
     let pool = test_pool();
-    let dir = volume(&pool, 2002, Limits { bytes: 100 * MIB, inodes: 0 });
+    let dir = volume(&pool, 2002, quota::Limits { bytes: 100 * MIB, inodes: 0 });
     let stats = pool::stats(&dir).unwrap();
     assert_eq!(stats.total_bytes, 100 * MIB);
     assert_eq!(stats.available_bytes, 100 * MIB - own_bytes(&dir));
@@ -79,7 +81,7 @@ fn volume_reports_its_limit_as_its_size() {
 #[ignore = "needs root and a pool with project quota"]
 fn writes_stop_at_the_limit_even_for_root() {
     let pool = test_pool();
-    let dir = volume(&pool, 2003, Limits { bytes: 100 * MIB, inodes: 0 });
+    let dir = volume(&pool, 2003, quota::Limits { bytes: 100 * MIB, inodes: 0 });
     let (written, error) = fill(&dir.join("big"), 200);
     let error = error.expect("200 MiB fitted into a 100 MiB volume");
     // XFS reports a project over its quota as ENOSPC, ext4 as EDQUOT.
@@ -99,9 +101,9 @@ fn writes_stop_at_the_limit_even_for_root() {
 #[ignore = "needs root and a pool with project quota"]
 fn raising_the_limit_takes_effect_at_once() {
     let pool = test_pool();
-    let dir = volume(&pool, 2004, Limits { bytes: 10 * MIB, inodes: 0 });
+    let dir = volume(&pool, 2004, quota::Limits { bytes: 10 * MIB, inodes: 0 });
     assert!(fill(&dir.join("a"), 20).1.is_some());
-    quota::set_limits(&pool.path, 2004, Limits { bytes: 100 * MIB, inodes: 0 }).unwrap();
+    quota::set_limits(&pool.path, 2004, quota::Limits { bytes: 100 * MIB, inodes: 0 }).unwrap();
     assert!(fill(&dir.join("b"), 20).1.is_none());
     assert_eq!(pool::stats(&dir).unwrap().total_bytes, 100 * MIB);
 }
@@ -110,7 +112,7 @@ fn raising_the_limit_takes_effect_at_once() {
 #[ignore = "needs root and a pool with project quota"]
 fn inode_limit_caps_the_number_of_files() {
     let pool = test_pool();
-    let dir = volume(&pool, 2005, Limits { bytes: 0, inodes: 10 });
+    let dir = volume(&pool, 2005, quota::Limits { bytes: 0, inodes: 10 });
     let created = (0..20).take_while(|i| File::create(dir.join(format!("f{i}"))).is_ok()).count();
     // The volume directory itself is the first inode of the project.
     assert_eq!(created, 9);
@@ -121,8 +123,8 @@ fn inode_limit_caps_the_number_of_files() {
 #[ignore = "needs root and a pool with project quota"]
 fn usage_of_one_volume_does_not_count_against_another() {
     let pool = test_pool();
-    let first = volume(&pool, 2006, Limits { bytes: 50 * MIB, inodes: 0 });
-    let second = volume(&pool, 2007, Limits { bytes: 50 * MIB, inodes: 0 });
+    let first = volume(&pool, 2006, quota::Limits { bytes: 50 * MIB, inodes: 0 });
+    let second = volume(&pool, 2007, quota::Limits { bytes: 50 * MIB, inodes: 0 });
     assert!(fill(&first.join("data"), 30).1.is_none());
     assert!(fill(&second.join("data"), 30).1.is_none());
     assert_eq!(quota::usage(&pool.path, 2006).unwrap().used_bytes, 30 * MIB + own_bytes(&first));
@@ -132,8 +134,8 @@ fn usage_of_one_volume_does_not_count_against_another() {
 }
 
 mod volume_directories {
-    use local_path_csi::config;
-    use local_path_csi::volumes::{self, Params};
+    use app::config;
+    use app::volumes;
 
     use super::*;
 
@@ -144,8 +146,8 @@ mod volume_directories {
         config::Pool { name: "default".into(), path, quota: true, require_mountpoint: true, overcommit: 1.0 }
     }
 
-    fn params(megabytes: u64) -> Params<'static> {
-        Params { limits: Limits { bytes: megabytes * MIB, inodes: 0 }, mode: 0o770, passport: "{}" }
+    fn params(megabytes: u64) -> volumes::Params<'static> {
+        volumes::Params { limits: quota::Limits { bytes: megabytes * MIB, inodes: 0 }, mode: 0o770, passport: "{}" }
     }
 
     #[test]
@@ -176,10 +178,10 @@ mod volume_directories {
     #[test]
     #[ignore = "needs root and a pool with project quota"]
     fn volume_is_published_measured_and_unpublished_as_the_kubelet_asks() {
-        use local_path_csi::controller::CONTEXT_POOL;
-        use local_path_csi::csi::node_server::Node;
-        use local_path_csi::csi::{NodeGetVolumeStatsRequest, NodePublishVolumeRequest, NodeUnpublishVolumeRequest};
-        use local_path_csi::node::NodeService;
+        use app::controller;
+        use app::csi;
+        use app::csi::node_server::Node as _;
+        use app::node;
         use tonic::{Code, Request};
 
         let pool = quota_pool();
@@ -187,16 +189,16 @@ mod volume_directories {
         volumes::ensure(pools, BASE, &pool, "pv-s", &params(50)).unwrap();
         volumes::ensure(pools, BASE, &pool, "pv-t", &params(80)).unwrap();
         let config = config::Config { pools: vec![pool.clone()], project_id_base: BASE, transfer: Default::default() };
-        let service = NodeService::new("a".into(), std::sync::Arc::new(config));
+        let service = node::NodeService::new("a".into(), std::sync::Arc::new(config));
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let pods = std::env::temp_dir().join(format!("local-path-csi-pods-{}", std::process::id()));
         let target = pods.join("uid-1/mount");
 
         let publish = |volume: &str, readonly: bool| {
-            let request = NodePublishVolumeRequest {
+            let request = csi::NodePublishVolumeRequest {
                 volume_id: volume.into(),
                 target_path: target.display().to_string(),
-                volume_context: [(CONTEXT_POOL.to_string(), "default".to_string())].into(),
+                volume_context: [(controller::CONTEXT_POOL.to_string(), "default".to_string())].into(),
                 readonly,
                 ..Default::default()
             };
@@ -204,11 +206,11 @@ mod volume_directories {
         };
         let unpublish = || {
             let request =
-                NodeUnpublishVolumeRequest { volume_id: "pv-s".into(), target_path: target.display().to_string() };
+                csi::NodeUnpublishVolumeRequest { volume_id: "pv-s".into(), target_path: target.display().to_string() };
             runtime.block_on(service.node_unpublish_volume(Request::new(request))).map(|_| ())
         };
         let size = |volume: &str, path: &Path| {
-            let request = NodeGetVolumeStatsRequest {
+            let request = csi::NodeGetVolumeStatsRequest {
                 volume_id: volume.into(),
                 volume_path: path.display().to_string(),
                 ..Default::default()
@@ -343,7 +345,7 @@ mod volume_directories {
 #[test]
 #[ignore = "needs root and a pool with project quota"]
 fn read_only_bind_refuses_writes_and_a_mount_is_switched_between_the_two() {
-    use local_path_csi::mount;
+    use app::mount;
     let pool = test_pool();
     let (source, target) = (pool.path.join("bind-source"), pool.path.join("bind-target"));
     fs::create_dir(&source).unwrap();
@@ -380,7 +382,7 @@ fn read_only_bind_refuses_writes_and_a_mount_is_switched_between_the_two() {
 #[test]
 #[ignore = "needs root and a pool with project quota"]
 fn unmounting_what_is_not_mounted_or_not_there_succeeds() {
-    use local_path_csi::mount;
+    use app::mount;
     let pool = test_pool();
     // The kubelet repeats NodeUnpublishVolume until it succeeds: a path that was unmounted
     // and removed by an earlier call must not be an error. Here and not among the unit tests:
