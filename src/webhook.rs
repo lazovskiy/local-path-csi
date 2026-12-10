@@ -29,6 +29,7 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::ResourceExt;
 use kube::api::{Api, Patch, PatchParams, PostParams};
+use kube::core::admission;
 use serde_json::json;
 
 use crate::{api, controller, store, tls};
@@ -236,27 +237,13 @@ pub async fn admission_for<S: store::Inventory + store::Cluster + store::Operati
     Ok(Admission { affinity, migration: Some(uid) })
 }
 
-/// The part of an `admission.k8s.io/v1` AdmissionReview the webhook reads.
-#[derive(serde::Deserialize)]
-struct Review {
-    request: Asked,
-}
-
-#[derive(serde::Deserialize)]
-struct Asked {
-    uid: String,
-    #[serde(default)]
-    namespace: String,
-    #[serde(default)]
-    name: String,
-    object: Option<Pod>,
-}
-
 /// Why a request to the webhook got no review for an answer.
 #[derive(Debug, thiserror::Error)]
 pub enum ReviewError {
     #[error("not an admission review: {0}")]
     NotAReview(#[source] serde_json::Error),
+    #[error("an admission review with no request in it")]
+    NoRequest,
     #[error(transparent)]
     Answer(#[from] serde_json::Error),
 }
@@ -267,8 +254,9 @@ pub async fn review<S: store::Inventory + store::Cluster + store::Operations>(
     body: &[u8],
     agent_timeout_seconds: u64,
 ) -> Result<Vec<u8>, ReviewError> {
-    let Review { request } = serde_json::from_slice(body).map_err(ReviewError::NotAReview)?;
-    let (namespace, name) = (&request.namespace, &request.name);
+    let review: admission::AdmissionReview<Pod> = serde_json::from_slice(body).map_err(ReviewError::NotAReview)?;
+    let request: admission::AdmissionRequest<Pod> = review.try_into().map_err(|_| ReviewError::NoRequest)?;
+    let (namespace, name) = (request.namespace.as_deref().unwrap_or_default(), &request.name);
     let mut response = json!({"uid": request.uid, "allowed": true});
     if let Some(pod) = &request.object {
         match admission_for(store, namespace, pod, agent_timeout_seconds).await {
@@ -290,7 +278,8 @@ pub async fn review<S: store::Inventory + store::Cluster + store::Operations>(
                 }
                 let patch = serde_json::to_vec(&patch)?;
                 response["patchType"] = json!("JSONPatch");
-                // Bytes travel base64-encoded.
+                // Bytes travel base64-encoded. `admission::AdmissionResponse` writes them as an
+                // array of numbers, so the answer is not built from it.
                 response["patch"] = json!(ByteString(patch));
                 if migration.is_some() {
                     tracing::info!(%namespace, pod = %name, "the pod is bound to the node a migration takes its volumes to");
