@@ -167,7 +167,7 @@ async fn restore(client: &kube::Client, events: &Events, volume: &LocalPathVolum
                     );
                     events.volume(volume, &Notice::normal("PersistentVolumeRestored", &note)).await;
                 }
-                Err(kube::Error::Api(response)) if response.code == 409 => {}
+                Err(kube::Error::Api(status)) if status.is_already_exists() => {}
                 Err(e) => return Err(e),
             }
         }

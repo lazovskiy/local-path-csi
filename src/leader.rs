@@ -118,7 +118,7 @@ impl Elector {
         };
         let current = match self.api.get(&name).await {
             Ok(lease) => lease,
-            Err(kube::Error::Api(status)) if status.code == 404 => {
+            Err(kube::Error::Api(status)) if status.is_not_found() => {
                 return match self.api.create(&PostParams::default(), &self.lease(None, desired.clone())).await {
                     Ok(_) => {
                         self.observe_own(desired);

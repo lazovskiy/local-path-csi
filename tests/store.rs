@@ -315,7 +315,10 @@ async fn refusal_of_the_api_server_keeps_its_code() {
     server.forbidden.store(true, Ordering::SeqCst);
     let spec = volume("pv-1", "1", 1).spec;
     let refusal = store.create_volume("pv-1", spec).await.unwrap_err();
-    assert!(matches!(&refusal, StoreError::Refused { code: 403, reason, .. } if reason == "Forbidden"), "{refusal:?}");
+    assert!(
+        matches!(&refusal, StoreError::Refused { code: StatusCode::FORBIDDEN, reason, .. } if reason == "Forbidden"),
+        "{refusal:?}"
+    );
     assert!(store.volume("pv-1").await.unwrap().is_none());
 
     // A server that cannot be reached is no refusal.

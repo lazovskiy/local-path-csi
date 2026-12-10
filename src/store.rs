@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, TryStreamExt};
+use http::StatusCode;
 use k8s_openapi::api::core::v1::{PersistentVolume, VolumeNodeAffinity};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kube::Resource;
@@ -28,8 +29,8 @@ use crate::sightings::Sightings;
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     /// The API server answered, and with a refusal: `code` is the HTTP status of the answer.
-    #[error("{reason} ({code}): {message}")]
-    Refused { code: u16, reason: String, message: String },
+    #[error("{reason} ({}): {message}", .code.as_u16())]
+    Refused { code: StatusCode, reason: String, message: String },
     /// The API server could not be asked, or its answer could not be read.
     #[error(transparent)]
     Client(kube::Error),
@@ -47,9 +48,11 @@ pub enum StoreError {
 impl From<kube::Error> for StoreError {
     fn from(error: kube::Error) -> Self {
         match error {
-            kube::Error::Api(status) => {
-                Self::Refused { code: status.code, reason: status.reason.clone(), message: status.message.clone() }
-            }
+            kube::Error::Api(status) => match StatusCode::from_u16(status.code) {
+                Ok(code) => Self::Refused { code, reason: status.reason.clone(), message: status.message.clone() },
+                // Not an HTTP status: an answer that cannot be read.
+                Err(_) => Self::Client(kube::Error::Api(status)),
+            },
             other => Self::Client(other),
         }
     }
@@ -480,7 +483,7 @@ enum Part {
 }
 
 fn not_found(error: &kube::Error) -> bool {
-    matches!(error, kube::Error::Api(response) if response.code == 404)
+    matches!(error, kube::Error::Api(status) if status.is_not_found())
 }
 
 /// Adds to a merge patch the condition that the volume is still as `volume` was read: the
@@ -513,7 +516,7 @@ impl KubeStore {
         };
         match written {
             Ok(written) => self.shown(&written, Write::Change).await.map(|()| true),
-            Err(kube::Error::Api(response)) if response.code == 409 || response.code == 404 => {
+            Err(kube::Error::Api(status)) if status.is_conflict() || status.is_not_found() => {
                 // The caller reads the volume again and decides anew: it must not read the one it
                 // has just lost with. When the watch is slow it does, and loses once more.
                 let read = volume.metadata.resource_version.as_deref();
@@ -556,7 +559,7 @@ impl Operations for KubeStore {
         let api = Api::<LocalCSIAgentOperation>::all(self.client.clone());
         match api.create(&PostParams::default(), operation).await {
             Ok(_) => {}
-            Err(kube::Error::Api(response)) if response.code == 409 => {}
+            Err(kube::Error::Api(status)) if status.is_already_exists() => {}
             Err(e) => return Err(e.into()),
         }
         let deadline = Instant::now() + self.shown_within;
@@ -710,7 +713,7 @@ impl Migrations for KubeStore {
         written.status = Some(status.clone());
         let written = match api.replace_status(name, &PostParams::default(), &written).await {
             Ok(written) => written,
-            Err(kube::Error::Api(response)) if response.code == 409 || response.code == 404 => return Ok(false),
+            Err(kube::Error::Api(status)) if status.is_conflict() || status.is_not_found() => return Ok(false),
             Err(e) => return Err(e.into()),
         };
         let reference = ObjectRef::new(name).within(namespace);
@@ -743,9 +746,11 @@ impl Migrations for KubeStore {
         match pods.evict(pod, &params).await {
             Ok(_) => Ok(Eviction::Evicted),
             Err(e) if not_found(&e) => Ok(Eviction::Evicted),
-            // 429: a PodDisruptionBudget does not allow it now; 500 with several budgets.
-            Err(kube::Error::Api(response)) if response.code == 429 || response.code == 500 => {
-                Ok(Eviction::Refused(response.message.clone()))
+            // A PodDisruptionBudget does not allow it now; with several budgets, an internal error.
+            Err(kube::Error::Api(status))
+                if status.code == StatusCode::TOO_MANY_REQUESTS || status.code == StatusCode::INTERNAL_SERVER_ERROR =>
+            {
+                Ok(Eviction::Refused(status.message.clone()))
             }
             Err(e) => Err(e.into()),
         }
@@ -784,8 +789,8 @@ impl Migrations for KubeStore {
         let patch = json!({"spec": {"nodeAffinity": affinity}});
         match self.patch_persistent_volume(volume, patch).await {
             Ok(()) => Ok(true),
-            // 422: the field is immutable.
-            Err(StoreError::Refused { code: 422, .. }) => Ok(false),
+            // The field is immutable.
+            Err(StoreError::Refused { code: StatusCode::UNPROCESSABLE_ENTITY, .. }) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -808,14 +813,14 @@ impl Migrations for KubeStore {
         match api.delete(name, &params).await {
             Ok(_) => Ok(()),
             // Gone, or another object of the name: the one read is deleted either way.
-            Err(kube::Error::Api(response)) if response.code == 404 || response.code == 409 => Ok(()),
+            Err(kube::Error::Api(status)) if status.is_not_found() || status.is_conflict() => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
 
     async fn drop_persistent_volume_finalizers(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
         match self.patch_persistent_volume(volume, json!({"metadata": {"finalizers": null}})).await {
-            Err(StoreError::Refused { code: 404 | 409, .. }) => Ok(()),
+            Err(StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. }) => Ok(()),
             other => other,
         }
     }
@@ -824,7 +829,7 @@ impl Migrations for KubeStore {
         let api: Api<PersistentVolume> = Api::all(self.client.clone());
         match api.create(&PostParams::default(), volume).await {
             Ok(_) => Ok(()),
-            Err(kube::Error::Api(response)) if response.code == 409 => Ok(()),
+            Err(kube::Error::Api(status)) if status.is_already_exists() => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -924,7 +929,7 @@ pub mod memory {
     };
 
     /// A refusal as the API server words one.
-    fn refusal(code: u16, reason: &str, message: String) -> StoreError {
+    fn refusal(code: StatusCode, reason: &str, message: String) -> StoreError {
         StoreError::Refused { code, reason: reason.to_string(), message }
     }
 
@@ -1035,9 +1040,9 @@ pub mod memory {
             name: &str,
             change: impl FnOnce(&mut LocalPathVolume),
         ) -> Result<(), StoreError> {
-            let volume = volumes
-                .get_mut(name)
-                .ok_or_else(|| refusal(404, "NotFound", format!("localpathvolumes {name:?} not found")))?;
+            let volume = volumes.get_mut(name).ok_or_else(|| {
+                refusal(StatusCode::NOT_FOUND, "NotFound", format!("localpathvolumes {name:?} not found"))
+            })?;
             let spec = volume.spec.clone();
             change(volume);
             if volume.spec != spec {
@@ -1156,7 +1161,11 @@ pub mod memory {
             let mut volumes = self.volumes.lock().unwrap();
             // As the API server does: 409 AlreadyExists, and the volume stays as it was.
             if volumes.contains_key(name) {
-                return Err(refusal(409, "AlreadyExists", format!("localpathvolumes {name:?} already exists")));
+                return Err(refusal(
+                    StatusCode::CONFLICT,
+                    "AlreadyExists",
+                    format!("localpathvolumes {name:?} already exists"),
+                ));
             }
             let mut volume = LocalPathVolume::new(name, spec);
             volume.metadata.finalizers = Some(vec![crate::finalizer().to_string()]);
@@ -1342,10 +1351,10 @@ pub mod memory {
             let name = volume.metadata.name.clone().unwrap_or_default();
             let mut volumes = self.persistent_volumes.lock().unwrap();
             let Some(current) = volumes.get_mut(&name) else {
-                return Err(StoreError::Refused { code: 404, reason: "NotFound".into(), message: name });
+                return Err(refusal(StatusCode::NOT_FOUND, "NotFound", name));
             };
             if current.metadata.uid != volume.metadata.uid {
-                return Err(StoreError::Refused { code: 409, reason: "Conflict".into(), message: name });
+                return Err(refusal(StatusCode::CONFLICT, "Conflict", name));
             }
             change(current);
             let gone = current.metadata.deletion_timestamp.is_some()
@@ -1470,7 +1479,7 @@ pub mod memory {
                 current.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(epoch));
             });
             match result {
-                Err(StoreError::Refused { code: 404 | 409, .. }) => Ok(()),
+                Err(StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. }) => Ok(()),
                 other => other,
             }
         }
@@ -1478,7 +1487,7 @@ pub mod memory {
         async fn drop_persistent_volume_finalizers(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
             round_trip().await;
             match self.change_persistent_volume(volume, "release", |current| current.metadata.finalizers = None) {
-                Err(StoreError::Refused { code: 404 | 409, .. }) => Ok(()),
+                Err(StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. }) => Ok(()),
                 other => other,
             }
         }

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::StatusCode;
 use tonic::{Request, Response, Status};
 
 use crate::csi::controller_server::Controller;
@@ -140,14 +141,16 @@ impl From<StoreError> for Status {
         match error {
             // Another writer was first, or the object is there already or gone: the call is
             // to be repeated, and reads anew.
-            StoreError::Refused { code: 404 | 409, .. } => Status::aborted(text),
+            StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. } => Status::aborted(text),
             // No repeat helps until the rights of the service account are put right.
-            StoreError::Refused { code: 401 | 403, .. } => Status::permission_denied(text),
+            StoreError::Refused { code: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, .. } => {
+                Status::permission_denied(text)
+            }
             // The API server does not take what the driver wrote, or the driver wrote by a
             // volume that never came from the API server: a fault of the driver.
-            StoreError::Refused { code: 400 | 422, .. } | StoreError::Unversioned { .. } | StoreError::Unnamed => {
-                Status::internal(text)
-            }
+            StoreError::Refused { code: StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, .. }
+            | StoreError::Unversioned { .. }
+            | StoreError::Unnamed => Status::internal(text),
             // An API server that is busy or failing, a network that is, a watch that is behind:
             // the next attempt may get through.
             StoreError::Refused { .. } | StoreError::Client(_) | StoreError::NotShown { .. } => {
@@ -1511,24 +1514,30 @@ mod tests {
 
     #[test]
     fn failure_of_the_store_is_answered_by_what_the_sidecar_is_to_do_about_it() {
-        let refused = |code: u16| {
+        let refused = |code: StatusCode| {
             let message = "leases is forbidden".to_string();
             Status::from(StoreError::Refused { code, reason: "Reason".into(), message })
         };
         // Another writer was first, the object is there already, or it is gone: repeat and read anew.
-        assert_eq!(refused(409).code(), Code::Aborted);
-        assert_eq!(refused(404).code(), Code::Aborted);
+        assert_eq!(refused(StatusCode::CONFLICT).code(), Code::Aborted);
+        assert_eq!(refused(StatusCode::NOT_FOUND).code(), Code::Aborted);
         // The rights of the service account: no repeat helps.
-        assert_eq!(refused(403).code(), Code::PermissionDenied);
-        assert_eq!(refused(401).code(), Code::PermissionDenied);
+        assert_eq!(refused(StatusCode::FORBIDDEN).code(), Code::PermissionDenied);
+        assert_eq!(refused(StatusCode::UNAUTHORIZED).code(), Code::PermissionDenied);
         // What the driver wrote is not valid.
-        assert_eq!(refused(422).code(), Code::Internal);
-        assert_eq!(refused(400).code(), Code::Internal);
+        assert_eq!(refused(StatusCode::UNPROCESSABLE_ENTITY).code(), Code::Internal);
+        assert_eq!(refused(StatusCode::BAD_REQUEST).code(), Code::Internal);
         // A server that is busy or failing.
-        for code in [429, 500, 503, 504] {
+        for code in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
             assert_eq!(refused(code).code(), Code::Unavailable, "{code}");
         }
-        assert!(refused(403).message().contains("leases is forbidden"), "{}", refused(403).message());
+        let forbidden = refused(StatusCode::FORBIDDEN);
+        assert!(forbidden.message().contains("leases is forbidden"), "{}", forbidden.message());
 
         let behind = StoreError::NotShown { volume: "pv-1".into(), waited: Duration::from_secs(5) };
         assert_eq!(Status::from(behind).code(), Code::Unavailable);
