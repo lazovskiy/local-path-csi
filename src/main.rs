@@ -126,7 +126,7 @@ async fn serve_webhook(
         let certificate = webhook::certificate(&client, &registration).await?;
         let tls = certificate.server_config()?;
         tokio::spawn(webhook::keep_trusted(client, registration, certificate.authority));
-        webhook::serve(address, tls, store, agent_timeout.as_secs()).await?;
+        webhook::Webhook::new(store).with_agent_timeout(agent_timeout).serve(address, tls).await?;
         Ok::<(), tls::Error>(())
     };
     if let Err(e) = started.await {

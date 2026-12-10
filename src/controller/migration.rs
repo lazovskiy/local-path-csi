@@ -1537,7 +1537,7 @@ mod tests {
         service.migrate_once(NOW).await;
         let mut new = pod("app-1", "", &["data"], Some("ReplicaSet"));
         new.spec.as_mut().unwrap().node_name = None;
-        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
         assert_eq!(admission.migration.as_deref(), Some("uid-of-move"));
         let affinity = serde_json::to_value(admission.affinity.unwrap()).unwrap();
         let terms = &affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"];
@@ -1617,7 +1617,7 @@ mod tests {
         service.migrate_once(NOW).await;
         let mut new = pod("app-9", "", &["data"], Some("ReplicaSet"));
         new.spec.as_mut().unwrap().node_name = None;
-        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
         assert_eq!(admission.migration.as_deref(), Some("uid-of-move"));
 
         let (service, store) = pinned().await;
@@ -1725,10 +1725,10 @@ mod tests {
         let mut new = pod("app-9", "", &["data"], Some("ReplicaSet"));
         new.spec.as_mut().unwrap().node_name = None;
         store.operations.lock().unwrap().insert("pv-data-copy".into(), copy("ConfigMap"));
-        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
         assert_eq!((admission.affinity, admission.migration), (None, None), "a chain of another client");
         store.operations.lock().unwrap().insert("pv-data-copy".into(), copy("LocalVolumeMigration"));
-        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
         assert_eq!(admission.migration.as_deref(), Some("uid-x"));
     }
 }

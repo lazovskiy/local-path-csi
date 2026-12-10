@@ -173,70 +173,6 @@ pub struct Admission {
     pub migration: Option<String>,
 }
 
-/// The affinity to give a pod created in `namespace`, or `None` to leave it as it is.
-pub async fn affinity_for<S: store::Inventory + store::Cluster + store::Operations>(
-    store: &S,
-    namespace: &str,
-    pod: &Pod,
-    agent_timeout_seconds: u64,
-) -> Result<Option<Affinity>, store::StoreError> {
-    Ok(admission_for(store, namespace, pod, agent_timeout_seconds).await?.affinity)
-}
-
-/// What to do to a pod created in `namespace`. A volume being migrated binds the pod to the
-/// target of the migration: on any other node the pod would not get the volume. Any other
-/// `Floating` volume draws it to its data.
-pub async fn admission_for<S: store::Inventory + store::Cluster + store::Operations>(
-    store: &S,
-    namespace: &str,
-    pod: &Pod,
-    agent_timeout_seconds: u64,
-) -> Result<Admission, store::StoreError> {
-    let spec = pod.spec.as_ref();
-    // A pod that names its node is not placed by the scheduler.
-    if spec.is_none_or(|spec| spec.node_name.as_ref().is_some_and(|node| !node.is_empty())) {
-        return Ok(Admission::default());
-    }
-    let mut volumes_of_pod = Vec::new();
-    for claim in claims(pod) {
-        let Some(name) = store.claim_volume(namespace, claim).await? else { continue };
-        if let Some(volume) = store.volume(&name).await? {
-            volumes_of_pod.push(volume);
-        }
-    }
-    if volumes_of_pod.is_empty() {
-        return Ok(Admission::default());
-    }
-    let operations = store.operations().await?;
-    // Bound for a LocalVolumeMigration only: when one is called back, it evicts the pods it
-    // bound. A pod of a `Pinned` volume waits until the PersistentVolume names the target too.
-    let migrated: Vec<(String, String)> = volumes_of_pod
-        .iter()
-        .filter_map(|volume| volume.migration(operations.iter()))
-        .filter(|op| op.of_a_migration())
-        .map(|op| (op.spec.node.clone(), op.spec.client_ref.uid.clone()))
-        .collect();
-    let floating: Vec<&api::LocalPathVolume> = volumes_of_pod
-        .iter()
-        .filter(|v| v.spec.mobility == api::Mobility::Floating && v.migration(operations.iter()).is_none())
-        .collect();
-    let original = spec.and_then(|spec| spec.affinity.as_ref());
-    let mut affinity = None;
-    if !floating.is_empty() {
-        let (nodes, volumes) = (store.nodes().await?, store.volumes().await?);
-        let now = crate::unix_now();
-        let advise =
-            |volume: &&api::LocalPathVolume| advice(volume, &nodes, &volumes, &operations, now, agent_timeout_seconds);
-        let advice: Vec<Advice> = floating.iter().filter_map(advise).collect();
-        affinity = with_advice(original, &advice);
-    }
-    // The volumes of a pod move together: one migration, one target.
-    let Some((target, uid)) = migrated.into_iter().next() else { return Ok(Admission { affinity, migration: None }) };
-    let pinned = with_target(affinity.as_ref().or(original), &target);
-    let affinity = (Some(&pinned) != original).then_some(pinned);
-    Ok(Admission { affinity, migration: Some(uid) })
-}
-
 /// Why a request to the webhook got no review for an answer.
 #[derive(Debug, thiserror::Error)]
 pub enum ReviewError {
@@ -248,88 +184,149 @@ pub enum ReviewError {
     Answer(#[from] serde_json::Error),
 }
 
-/// Answers an admission review of a pod. Whatever goes wrong, the pod is let through unchanged.
-pub async fn review<S: store::Inventory + store::Cluster + store::Operations>(
-    store: &S,
-    body: &[u8],
-    agent_timeout_seconds: u64,
-) -> Result<Vec<u8>, ReviewError> {
-    let review: admission::AdmissionReview<Pod> = serde_json::from_slice(body).map_err(ReviewError::NotAReview)?;
-    let request: admission::AdmissionRequest<Pod> = review.try_into().map_err(|_| ReviewError::NoRequest)?;
-    let (namespace, name) = (request.namespace.as_deref().unwrap_or_default(), &request.name);
-    let mut response = json!({"uid": request.uid, "allowed": true});
-    if let Some(pod) = &request.object {
-        match admission_for(store, namespace, pod, agent_timeout_seconds).await {
-            Ok(Admission { affinity: None, migration: None }) => {}
-            Ok(Admission { affinity, migration }) => {
-                // `add` replaces a member that exists.
-                let mut patch = Vec::new();
-                if let Some(affinity) = affinity {
-                    patch.push(json!({"op": "add", "path": "/spec/affinity", "value": affinity}));
-                }
-                if let Some(uid) = &migration {
-                    let key = crate::migration_annotation();
-                    if pod.metadata.annotations.is_none() {
-                        patch.push(json!({"op": "add", "path": "/metadata/annotations", "value": {key: uid}}));
-                    } else {
-                        let path = format!("/metadata/annotations/{}", key.replace('~', "~0").replace('/', "~1"));
-                        patch.push(json!({"op": "add", "path": path, "value": uid}));
-                    }
-                }
-                let patch = serde_json::to_vec(&patch)?;
-                response["patchType"] = json!("JSONPatch");
-                // Bytes travel base64-encoded. `admission::AdmissionResponse` writes them as an
-                // array of numbers, so the answer is not built from it.
-                response["patch"] = json!(ByteString(patch));
-                if migration.is_some() {
-                    tracing::info!(%namespace, pod = %name, "the pod is bound to the node a migration takes its volumes to");
-                } else {
-                    tracing::info!(%namespace, pod = %name, "the pod is steered to the data of its volumes");
-                }
-            }
-            Err(e) => tracing::warn!(%namespace, pod = %name, error = %e, "the pod is let through as it is"),
-        }
-    }
-    let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response});
-    Ok(serde_json::to_vec(&review)?)
-}
-
 /// Admission reviews are small; a pod with everything in it stays far below this.
 const BODY_LIMIT: usize = 8 << 20;
 
-async fn mutate<S: store::Inventory + store::Cluster + store::Operations>(
-    State((store, agent_timeout_seconds)): State<(Arc<S>, u64)>,
-    body: Bytes,
-) -> Response {
-    match review(store.as_ref(), &body, agent_timeout_seconds).await {
-        Ok(answer) => ([(header::CONTENT_TYPE, "application/json")], answer).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
+/// The webhook of new pods: steers a pod to the data of its volumes.
+pub struct Webhook<S> {
+    store: Arc<S>,
+    /// A node whose agent has not reported for this long is one a volume cannot move to.
+    agent_timeout: Duration,
+}
+
+impl<S: store::Inventory + store::Cluster + store::Operations> Webhook<S> {
+    pub fn new(store: Arc<S>) -> Self {
+        Self { store, agent_timeout: controller::DEFAULT_AGENT_TIMEOUT }
     }
-}
 
-/// `POST /mutate`, the admission reviews of new pods.
-pub fn router<S: store::Inventory + store::Cluster + store::Operations + Send + Sync + 'static>(
-    store: Arc<S>,
-    agent_timeout_seconds: u64,
-) -> Router {
-    Router::new()
-        .route("/mutate", post(mutate::<S>))
-        .fallback(crate::http::not_found)
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state((store, agent_timeout_seconds))
-}
+    pub fn with_agent_timeout(mut self, agent_timeout: Duration) -> Self {
+        self.agent_timeout = agent_timeout;
+        self
+    }
 
-/// Serves the webhook over TLS until the process is stopped.
-pub async fn serve<S: store::Inventory + store::Cluster + store::Operations + Send + Sync + 'static>(
-    address: SocketAddr,
-    tls: Arc<rustls::ServerConfig>,
-    store: Arc<S>,
-    agent_timeout_seconds: u64,
-) -> std::io::Result<()> {
-    tracing::info!(%address, "serving the pod webhook");
-    let tls = RustlsAcceptor::new(RustlsConfig::from_config(tls)).handshake_timeout(Duration::from_secs(10));
-    let server = crate::http::server(axum_server::bind(address).acceptor(tls));
-    server.serve(router(store, agent_timeout_seconds).into_make_service()).await
+    /// The affinity to give a pod created in `namespace`, or `None` to leave it as it is.
+    pub async fn affinity(&self, namespace: &str, pod: &Pod) -> Result<Option<Affinity>, store::StoreError> {
+        Ok(self.admission(namespace, pod).await?.affinity)
+    }
+
+    /// What to do to a pod created in `namespace`. A volume being migrated binds the pod to the
+    /// target of the migration: on any other node the pod would not get the volume. Any other
+    /// `Floating` volume draws it to its data.
+    pub async fn admission(&self, namespace: &str, pod: &Pod) -> Result<Admission, store::StoreError> {
+        let store = self.store.as_ref();
+        let spec = pod.spec.as_ref();
+        // A pod that names its node is not placed by the scheduler.
+        if spec.is_none_or(|spec| spec.node_name.as_ref().is_some_and(|node| !node.is_empty())) {
+            return Ok(Admission::default());
+        }
+        let mut volumes_of_pod = Vec::new();
+        for claim in claims(pod) {
+            let Some(name) = store.claim_volume(namespace, claim).await? else { continue };
+            if let Some(volume) = store.volume(&name).await? {
+                volumes_of_pod.push(volume);
+            }
+        }
+        if volumes_of_pod.is_empty() {
+            return Ok(Admission::default());
+        }
+        let operations = store.operations().await?;
+        // Bound for a LocalVolumeMigration only: when one is called back, it evicts the pods it
+        // bound. A pod of a `Pinned` volume waits until the PersistentVolume names the target too.
+        let migrated: Vec<(String, String)> = volumes_of_pod
+            .iter()
+            .filter_map(|volume| volume.migration(operations.iter()))
+            .filter(|op| op.of_a_migration())
+            .map(|op| (op.spec.node.clone(), op.spec.client_ref.uid.clone()))
+            .collect();
+        let floating: Vec<&api::LocalPathVolume> = volumes_of_pod
+            .iter()
+            .filter(|v| v.spec.mobility == api::Mobility::Floating && v.migration(operations.iter()).is_none())
+            .collect();
+        let original = spec.and_then(|spec| spec.affinity.as_ref());
+        let mut affinity = None;
+        if !floating.is_empty() {
+            let (nodes, volumes) = (store.nodes().await?, store.volumes().await?);
+            let now = crate::unix_now();
+            let advise = |volume: &&api::LocalPathVolume| {
+                advice(volume, &nodes, &volumes, &operations, now, self.agent_timeout.as_secs())
+            };
+            let advice: Vec<Advice> = floating.iter().filter_map(advise).collect();
+            affinity = with_advice(original, &advice);
+        }
+        // The volumes of a pod move together: one migration, one target.
+        let Some((target, uid)) = migrated.into_iter().next() else {
+            return Ok(Admission { affinity, migration: None });
+        };
+        let pinned = with_target(affinity.as_ref().or(original), &target);
+        let affinity = (Some(&pinned) != original).then_some(pinned);
+        Ok(Admission { affinity, migration: Some(uid) })
+    }
+
+    /// Answers an admission review of a pod. Whatever goes wrong, the pod is let through unchanged.
+    pub async fn review(&self, body: &[u8]) -> Result<Vec<u8>, ReviewError> {
+        let review: admission::AdmissionReview<Pod> = serde_json::from_slice(body).map_err(ReviewError::NotAReview)?;
+        let request: admission::AdmissionRequest<Pod> = review.try_into().map_err(|_| ReviewError::NoRequest)?;
+        let (namespace, name) = (request.namespace.as_deref().unwrap_or_default(), &request.name);
+        let mut response = json!({"uid": request.uid, "allowed": true});
+        if let Some(pod) = &request.object {
+            match self.admission(namespace, pod).await {
+                Ok(Admission { affinity: None, migration: None }) => {}
+                Ok(Admission { affinity, migration }) => {
+                    // `add` replaces a member that exists.
+                    let mut patch = Vec::new();
+                    if let Some(affinity) = affinity {
+                        patch.push(json!({"op": "add", "path": "/spec/affinity", "value": affinity}));
+                    }
+                    if let Some(uid) = &migration {
+                        let key = crate::migration_annotation();
+                        if pod.metadata.annotations.is_none() {
+                            patch.push(json!({"op": "add", "path": "/metadata/annotations", "value": {key: uid}}));
+                        } else {
+                            let path = format!("/metadata/annotations/{}", key.replace('~', "~0").replace('/', "~1"));
+                            patch.push(json!({"op": "add", "path": path, "value": uid}));
+                        }
+                    }
+                    let patch = serde_json::to_vec(&patch)?;
+                    response["patchType"] = json!("JSONPatch");
+                    // Bytes travel base64-encoded. `admission::AdmissionResponse` writes them as an
+                    // array of numbers, so the answer is not built from it.
+                    response["patch"] = json!(ByteString(patch));
+                    if migration.is_some() {
+                        tracing::info!(%namespace, pod = %name, "the pod is bound to the node a migration takes its volumes to");
+                    } else {
+                        tracing::info!(%namespace, pod = %name, "the pod is steered to the data of its volumes");
+                    }
+                }
+                Err(e) => tracing::warn!(%namespace, pod = %name, error = %e, "the pod is let through as it is"),
+            }
+        }
+        let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response});
+        Ok(serde_json::to_vec(&review)?)
+    }
+
+    async fn mutate(State(webhook): State<Arc<Self>>, body: Bytes) -> Response {
+        match webhook.review(&body).await {
+            Ok(answer) => ([(header::CONTENT_TYPE, "application/json")], answer).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
+        }
+    }
+
+    /// `POST /mutate`, the admission reviews of new pods.
+    pub fn router(self) -> Router {
+        Router::new()
+            .route("/mutate", post(Self::mutate))
+            .fallback(crate::http::not_found)
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
+            .with_state(Arc::new(self))
+    }
+
+    /// Serves the webhook over TLS until the process is stopped.
+    pub async fn serve(self, address: SocketAddr, tls: Arc<rustls::ServerConfig>) -> std::io::Result<()> {
+        tracing::info!(%address, "serving the pod webhook");
+        let tls = RustlsAcceptor::new(RustlsConfig::from_config(tls)).handshake_timeout(Duration::from_secs(10));
+        let server = crate::http::server(axum_server::bind(address).acceptor(tls));
+        server.serve(self.router().into_make_service()).await
+    }
 }
 
 /// Where the certificate of the webhook lives and who has to trust it.
@@ -455,7 +452,7 @@ mod tests {
     }
 
     /// Nodes a, b and c with 100 GiB pools; `volumes` are in the store, claims named like them.
-    fn cluster(volumes: &[api::LocalPathVolume]) -> memory::MemoryStore {
+    fn cluster(volumes: &[api::LocalPathVolume]) -> Arc<memory::MemoryStore> {
         let store = memory::MemoryStore::default();
         for node in ["a", "b", "c"] {
             store.add_pool(node, "default", 100 * GIB);
@@ -465,7 +462,12 @@ mod tests {
             store.bound.lock().unwrap().insert(("apps".into(), name.clone()), name.clone());
             store.volumes.lock().unwrap().insert(name, volume.clone());
         }
-        store
+        Arc::new(store)
+    }
+
+    /// The webhook over `store`; an agent that has not reported for two minutes is gone.
+    fn webhook(store: &Arc<memory::MemoryStore>) -> Webhook<memory::MemoryStore> {
+        Webhook::new(store.clone()).with_agent_timeout(Duration::from_secs(120))
     }
 
     fn pod(claims: &[&str]) -> Pod {
@@ -490,7 +492,7 @@ mod tests {
     #[tokio::test]
     async fn pod_is_drawn_to_the_node_that_holds_its_floating_volume() {
         let store = cluster(&[volume("data", api::Mobility::Floating, "b", GIB)]);
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [prefer("b")]}})
@@ -505,7 +507,7 @@ mod tests {
             volume("other", api::Mobility::Pinned, "b", 70 * GIB),
         ]);
         store.age_report("c", Some(600));
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {
@@ -522,7 +524,7 @@ mod tests {
             volume("data", api::Mobility::Floating, "a", 80 * GIB),
             volume("other", api::Mobility::Pinned, "a", 80 * GIB),
         ]);
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [prefer("a")]}})
@@ -535,7 +537,7 @@ mod tests {
         let mut moving = volume("data", api::Mobility::Floating, "a", 60 * GIB);
         moving.spec.node = "b".into();
         let store = cluster(&[moving]);
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [prefer("a")]}})
@@ -550,16 +552,16 @@ mod tests {
         ]);
         // No volumes, a pinned volume, a claim that is not bound, a claim of another driver.
         for claims in [&[][..], &["pinned"], &["unbound"]] {
-            assert_eq!(affinity_for(&store, "apps", &pod(claims), 120).await.unwrap(), None, "{claims:?}");
+            assert_eq!(webhook(&store).affinity("apps", &pod(claims)).await.unwrap(), None, "{claims:?}");
         }
         store.bound.lock().unwrap().insert(("apps".into(), "foreign".into()), "pv-of-another-driver".into());
-        assert_eq!(affinity_for(&store, "apps", &pod(&["foreign"]), 120).await.unwrap(), None);
+        assert_eq!(webhook(&store).affinity("apps", &pod(&["foreign"])).await.unwrap(), None);
         // The same claim name in another namespace is another claim.
-        assert_eq!(affinity_for(&store, "other", &pod(&["data"]), 120).await.unwrap(), None);
+        assert_eq!(webhook(&store).affinity("other", &pod(&["data"])).await.unwrap(), None);
         // A pod that names its node is not scheduled at all.
         let mut placed = pod(&["data"]);
         placed.spec.as_mut().unwrap().node_name = Some("c".into());
-        assert_eq!(affinity_for(&store, "apps", &placed, 120).await.unwrap(), None);
+        assert_eq!(webhook(&store).affinity("apps", &placed).await.unwrap(), None);
     }
 
     #[test]
@@ -627,7 +629,7 @@ mod tests {
         };
         let answer = |body: Vec<u8>| -> serde_json::Value { serde_json::from_slice(&body).unwrap() };
 
-        let steered = answer(review(&store, &ask(&pod(&["data"])), 120).await.unwrap());
+        let steered = answer(webhook(&store).review(&ask(&pod(&["data"]))).await.unwrap());
         let response = &steered["response"];
         assert_eq!(response["uid"], "705ab4f5-6393-11e8-b7cc-42010a800002");
         assert_eq!(response["allowed"], true);
@@ -637,10 +639,10 @@ mod tests {
         let expected = json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [prefer("b")]}});
         assert_eq!(patch, json!([{"op": "add", "path": "/spec/affinity", "value": expected}]));
 
-        let untouched = answer(review(&store, &ask(&pod(&[])), 120).await.unwrap());
+        let untouched = answer(webhook(&store).review(&ask(&pod(&[]))).await.unwrap());
         assert_eq!(untouched["response"]["allowed"], true);
         assert!(untouched["response"].get("patch").is_none(), "{untouched}");
-        assert!(review(&store, b"not a review", 120).await.is_err());
+        assert!(webhook(&store).review(b"not a review").await.is_err());
     }
 
     #[test]
@@ -666,7 +668,7 @@ mod tests {
         let copy =
             |name: &str, volume: &str| testing::operation(name, api::OperationType::Copy, "b", "m-1", volume, 1, "c");
         store.operations.lock().unwrap().insert("big-copy".into(), copy("big-copy", "big"));
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {
@@ -677,7 +679,7 @@ mod tests {
 
         store.operations.lock().unwrap().clear();
         store.operations.lock().unwrap().insert("data-copy".into(), copy("data-copy", "data"));
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {
