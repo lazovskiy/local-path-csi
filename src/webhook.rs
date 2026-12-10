@@ -356,6 +356,10 @@ pub struct Registration {
     pub configuration: String,
 }
 
+const KEY_AUTHORITY: &str = "ca.crt";
+const KEY_CERTIFICATE: &str = "tls.crt";
+const KEY_KEY: &str = "tls.key";
+
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The certificate of the webhook: the one in the Secret, made and stored when there is none.
@@ -374,9 +378,9 @@ pub async fn certificate(client: &kube::Client, registration: &Registration) -> 
         },
         type_: Some("kubernetes.io/tls".into()),
         string_data: Some(BTreeMap::from([
-            ("ca.crt".into(), issued.authority.clone()),
-            ("tls.crt".into(), issued.certificate.clone()),
-            ("tls.key".into(), issued.key.clone()),
+            (KEY_AUTHORITY.into(), issued.authority.clone()),
+            (KEY_CERTIFICATE.into(), issued.certificate.clone()),
+            (KEY_KEY.into(), issued.key.clone()),
         ])),
         ..Secret::default()
     };
@@ -395,7 +399,7 @@ pub async fn certificate(client: &kube::Client, registration: &Registration) -> 
 fn stored(secret: Secret) -> Result<tls::ServerCertificate, Error> {
     let text = |key: &str| String::from_utf8(secret.data.as_ref()?.get(key)?.0.clone()).ok();
     let certificate = || {
-        let (authority, certificate, key) = (text("ca.crt")?, text("tls.crt")?, text("tls.key")?);
+        let (authority, certificate, key) = (text(KEY_AUTHORITY)?, text(KEY_CERTIFICATE)?, text(KEY_KEY)?);
         Some(tls::ServerCertificate { authority, certificate, key })
     };
     certificate()
