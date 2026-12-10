@@ -131,9 +131,9 @@ async fn serve_webhook(
     agent_timeout: Duration,
 ) {
     let started = async {
-        let serving = local_path_csi::webhook::certificate(&client, &registration).await?;
-        let tls = serving.server_config()?;
-        tokio::spawn(local_path_csi::webhook::keep_trusted(client, registration, serving.authority));
+        let certificate = local_path_csi::webhook::certificate(&client, &registration).await?;
+        let tls = certificate.server_config()?;
+        tokio::spawn(local_path_csi::webhook::keep_trusted(client, registration, certificate.authority));
         local_path_csi::webhook::serve(address, tls, store, agent_timeout.as_secs()).await?;
         Ok::<(), local_path_csi::tls::Error>(())
     };

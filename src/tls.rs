@@ -206,14 +206,14 @@ impl ClientCertVerifier for Pinned {
 }
 
 /// A serving certificate with the authority that signed it, all PEM.
-pub struct Serving {
+pub struct ServerCertificate {
     /// What a client has to trust.
     pub authority: String,
     pub certificate: String,
     pub key: String,
 }
 
-impl Serving {
+impl ServerCertificate {
     /// Issues a certificate for `names`. The key of the authority is thrown away: nothing else
     /// can ever be signed by it.
     pub fn generate(names: &[String]) -> Result<Self, Error> {

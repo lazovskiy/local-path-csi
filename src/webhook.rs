@@ -26,13 +26,14 @@ use k8s_openapi::api::core::v1::{
     Affinity, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, Pod, PreferredSchedulingTerm,
     Secret,
 };
+use kube::ResourceExt;
 use kube::api::{Api, Patch, PatchParams, PostParams};
 use serde_json::json;
 
 use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility};
 use crate::controller::room_in_pool;
 use crate::store::{Cluster, Inventory, Operations, StoreError};
-use crate::tls::Serving;
+use crate::tls;
 
 /// What the scheduler is asked for on behalf of one volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,40 +362,40 @@ const KEY_KEY: &str = "tls.key";
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The certificate of the webhook: the one in the Secret, made and stored when there is none.
-pub async fn certificate(client: &kube::Client, registration: &Registration) -> Result<Serving, Error> {
+pub async fn certificate(client: &kube::Client, registration: &Registration) -> Result<tls::ServerCertificate, Error> {
     let secrets: Api<Secret> = Api::namespaced(client.clone(), &registration.namespace);
-    let stored = |secret: Secret| -> Option<Serving> {
-        let data = secret.data?;
-        let text = |key: &str| String::from_utf8(data.get(key)?.0.clone()).ok();
-        Some(Serving { authority: text(KEY_AUTHORITY)?, certificate: text(KEY_CERTIFICATE)?, key: text(KEY_KEY)? })
-    };
-    // Two replicas may start together: the one that loses the race to create reads again.
-    for _ in 0..5 {
-        if let Some(serving) = secrets.get_opt(&registration.secret).await?.and_then(stored) {
-            return Ok(serving);
-        }
-        let service = format!("{}.{}.svc", registration.service, registration.namespace);
-        let serving = Serving::generate(&[service.clone(), format!("{service}.cluster.local")])?;
-        let secret: Secret = serde_json::from_value(json!({
-            "apiVersion": "v1",
-            "kind": "Secret",
-            "metadata": {"name": registration.secret, "namespace": registration.namespace},
-            "type": "kubernetes.io/tls",
-            "stringData": {KEY_AUTHORITY: serving.authority, KEY_CERTIFICATE: serving.certificate, KEY_KEY: serving.key},
-        }))?;
-        match secrets.create(&PostParams::default(), &secret).await {
-            Ok(_) => {
-                tracing::info!(secret = %registration.secret, "made a certificate for the webhook");
-                return Ok(serving);
-            }
-            Err(kube::Error::Api(response)) if response.code == 409 => {
-                // Exists by now, or exists without the keys: the latter is for a person to fix.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    if let Some(secret) = secrets.get_opt(&registration.secret).await? {
+        return stored(secret);
     }
-    Err(format!("Secret {} exists and holds no certificate: delete it", registration.secret).into())
+    let service = format!("{}.{}.svc", registration.service, registration.namespace);
+    let issued = tls::ServerCertificate::generate(&[service.clone(), format!("{service}.cluster.local")])?;
+    let secret: Secret = serde_json::from_value(json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": registration.secret, "namespace": registration.namespace},
+        "type": "kubernetes.io/tls",
+        "stringData": {KEY_AUTHORITY: issued.authority, KEY_CERTIFICATE: issued.certificate, KEY_KEY: issued.key},
+    }))?;
+    match secrets.create(&PostParams::default(), &secret).await {
+        Ok(_) => {
+            tracing::info!(secret = %registration.secret, "made a certificate for the webhook");
+            Ok(issued)
+        }
+        // Another replica made it first: all replicas serve the certificate it made.
+        Err(kube::Error::Api(status)) if status.is_already_exists() => stored(secrets.get(&registration.secret).await?),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The certificate kept in `secret`.
+fn stored(secret: Secret) -> Result<tls::ServerCertificate, Error> {
+    let text = |key: &str| String::from_utf8(secret.data.as_ref()?.get(key)?.0.clone()).ok();
+    let certificate = || {
+        let (authority, certificate, key) = (text(KEY_AUTHORITY)?, text(KEY_CERTIFICATE)?, text(KEY_KEY)?);
+        Some(tls::ServerCertificate { authority, certificate, key })
+    };
+    certificate()
+        .ok_or_else(|| format!("Secret {} exists and holds no certificate: delete it", secret.name_any()).into())
 }
 
 /// Keeps the webhook configuration trusting `authority`, until the process is stopped: an
@@ -649,13 +650,13 @@ mod tests {
     #[test]
     fn webhook_certificate_is_issued_for_the_service_by_an_authority_of_its_own() {
         let names = ["local-path-csi-webhook.local-path-csi.svc".to_string()];
-        let serving = Serving::generate(&names).unwrap();
-        assert!(serving.server_config().is_ok());
-        assert_ne!(serving.authority, serving.certificate);
-        for pem in [&serving.authority, &serving.certificate] {
+        let issued = tls::ServerCertificate::generate(&names).unwrap();
+        assert!(issued.server_config().is_ok());
+        assert_ne!(issued.authority, issued.certificate);
+        for pem in [&issued.authority, &issued.certificate] {
             assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"), "{pem}");
         }
-        assert!(serving.key.contains("PRIVATE KEY"));
+        assert!(issued.key.contains("PRIVATE KEY"));
     }
 
     #[tokio::test]
