@@ -8,7 +8,7 @@
 //! It is an optimisation, never a gate: a pod it has not seen starts all the same, only its
 //! volume may have to travel, and a volume that does not fit is refused when it is attached.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +26,7 @@ use k8s_openapi::api::core::v1::{
     Affinity, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, Pod, PreferredSchedulingTerm,
     Secret,
 };
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::ResourceExt;
 use kube::api::{Api, Patch, PatchParams, PostParams};
 use serde_json::json;
@@ -355,10 +356,6 @@ pub struct Registration {
     pub configuration: String,
 }
 
-const KEY_AUTHORITY: &str = "ca.crt";
-const KEY_CERTIFICATE: &str = "tls.crt";
-const KEY_KEY: &str = "tls.key";
-
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The certificate of the webhook: the one in the Secret, made and stored when there is none.
@@ -369,13 +366,20 @@ pub async fn certificate(client: &kube::Client, registration: &Registration) -> 
     }
     let service = format!("{}.{}.svc", registration.service, registration.namespace);
     let issued = tls::ServerCertificate::generate(&[service.clone(), format!("{service}.cluster.local")])?;
-    let secret: Secret = serde_json::from_value(json!({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {"name": registration.secret, "namespace": registration.namespace},
-        "type": "kubernetes.io/tls",
-        "stringData": {KEY_AUTHORITY: issued.authority, KEY_CERTIFICATE: issued.certificate, KEY_KEY: issued.key},
-    }))?;
+    let secret = Secret {
+        metadata: ObjectMeta {
+            name: Some(registration.secret.clone()),
+            namespace: Some(registration.namespace.clone()),
+            ..ObjectMeta::default()
+        },
+        type_: Some("kubernetes.io/tls".into()),
+        string_data: Some(BTreeMap::from([
+            ("ca.crt".into(), issued.authority.clone()),
+            ("tls.crt".into(), issued.certificate.clone()),
+            ("tls.key".into(), issued.key.clone()),
+        ])),
+        ..Secret::default()
+    };
     match secrets.create(&PostParams::default(), &secret).await {
         Ok(_) => {
             tracing::info!(secret = %registration.secret, "made a certificate for the webhook");
@@ -391,7 +395,7 @@ pub async fn certificate(client: &kube::Client, registration: &Registration) -> 
 fn stored(secret: Secret) -> Result<tls::ServerCertificate, Error> {
     let text = |key: &str| String::from_utf8(secret.data.as_ref()?.get(key)?.0.clone()).ok();
     let certificate = || {
-        let (authority, certificate, key) = (text(KEY_AUTHORITY)?, text(KEY_CERTIFICATE)?, text(KEY_KEY)?);
+        let (authority, certificate, key) = (text("ca.crt")?, text("tls.crt")?, text("tls.key")?);
         Some(tls::ServerCertificate { authority, certificate, key })
     };
     certificate()
