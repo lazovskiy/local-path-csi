@@ -114,22 +114,14 @@ fn given(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-/// The webhook only helps the scheduler: when it cannot start, the driver works without it.
+/// A webhook that cannot serve is reported and does not stop the driver: pods are created
+/// without its advice.
 async fn serve_webhook(
-    client: kube::Client,
-    registration: webhook::Registration,
+    webhook: webhook::Webhook<store::KubeStore>,
     address: SocketAddr,
-    store: Arc<store::KubeStore>,
-    agent_timeout: Duration,
+    tls: Arc<rustls::ServerConfig>,
 ) {
-    let started = async {
-        let certificate = webhook::certificate(&client, &registration).await?;
-        let tls = certificate.server_config()?;
-        tokio::spawn(webhook::keep_trusted(client, registration, certificate.authority));
-        webhook::Webhook::new(store).with_agent_timeout(agent_timeout).serve(address, tls).await?;
-        Ok::<(), tls::Error>(())
-    };
-    if let Err(e) = started.await {
+    if let Err(e) = webhook.serve(address, tls).await {
         tracing::error!(%address, error = %e, "cannot serve the pod webhook: pods are scheduled without its advice");
     }
 }
@@ -178,6 +170,20 @@ async fn run(command: Command) -> Result<(), Error> {
             app::configure(&common.api_group, &common.driver_name)?;
             let client = kube::Client::try_default().await?;
             let instance = std::env::var("HOSTNAME").ok();
+            // Before anything is started: a webhook that cannot be registered stops the controller.
+            let webhook_served = match webhook_address {
+                Some(address) => {
+                    let registration = webhook::Registration {
+                        client: client.clone(),
+                        namespace: namespace.clone(),
+                        secret: webhook_secret,
+                        service: webhook_service,
+                        configuration: webhook_configuration.clone(),
+                    };
+                    Some((address, registration.register().await.map_err(|e| format!("webhook: {e}"))?))
+                }
+                None => None,
+            };
             let events = Arc::new(events::Events::new(client.clone(), "local-path-csi-controller", instance.clone()));
             let stopping = server::stopping();
             // What decides about volumes on its own, with no call to answer, runs in one replica.
@@ -194,14 +200,9 @@ async fn run(command: Command) -> Result<(), Error> {
             tokio::spawn(restore::run(client.clone(), events.clone(), leading.clone()));
             let webhook = webhook_address.map(|_| webhook_configuration.clone());
             let store = Arc::new(store::KubeStore::start(client.clone()).await.with_webhook(webhook));
-            if let Some(address) = webhook_address {
-                let registration = webhook::Registration {
-                    namespace,
-                    secret: webhook_secret,
-                    service: webhook_service,
-                    configuration: webhook_configuration,
-                };
-                tokio::spawn(serve_webhook(client, registration, address, store.clone(), agent_timeout));
+            if let Some((address, tls)) = webhook_served {
+                let webhook = webhook::Webhook::new(store.clone()).with_agent_timeout(agent_timeout);
+                tokio::spawn(serve_webhook(webhook, address, tls));
             }
             let service = controller::ControllerService::new(store)
                 .with_agent_timeout(agent_timeout)

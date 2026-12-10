@@ -30,6 +30,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::ResourceExt;
 use kube::api::{Api, Patch, PatchParams, PostParams};
 use kube::core::admission;
+use rustls::pki_types::UnixTime;
 use serde_json::json;
 
 use crate::{api, controller, store, tls};
@@ -331,6 +332,7 @@ impl<S: store::Inventory + store::Cluster + store::Operations> Webhook<S> {
 
 /// Where the certificate of the webhook lives and who has to trust it.
 pub struct Registration {
+    pub client: kube::Client,
     pub namespace: String,
     /// Secret that keeps the certificate: all replicas of the controller serve the same one.
     pub secret: String,
@@ -344,85 +346,133 @@ const KEY_AUTHORITY: &str = "ca.crt";
 const KEY_CERTIFICATE: &str = "tls.crt";
 const KEY_KEY: &str = "tls.key";
 
+/// The label of a Secret the controller made: such a Secret is made anew when its certificate
+/// is of no use. A Secret without it was put there by somebody else and is never written.
+const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
+/// The value of that label, and the name the controller applies its fields under.
+const MANAGER: &str = "local-path-csi-controller";
+
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// The certificate of the webhook: the one in the Secret, made and stored when there is none.
-pub async fn certificate(client: &kube::Client, registration: &Registration) -> Result<tls::ServerCertificate, Error> {
-    let secrets: Api<Secret> = Api::namespaced(client.clone(), &registration.namespace);
-    if let Some(secret) = secrets.get_opt(&registration.secret).await? {
-        return stored(secret);
+impl Registration {
+    /// Gets the webhook its certificate and tells the API server to trust it. Done once, when
+    /// the controller starts: whatever fails here, the controller does not start.
+    pub async fn register(&self) -> Result<Arc<rustls::ServerConfig>, Error> {
+        let certificate = self.certificate().await?;
+        let tls = certificate.server_config()?;
+        self.trust(&certificate.authority).await?;
+        Ok(tls)
     }
-    let service = format!("{}.{}.svc", registration.service, registration.namespace);
-    let issued = tls::ServerCertificate::generate(&[service.clone(), format!("{service}.cluster.local")])?;
-    let secret = Secret {
-        metadata: ObjectMeta {
-            name: Some(registration.secret.clone()),
-            namespace: Some(registration.namespace.clone()),
-            ..ObjectMeta::default()
-        },
-        type_: Some("kubernetes.io/tls".into()),
-        string_data: Some(BTreeMap::from([
-            (KEY_AUTHORITY.into(), issued.authority.clone()),
-            (KEY_CERTIFICATE.into(), issued.certificate.clone()),
-            (KEY_KEY.into(), issued.key.clone()),
-        ])),
-        ..Secret::default()
-    };
-    match secrets.create(&PostParams::default(), &secret).await {
-        Ok(_) => {
-            tracing::info!(secret = %registration.secret, "made a certificate for the webhook");
-            Ok(issued)
-        }
-        // Another replica made it first: all replicas serve the certificate it made.
-        Err(kube::Error::Api(status)) if status.is_already_exists() => stored(secrets.get(&registration.secret).await?),
-        Err(e) => Err(e.into()),
+
+    /// The name the API server calls the webhook by, and looks for in its certificate.
+    fn host(&self) -> String {
+        format!("{}.{}.svc", self.service, self.namespace)
     }
-}
 
-/// The certificate kept in `secret`.
-fn stored(secret: Secret) -> Result<tls::ServerCertificate, Error> {
-    let text = |key: &str| String::from_utf8(secret.data.as_ref()?.get(key)?.0.clone()).ok();
-    let certificate = || {
-        let (authority, certificate, key) = (text(KEY_AUTHORITY)?, text(KEY_CERTIFICATE)?, text(KEY_KEY)?);
-        Some(tls::ServerCertificate { authority, certificate, key })
-    };
-    certificate()
-        .ok_or_else(|| format!("Secret {} exists and holds no certificate: delete it", secret.name_any()).into())
-}
-
-/// Keeps the webhook configuration trusting `authority`, until the process is stopped: an
-/// upgrade of the chart may reset what was written there.
-pub async fn keep_trusted(client: kube::Client, registration: Registration, authority: String) {
-    let configurations: Api<MutatingWebhookConfiguration> = Api::all(client);
-    let bundle = ByteString(authority.into_bytes());
-    loop {
-        let trust = async {
-            let Some(current) = configurations.get_opt(&registration.configuration).await? else {
-                return Err(
-                    format!("MutatingWebhookConfiguration {} does not exist", registration.configuration).into()
-                );
-            };
-            let webhooks = current.webhooks.unwrap_or_default();
-            let stale: Vec<usize> = (0..webhooks.len())
-                .filter(|i| webhooks[*i].client_config.ca_bundle.as_ref() != Some(&bundle))
-                .collect();
-            if stale.is_empty() {
-                return Ok(());
-            }
-            let operations: Vec<_> = stale
-                .iter()
-                .map(|i| json!({"op": "add", "path": format!("/webhooks/{i}/clientConfig/caBundle"), "value": bundle}))
-                .collect();
-            let patch: json_patch::Patch = serde_json::from_value(json!(operations))?;
-            let patch = Patch::Json::<()>(patch);
-            configurations.patch(&registration.configuration, &PatchParams::default(), &patch).await?;
-            tracing::info!(configuration = %registration.configuration, "the API server is told the certificate of the webhook");
-            Ok::<(), Error>(())
+    /// The certificate of the webhook. The one in the Secret, when it can be served. One that
+    /// cannot is made anew in a Secret the controller made, and is an error in any other. With
+    /// no Secret there, a certificate is made and stored.
+    pub async fn certificate(&self) -> Result<tls::ServerCertificate, Error> {
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let stale = match secrets.get_opt(&self.secret).await? {
+            None => None,
+            Some(secret) => match self.stored(&secret) {
+                Ok(certificate) => return Ok(certificate),
+                Err(why) if secret.labels().get(MANAGED_BY).map(String::as_str) != Some(MANAGER) => {
+                    let name = &self.secret;
+                    return Err(format!("Secret {name} was not made by the controller, and {why}").into());
+                }
+                Err(why) => {
+                    tracing::warn!(secret = %self.secret, %why, "the certificate of the webhook is made anew");
+                    Some(secret)
+                }
+            },
         };
-        if let Err(e) = trust.await {
-            tracing::warn!(error = %e, "cannot register the certificate of the webhook");
+        let host = self.host();
+        let issued = tls::ServerCertificate::generate(&[host.clone(), format!("{host}.cluster.local")])?;
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: Some(self.secret.clone()),
+                namespace: Some(self.namespace.clone()),
+                labels: Some(BTreeMap::from([(MANAGED_BY.into(), MANAGER.into())])),
+                // The Secret is replaced as it was read: one that has changed since is not.
+                resource_version: stale.as_ref().and_then(|stale| stale.metadata.resource_version.clone()),
+                ..ObjectMeta::default()
+            },
+            type_: Some("kubernetes.io/tls".into()),
+            string_data: Some(BTreeMap::from([
+                (KEY_AUTHORITY.into(), issued.authority.clone()),
+                (KEY_CERTIFICATE.into(), issued.certificate.clone()),
+                (KEY_KEY.into(), issued.key.clone()),
+            ])),
+            ..Secret::default()
+        };
+        let written = match stale {
+            Some(_) => secrets.replace(&self.secret, &PostParams::default(), &secret).await,
+            None => secrets.create(&PostParams::default(), &secret).await,
+        };
+        match written {
+            Ok(_) => {
+                tracing::info!(secret = %self.secret, "made a certificate for the webhook");
+                Ok(issued)
+            }
+            // Another replica wrote it first: all replicas serve the certificate it made.
+            Err(kube::Error::Api(status)) if status.is_already_exists() || status.is_conflict() => {
+                let secret = secrets.get(&self.secret).await?;
+                self.stored(&secret)
+                    .map_err(|why| format!("Secret {} was written meanwhile, and {why}", self.secret).into())
+            }
+            Err(e) => Err(e.into()),
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+
+    /// The certificate kept in `secret`, when the webhook can serve it now.
+    fn stored(&self, secret: &Secret) -> Result<tls::ServerCertificate, Error> {
+        let text = |key: &str| {
+            let value = secret.data.as_ref().and_then(|data| data.get(key));
+            let value = value.ok_or_else(|| format!("it has no {key}"))?;
+            String::from_utf8(value.0.clone()).map_err(|_| format!("its {key} is not text"))
+        };
+        let certificate = tls::ServerCertificate {
+            authority: text(KEY_AUTHORITY)?,
+            certificate: text(KEY_CERTIFICATE)?,
+            key: text(KEY_KEY)?,
+        };
+        let host = self.host();
+        certificate
+            .verify(&host, UnixTime::now())
+            .map_err(|e| format!("its certificate is not one the API server takes for {host}: {e}"))?;
+        certificate.server_config().map_err(|e| format!("its certificate cannot be served: {e}"))?;
+        Ok(certificate)
+    }
+
+    /// Tells the API server the authority of the certificate. The webhook configuration is the
+    /// chart's: the controller applies the one field of each webhook it owns there.
+    pub async fn trust(&self, authority: &str) -> Result<(), Error> {
+        let configurations: Api<MutatingWebhookConfiguration> = Api::all(self.client.clone());
+        let name = &self.configuration;
+        let current = configurations.get_opt(name).await?;
+        let current = current.ok_or_else(|| format!("MutatingWebhookConfiguration {name} does not exist"))?;
+        let bundle = ByteString(authority.as_bytes().to_vec());
+        // Not the typed object: every field of it that is not optional would be applied too.
+        let webhooks: Vec<_> = current
+            .webhooks
+            .unwrap_or_default()
+            .iter()
+            .map(|webhook| json!({"name": webhook.name, "clientConfig": {"caBundle": bundle}}))
+            .collect();
+        if webhooks.is_empty() {
+            return Err(format!("MutatingWebhookConfiguration {name} has no webhooks").into());
+        }
+        let applied = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": {"name": name},
+            "webhooks": webhooks,
+        });
+        configurations.patch(name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(&applied)).await?;
+        tracing::info!(configuration = %name, "the API server is told the certificate of the webhook");
+        Ok(())
     }
 }
 

@@ -25,7 +25,8 @@ webhooks:
     sideEffects: None
     failurePolicy: {{ .Values.webhook.failurePolicy }}
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
-    # clientConfig.caBundle is written by the controller: it makes the certificate itself.
+    # clientConfig.caBundle is applied by the controller when it starts: the authority of the
+    # certificate in the Secret local-path-csi-webhook.
     clientConfig:
       service:
         name: local-path-csi-webhook
