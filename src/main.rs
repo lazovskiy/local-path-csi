@@ -7,25 +7,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use local_path_csi as app;
+
+use app::agent::{Agent, Transport};
+use app::config::Config;
+use app::controller::{ControllerService, DEFAULT_AGENT_TIMEOUT};
+use app::csi::controller_server::ControllerServer;
+use app::csi::identity_server::IdentityServer;
+use app::csi::node_server::NodeServer;
+use app::events::Events;
+use app::http::Render;
+use app::identity::IdentityService;
+use app::leader::{LeaseRef, Timings};
+use app::metrics::AgentCounters;
+use app::moving::Holder;
+use app::node::NodeService;
+use app::server::serve;
+use app::store::KubeStore;
+use app::tls::Identity;
+use app::webhook::Registration;
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
-use local_path_csi::agent::{Agent, Transport};
-use local_path_csi::config::Config;
-use local_path_csi::controller::{ControllerService, DEFAULT_AGENT_TIMEOUT};
-use local_path_csi::csi::controller_server::ControllerServer;
-use local_path_csi::csi::identity_server::IdentityServer;
-use local_path_csi::csi::node_server::NodeServer;
-use local_path_csi::events::Events;
-use local_path_csi::http::Render;
-use local_path_csi::identity::IdentityService;
-use local_path_csi::leader::{LeaseRef, Timings};
-use local_path_csi::metrics::AgentCounters;
-use local_path_csi::moving::Holder;
-use local_path_csi::node::NodeService;
-use local_path_csi::server::serve;
-use local_path_csi::store::KubeStore;
-use local_path_csi::tls::Identity;
-use local_path_csi::webhook::Registration;
 use tonic::transport::Server;
 
 /// jemalloc, not mallocng of musl: under mallocng the memory of the process grew all the time it
@@ -95,7 +97,7 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
         /// API group of the definitions.
-        #[arg(long, value_name = "GROUP", default_value = local_path_csi::DEFAULT_API_GROUP)]
+        #[arg(long, value_name = "GROUP", default_value = app::DEFAULT_API_GROUP)]
         api_group: String,
     },
 }
@@ -110,10 +112,10 @@ struct Common {
     #[arg(long, value_name = "ADDR", default_value = "0.0.0.0:9753")]
     metrics_address: SocketAddr,
     /// API group of LocalPathVolume and LocalPathNode.
-    #[arg(long, value_name = "GROUP", default_value = local_path_csi::DEFAULT_API_GROUP)]
+    #[arg(long, value_name = "GROUP", default_value = app::DEFAULT_API_GROUP)]
     api_group: String,
     /// Name reported to the kubelet and written into every PersistentVolume.
-    #[arg(long, value_name = "NAME", default_value = local_path_csi::DEFAULT_DRIVER_NAME)]
+    #[arg(long, value_name = "NAME", default_value = app::DEFAULT_DRIVER_NAME)]
     driver_name: String,
 }
 
@@ -131,11 +133,11 @@ async fn serve_webhook(
     agent_timeout: Duration,
 ) {
     let started = async {
-        let certificate = local_path_csi::webhook::certificate(&client, &registration).await?;
+        let certificate = app::webhook::certificate(&client, &registration).await?;
         let tls = certificate.server_config()?;
-        tokio::spawn(local_path_csi::webhook::keep_trusted(client, registration, certificate.authority));
-        local_path_csi::webhook::serve(address, tls, store, agent_timeout.as_secs()).await?;
-        Ok::<(), local_path_csi::tls::Error>(())
+        tokio::spawn(app::webhook::keep_trusted(client, registration, certificate.authority));
+        app::webhook::serve(address, tls, store, agent_timeout.as_secs()).await?;
+        Ok::<(), app::tls::Error>(())
     };
     if let Err(e) = started.await {
         tracing::error!(%address, error = %e, "cannot serve the pod webhook: pods are scheduled without its advice");
@@ -147,9 +149,9 @@ async fn serve_metrics(address: SocketAddr, render: Render) {
     #[cfg(feature = "heap-profiling")]
     let render: Render = Arc::new(move || {
         let page = render();
-        Box::pin(async move { page.await + &local_path_csi::heap::metrics() })
+        Box::pin(async move { page.await + &app::heap::metrics() })
     });
-    if let Err(e) = local_path_csi::http::serve(address, render).await {
+    if let Err(e) = app::http::serve(address, render).await {
         tracing::error!(%address, error = %e, "cannot serve metrics");
     }
 }
@@ -158,14 +160,14 @@ fn main() -> Result<(), Error> {
     // The remote shell of rsync: its arguments are a command for the far side, not options.
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|command| command == "rsh") {
-        std::process::exit(local_path_csi::transfer::rsh(&arguments[1..]));
+        std::process::exit(app::transfer::rsh(&arguments[1..]));
     }
     let cli = Cli::parse();
     if matches!(cli.command, Command::Agent { .. }) {
         // The agent starts processes, and some of them outlive the one that started them: the
         // process that was started stays behind to collect those, and the agent goes on in
         // another. Before the runtime: the process that stays behind has one of its own.
-        local_path_csi::init::supervise()
+        app::init::supervise()
             .map_err(|e| format!("agent: cannot start the process that collects its children: {e}"))?;
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(cli.command))
@@ -184,11 +186,11 @@ async fn run(command: Command) -> Result<(), Error> {
             webhook_configuration,
         } => {
             let agent_timeout = Duration::from_secs(agent_timeout);
-            local_path_csi::configure(&common.api_group, &common.driver_name)?;
+            app::configure(&common.api_group, &common.driver_name)?;
             let client = kube::Client::try_default().await?;
             let instance = std::env::var("HOSTNAME").ok();
             let events = Arc::new(Events::new(client.clone(), "local-path-csi-controller", instance.clone()));
-            let stopping = local_path_csi::server::stopping();
+            let stopping = app::server::stopping();
             // What decides about volumes on its own, with no call to answer, runs in one replica.
             let (leads, leading) = tokio::sync::watch::channel(false);
             let identity = instance.unwrap_or_else(|| format!("local-path-csi-{}", std::process::id()));
@@ -199,9 +201,8 @@ async fn run(command: Command) -> Result<(), Error> {
                     let _ = stopping.wait_for(|stopping| *stopping).await;
                 }
             };
-            let election =
-                tokio::spawn(local_path_csi::leader::run(client.clone(), lease, Timings::default(), leads, stopped));
-            tokio::spawn(local_path_csi::restore::run(client.clone(), events.clone(), leading.clone()));
+            let election = tokio::spawn(app::leader::run(client.clone(), lease, Timings::default(), leads, stopped));
+            tokio::spawn(app::restore::run(client.clone(), events.clone(), leading.clone()));
             let webhook = webhook_address.map(|_| webhook_configuration.clone());
             let store = Arc::new(KubeStore::start(client.clone()).await.with_webhook(webhook));
             if let Some(address) = webhook_address {
@@ -238,7 +239,7 @@ async fn run(command: Command) -> Result<(), Error> {
             Ok(served?)
         }
         Command::Agent { common, node_name, config, pod_ip, rsync } => {
-            local_path_csi::configure(&common.api_group, &common.driver_name)?;
+            app::configure(&common.api_group, &common.driver_name)?;
             let node_name = given(node_name).ok_or("agent: --node-name or NODE_NAME is required")?;
             let text = std::fs::read_to_string(&config).map_err(|e| format!("read {}: {e}", config.display()))?;
             let config = Arc::new(Config::parse(&text).map_err(|e| format!("{}: {e}", config.display()))?);
@@ -256,11 +257,11 @@ async fn run(command: Command) -> Result<(), Error> {
                         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
                     };
                     let listener = tokio::net::TcpListener::bind(SocketAddr::new(any, config.transfer.port)).await?;
-                    let known = local_path_csi::moving::known_agents(client.clone());
+                    let known = app::moving::known_agents(client.clone());
                     let tls = identity.server_config(known).map_err(|e| format!("TLS: {e}"))?;
                     let holder = Arc::new(Holder::new(client.clone(), node_name.clone(), config.clone()));
                     let zstd_level = config.transfer.zstd_level();
-                    tokio::spawn(local_path_csi::transfer::serve(listener, tls, holder, rsync.clone(), zstd_level));
+                    tokio::spawn(app::transfer::serve(listener, tls, holder, rsync.clone(), zstd_level));
                     Some(SocketAddr::new(ip, config.transfer.port).to_string())
                 }
                 None => {
@@ -279,8 +280,8 @@ async fn run(command: Command) -> Result<(), Error> {
                     Box::pin(async move {
                         // The values are read from the disk and the quota when the page is asked for.
                         let read = tokio::task::spawn_blocking(move || {
-                            let (pools, volumes, trash) = local_path_csi::agent::samples(&config);
-                            local_path_csi::metrics::agent(&node_name, &pools, &volumes, &trash, &counters)
+                            let (pools, volumes, trash) = app::agent::samples(&config);
+                            app::metrics::agent(&node_name, &pools, &volumes, &trash, &counters)
                         });
                         read.await.unwrap_or_default()
                     })
@@ -293,9 +294,9 @@ async fn run(command: Command) -> Result<(), Error> {
             Ok(serve(router, &common.endpoint).await?)
         }
         Command::Crds { out, api_group } => {
-            local_path_csi::configure(&api_group, local_path_csi::DEFAULT_DRIVER_NAME)?;
+            app::configure(&api_group, app::DEFAULT_DRIVER_NAME)?;
             std::fs::create_dir_all(&out)?;
-            for (file, text) in local_path_csi::api::crds() {
+            for (file, text) in app::api::crds() {
                 std::fs::write(out.join(file), text)?;
             }
             Ok(())
