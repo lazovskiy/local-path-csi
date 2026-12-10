@@ -114,18 +114,6 @@ fn given(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-/// A webhook that cannot serve is reported and does not stop the driver: pods are created
-/// without its advice.
-async fn serve_webhook(
-    webhook: webhook::Webhook<store::KubeStore>,
-    address: SocketAddr,
-    tls: Arc<rustls::ServerConfig>,
-) {
-    if let Err(e) = webhook.serve(address, tls).await {
-        tracing::error!(%address, error = %e, "cannot serve the pod webhook: pods are scheduled without its advice");
-    }
-}
-
 /// A metrics endpoint that cannot start is reported and does not stop the driver.
 async fn serve_metrics(address: SocketAddr, render: http::Render) {
     #[cfg(feature = "heap-profiling")]
@@ -200,10 +188,14 @@ async fn run(command: Command) -> Result<(), Error> {
             tokio::spawn(restore::run(client.clone(), events.clone(), leading.clone()));
             let webhook = webhook_address.map(|_| webhook_configuration.clone());
             let store = Arc::new(store::KubeStore::start(client.clone()).await.with_webhook(webhook));
-            if let Some((address, tls)) = webhook_served {
-                let webhook = webhook::Webhook::new(store.clone()).with_agent_timeout(agent_timeout);
-                tokio::spawn(serve_webhook(webhook, address, tls));
-            }
+            let webhook_served = {
+                let store = store.clone();
+                async move {
+                    let Some((address, tls)) = webhook_served else { return std::future::pending().await };
+                    let webhook = webhook::Webhook::new(store).with_agent_timeout(agent_timeout);
+                    webhook.serve(address, tls).await.map_err(|e| format!("{address}: {e}"))
+                }
+            };
             let service = controller::ControllerService::new(store)
                 .with_agent_timeout(agent_timeout)
                 .with_events(events)
@@ -222,7 +214,11 @@ async fn run(command: Command) -> Result<(), Error> {
             let router = Server::builder()
                 .add_service(csi::identity_server::IdentityServer::new(identity::IdentityService))
                 .add_service(csi::controller_server::ControllerServer::from_arc(service));
-            let served = server::serve(router, &common.endpoint).await;
+            // The webhook is served beside the CSI calls: when it cannot be, the controller stops.
+            let served = tokio::select! {
+                served = server::serve(router, &common.endpoint) => served,
+                Err(e) = webhook_served => return Err(format!("webhook: cannot serve on {e}").into()),
+            };
             // The leader gives the Lease up before the process ends: the other replica has it at
             // once then, and not a lease duration later.
             let _ = tokio::time::timeout(Duration::from_secs(5), election).await;

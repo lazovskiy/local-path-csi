@@ -307,3 +307,15 @@ async fn configuration_that_cannot_be_told_the_authority_stops_the_controller() 
     assert!(registration(refusing.clone()).await.register().await.is_err());
     assert_eq!(methods(&refusing), [Method::POST, Method::PATCH], "one apply, and no other try");
 }
+
+#[tokio::test]
+async fn webhook_that_cannot_listen_says_so_instead_of_waiting() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap();
+    let registration = registration(server(None)).await;
+    let store = Arc::new(app::store::KubeStore::new(registration.client.clone(), app::store::caches().0));
+    let tls = tls::ServerCertificate::generate(&[HOST.to_string()]).unwrap().server_config().unwrap();
+    let served = webhook::Webhook::new(store).serve(address, tls);
+    let served = tokio::time::timeout(std::time::Duration::from_secs(5), served).await.expect("an answer at once");
+    assert_eq!(served.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+}
