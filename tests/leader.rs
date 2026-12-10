@@ -5,17 +5,15 @@
 //! What is expected follows the `leaderelection` package of client-go; the timings are short
 //! copies of its defaults (lease duration 15 s, renew deadline 10 s, retry period 2 s).
 
-use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri, header};
+use axum::response::IntoResponse;
 use local_path_csi::leader::{LeaseRef, Timings, run};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -117,35 +115,19 @@ impl MockLease {
     }
 }
 
+async fn answer(State(mock): State<Arc<MockLease>>, method: Method, uri: Uri, body: Bytes) -> impl IntoResponse {
+    let path = uri.path();
+    let routed = (method == Method::POST && path == LEASES_PATH) || (method != Method::POST && path == LEASE_PATH);
+    let (status, value) = if routed { mock.handle(&method, &body) } else { MockLease::status(404, "NotFound") };
+    mock.log.lock().unwrap().push((method, status));
+    (status, [(header::CONTENT_TYPE, "application/json")], value.to_string())
+}
+
 async fn serve(mock: Arc<MockLease>) -> kube::Client {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { return };
-            let mock = mock.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let mock = mock.clone();
-                    async move {
-                        let (parts, body) = req.into_parts();
-                        let body = body.collect().await.unwrap().to_bytes();
-                        let path = parts.uri.path();
-                        let routed = (parts.method == Method::POST && path == LEASES_PATH)
-                            || (parts.method != Method::POST && path == LEASE_PATH);
-                        let (status, value) =
-                            if routed { mock.handle(&parts.method, &body) } else { MockLease::status(404, "NotFound") };
-                        mock.log.lock().unwrap().push((parts.method, status));
-                        let mut r = Response::new(Full::new(Bytes::from(value.to_string())));
-                        *r.status_mut() = status;
-                        r.headers_mut().insert("content-type", "application/json".parse().unwrap());
-                        Ok::<_, Infallible>(r)
-                    }
-                });
-                let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
-            });
-        }
-    });
+    let router = Router::new().fallback(answer).with_state(mock);
+    tokio::spawn(async move { axum::serve(listener, router).await });
     kube::Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap())).unwrap()
 }
 

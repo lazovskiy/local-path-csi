@@ -9,18 +9,17 @@
 //! volume may have to travel, and a volume that does not fit is refused when it is attached.
 
 use std::collections::BTreeSet;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use k8s_openapi::ByteString;
 use k8s_openapi::api::admissionregistration::v1::MutatingWebhookConfiguration;
 use k8s_openapi::api::core::v1::{
@@ -29,8 +28,6 @@ use k8s_openapi::api::core::v1::{
 };
 use kube::api::{Api, Patch, PatchParams, PostParams};
 use serde_json::json;
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
 use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility};
 use crate::controller::room_in_pool;
@@ -311,67 +308,39 @@ pub async fn review<S: Inventory + Cluster + Operations>(
 /// Admission reviews are small; a pod with everything in it stays far below this.
 const BODY_LIMIT: usize = 8 << 20;
 
-async fn respond<S: Inventory + Cluster + Operations>(
-    store: &S,
-    request: Request<Incoming>,
-    agent_timeout_seconds: u64,
-) -> Response<Full<Bytes>> {
-    let plain = |status: StatusCode, text: String| {
-        let mut response = Response::new(Full::new(Bytes::from(text)));
-        *response.status_mut() = status;
-        response
-    };
-    if request.method() != Method::POST || request.uri().path() != "/mutate" {
-        return plain(StatusCode::NOT_FOUND, "404 page not found\n".into());
-    }
-    let body = match Limited::new(request.into_body(), BODY_LIMIT).collect().await {
-        Ok(body) => body.to_bytes(),
-        Err(e) => return plain(StatusCode::BAD_REQUEST, format!("{e}\n")),
-    };
-    match review(store, &body, agent_timeout_seconds).await {
-        Ok(answer) => {
-            let mut response = Response::new(Full::new(Bytes::from(answer)));
-            response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
-            response
-        }
-        Err(e) => plain(StatusCode::BAD_REQUEST, format!("{e}\n")),
+async fn mutate<S: Inventory + Cluster + Operations>(
+    State((store, agent_timeout_seconds)): State<(Arc<S>, u64)>,
+    body: Bytes,
+) -> Response {
+    match review(store.as_ref(), &body, agent_timeout_seconds).await {
+        Ok(answer) => ([(header::CONTENT_TYPE, "application/json")], answer).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
     }
 }
 
+/// `POST /mutate`, the admission reviews of new pods.
+pub fn router<S: Inventory + Cluster + Operations + Send + Sync + 'static>(
+    store: Arc<S>,
+    agent_timeout_seconds: u64,
+) -> Router {
+    Router::new()
+        .route("/mutate", post(mutate::<S>))
+        .fallback(crate::http::not_found)
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state((store, agent_timeout_seconds))
+}
+
 /// Serves the webhook over TLS until the process is stopped.
-pub async fn serve<S: Inventory + Cluster + Operations>(
+pub async fn serve<S: Inventory + Cluster + Operations + Send + Sync + 'static>(
     address: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     store: Arc<S>,
     agent_timeout_seconds: u64,
 ) -> std::io::Result<()> {
-    let listener = TcpListener::bind(address).await?;
-    let acceptor = TlsAcceptor::from(tls);
     tracing::info!(%address, "serving the pod webhook");
-    loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                tracing::warn!(error = %e, "accept failed");
-                continue;
-            }
-        };
-        let (acceptor, store) = (acceptor.clone(), store.clone());
-        tokio::spawn(async move {
-            let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await else {
-                return;
-            };
-            let service = service_fn(move |request: Request<Incoming>| {
-                let store = store.clone();
-                async move { Ok::<_, Infallible>(respond(store.as_ref(), request, agent_timeout_seconds).await) }
-            });
-            let connection = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(30))
-                .serve_connection(TokioIo::new(stream), service);
-            let _ = connection.await;
-        });
-    }
+    let tls = RustlsAcceptor::new(RustlsConfig::from_config(tls)).handshake_timeout(Duration::from_secs(10));
+    let server = crate::http::server(axum_server::bind(address).acceptor(tls));
+    server.serve(router(store, agent_timeout_seconds).into_make_service()).await
 }
 
 /// Where the certificate of the webhook lives and who has to trust it.

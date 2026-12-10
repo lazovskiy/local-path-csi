@@ -4,17 +4,15 @@
 //! The caches are filled by the test, as the watches would fill them. The server answers the
 //! writes and the few reads that still go to it, and remembers every request.
 
-use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri, header};
+use axum::response::IntoResponse;
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kube::runtime::watcher::Event;
 use local_path_csi::api::{LocalPathNode, LocalPathVolume, timestamp};
@@ -103,32 +101,18 @@ impl Server {
     }
 }
 
+async fn answer(State(server): State<Arc<Server>>, method: Method, uri: Uri, body: Bytes) -> impl IntoResponse {
+    let path = uri.path().to_string();
+    let (status, value) = server.answer(&method, &path, &body);
+    server.log.lock().unwrap().push((method, path));
+    (status, [(header::CONTENT_TYPE, "application/json")], value.to_string())
+}
+
 async fn serve(server: Arc<Server>) -> kube::Client {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { return };
-            let server = server.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |request: Request<Incoming>| {
-                    let server = server.clone();
-                    async move {
-                        let (parts, body) = request.into_parts();
-                        let body = body.collect().await.unwrap().to_bytes();
-                        let path = parts.uri.path().to_string();
-                        let (status, value) = server.answer(&parts.method, &path, &body);
-                        server.log.lock().unwrap().push((parts.method, path));
-                        let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
-                        *response.status_mut() = status;
-                        response.headers_mut().insert("content-type", "application/json".parse().unwrap());
-                        Ok::<_, Infallible>(response)
-                    }
-                });
-                let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
-            });
-        }
-    });
+    let router = Router::new().fallback(answer).with_state(server);
+    tokio::spawn(async move { axum::serve(listener, router).await });
     kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap()
 }
 
