@@ -51,7 +51,7 @@ tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 jemalloc_pprof = { version = "0.9", features = ["symbolize"], optional = true }
 thiserror = "2"
 getrandom = "0.4"
-rustix = { version = "1", features = ["fs", "mount", "process"] }
+rustix = { version = "1", features = ["fs", "mount", "process", "system"] }
 socket2 = { version = "0.6", features = ["all"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

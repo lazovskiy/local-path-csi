@@ -157,7 +157,12 @@ async fn run(command: Command) -> Result<(), Error> {
             let agent_timeout = Duration::from_secs(agent_timeout);
             app::configure(&common.api_group, &common.driver_name)?;
             let client = kube::Client::try_default().await?;
-            let instance = std::env::var("HOSTNAME").ok();
+            // The name of the pod: it tells the replicas apart in the Lease and in the events. Two replicas
+            // under one name would both take the Lease for their own.
+            let instance = std::env::var("HOSTNAME")
+                .ok()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| rustix::system::uname().nodename().to_string_lossy().into_owned());
             // Before anything is started: a webhook that cannot be registered stops the controller.
             let webhook_served = match webhook_address {
                 Some(address) => {
@@ -172,12 +177,12 @@ async fn run(command: Command) -> Result<(), Error> {
                 }
                 None => None,
             };
-            let events = Arc::new(events::Events::new(client.clone(), "local-path-csi-controller", instance.clone()));
+            let events =
+                Arc::new(events::Events::new(client.clone(), "local-path-csi-controller", Some(instance.clone())));
             let stopping = server::stopping();
             // What decides about volumes on its own, with no call to answer, runs in one replica.
             let (leads, leading) = tokio::sync::watch::channel(false);
-            let identity = instance.unwrap_or_else(|| format!("local-path-csi-{}", std::process::id()));
-            let lease = leader::LeaseRef { name: LEASE.into(), namespace: namespace.clone(), identity };
+            let lease = leader::LeaseRef { name: LEASE.into(), namespace: namespace.clone(), identity: instance };
             let stopped = {
                 let mut stopping = stopping.clone();
                 async move {
