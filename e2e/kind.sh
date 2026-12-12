@@ -806,10 +806,12 @@ spec:
     - {name: app, image: "busybox:1.37", command: [sleep, infinity], volumeMounts: [{name: data, mountPath: /data}]}
   volumes: [{name: data, persistentVolumeClaim: {claimName: mig}}]
 YAML
-# Refused by ControllerPublishVolume when the attachment on node A was gone, by NodePublishVolume
-# when the new pod took it over before.
+# Refused by ControllerPublishVolume when the attachment on node A was gone. When the new pod
+# took the attachment over before, by the kubelet, which finds its node without the label the
+# PersistentVolume asks for, or, should the label still be there, by NodePublishVolume.
 refused_on_source() {
   event FailedAttachVolume "volume $MIG_PV is being migrated to node $B" \
+    || event FailedMount "MountVolume.NodeAffinity check failed for volume \"$MIG_PV\"" \
     || event FailedMount "volume $MIG_PV is being moved to node $B"
 }
 check "a pod that comes back to the source does not get the volume" eventually 120 refused_on_source
