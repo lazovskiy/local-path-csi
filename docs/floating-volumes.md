@@ -139,8 +139,27 @@ This is only a hint, computed when the pod is created. If the webhook is down, p
 usual. If the node of the pod cannot take a volume, the attach is refused with the
 `VolumeMoveFailed` event.
 
-The controller creates the webhook certificate itself, keeps it in the Secret
-`local-path-csi-webhook` and writes it into the webhook configuration. Every replica rewrites the
-configuration with its own certificate every 60 seconds. To replace the certificate, delete the
-Secret and restart the controller. Until all old replicas have stopped, they can write the old
-certificate back.
+The webhook serves the certificate kept in the Secret `local-path-csi-webhook`. The controller
+reads it once, when it starts:
+
+- If there is no Secret, the controller issues a certificate and stores it in a new Secret with
+  the label `app.kubernetes.io/managed-by: local-path-csi-controller`.
+- If the Secret has this label and its certificate cannot be used, the controller issues a new
+  certificate and replaces the Secret.
+- A Secret without this label is yours, for example one made by cert-manager. The controller
+  serves its certificate and never writes to it. If the certificate cannot be used, the controller
+  does not start.
+
+A certificate can be used when the Secret has `ca.crt`, `tls.crt` and `tls.key`, the chain in
+`tls.crt` leads to `ca.crt`, every certificate of the chain is within its validity period,
+`tls.crt` names `local-path-csi-webhook.<namespace>.svc`, and `tls.key` is the key of `tls.crt`.
+The first certificate of `tls.crt` must not be the certificate of an authority (`CA:TRUE`): a
+self-signed certificate made by `openssl req -x509` with its defaults is refused.
+
+Then the controller applies `ca.crt` as the `caBundle` of the webhook configuration. If this
+fails, the controller does not start either.
+
+To replace the certificate, delete the Secret, or replace your own, and restart all replicas of
+the controller. A replica that has not been restarted keeps serving the old certificate. The API
+server no longer trusts it, so calls to that replica fail, and with `webhook.failurePolicy: Ignore`
+the pods are created without the hint.

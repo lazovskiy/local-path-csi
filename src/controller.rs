@@ -6,24 +6,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::StatusCode;
 use tonic::{Request, Response, Status};
 
-use crate::csi::controller_server::Controller;
-use crate::csi::controller_service_capability::{Rpc, Type, rpc};
-use crate::csi::{
-    ControllerExpandVolumeRequest, ControllerExpandVolumeResponse, ControllerGetCapabilitiesRequest,
-    ControllerGetCapabilitiesResponse, ControllerGetVolumeRequest, ControllerGetVolumeResponse,
-    ControllerModifyVolumeRequest, ControllerModifyVolumeResponse, ControllerPublishVolumeRequest,
-    ControllerPublishVolumeResponse, ControllerServiceCapability, ControllerUnpublishVolumeRequest,
-    ControllerUnpublishVolumeResponse, CreateSnapshotRequest, CreateSnapshotResponse, CreateVolumeRequest,
-    CreateVolumeResponse, DeleteSnapshotRequest, DeleteSnapshotResponse, DeleteVolumeRequest, DeleteVolumeResponse,
-    GetCapacityRequest, GetCapacityResponse, GetSnapshotRequest, GetSnapshotResponse, ListSnapshotsRequest,
-    ListSnapshotsResponse, ListVolumesRequest, ListVolumesResponse, ValidateVolumeCapabilitiesRequest,
-    ValidateVolumeCapabilitiesResponse, validate_volume_capabilities_response,
-};
-use crate::events::Events;
-use crate::store::{Inventory, Operations, Store, StoreError};
-use crate::topology_node;
+use crate::csi::controller_server;
+use crate::csi::controller_service_capability;
+use crate::csi::controller_service_capability::rpc;
+use crate::csi::validate_volume_capabilities_response;
+use crate::{csi, events, store};
 
 mod capacity;
 mod migration;
@@ -39,23 +29,6 @@ pub use self::migration::DEFAULT_CUTOVER_TIMEOUT;
 pub(crate) use self::relocation::sync_operation;
 pub use self::request::CONTEXT_POOL;
 pub(crate) use self::request::check_access_type;
-use self::request::{PARAM_POOL, check_capabilities, csi_volume, requested_size};
-
-/// What the tests at the end of this file name, and nothing above them does any more: they were
-/// written when the whole controller was in this file.
-#[cfg(test)]
-use {
-    self::provision::ready,
-    self::relocation::{human, progress},
-    self::request::{PARAM_CLAIM_NAME, PARAM_CLAIM_NAMESPACE},
-    crate::api::{AccessMode, Claim, LocalPathVolume, LocalPathVolumeSpec, Mobility, Phase, PoolState, TransferState},
-    crate::csi::volume_capability::access_mode::Mode,
-    crate::csi::{CapacityRange, Topology, TopologyRequirement, VolumeCapability, volume_capability},
-    crate::events::Notice,
-    crate::store::Volumes,
-    crate::{parse_duration, topology_storage},
-    std::collections::HashMap,
-};
 
 pub struct ControllerService<S> {
     store: Arc<S>,
@@ -68,7 +41,7 @@ pub struct ControllerService<S> {
     /// the volume there, and how often it tells in an event how far the copy is.
     attachment_check: Duration,
     progress_note: Duration,
-    events: Option<Arc<Events>>,
+    events: Option<Arc<events::Events>>,
     /// Held from the look at what a pool has left to the write that takes of it: two calls that
     /// looked at the same time would both find the room and both take it. One lock for all
     /// pools: what it guards is a read of the node, a list of the volumes and one write.
@@ -86,7 +59,7 @@ pub struct ControllerService<S> {
 /// Default of `agent_timeout`: four reports of an agent.
 pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(120);
 
-impl<S: Store> ControllerService<S> {
+impl<S: store::Store> ControllerService<S> {
     pub fn new(store: Arc<S>) -> Self {
         Self {
             store,
@@ -121,7 +94,7 @@ impl<S: Store> ControllerService<S> {
         }
     }
 
-    pub fn with_events(mut self, events: Arc<Events>) -> Self {
+    pub fn with_events(mut self, events: Arc<events::Events>) -> Self {
         self.events = Some(events);
         self
     }
@@ -134,34 +107,42 @@ impl<S: Store> ControllerService<S> {
 
 /// The answer to a CSI call that failed at the store. The code is what its sidecar goes by:
 /// whether to repeat the call, and whether anything may have been done.
-impl From<StoreError> for Status {
-    fn from(error: StoreError) -> Self {
+impl From<store::StoreError> for Status {
+    fn from(error: store::StoreError) -> Self {
         let text = format!("Kubernetes API: {error}");
         match error {
             // Another writer was first, or the object is there already or gone: the call is
             // to be repeated, and reads anew.
-            StoreError::Refused { code: 404 | 409, .. } => Status::aborted(text),
+            store::StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. } => {
+                Status::aborted(text)
+            }
             // No repeat helps until the rights of the service account are put right.
-            StoreError::Refused { code: 401 | 403, .. } => Status::permission_denied(text),
+            store::StoreError::Refused { code: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, .. } => {
+                Status::permission_denied(text)
+            }
             // The API server does not take what the driver wrote, or the driver wrote by a
             // volume that never came from the API server: a fault of the driver.
-            StoreError::Refused { code: 400 | 422, .. } | StoreError::Unversioned { .. } | StoreError::Unnamed => {
-                Status::internal(text)
-            }
+            store::StoreError::Refused { code: StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, .. }
+            | store::StoreError::Unversioned { .. }
+            | store::StoreError::Unnamed => Status::internal(text),
             // An API server that is busy or failing, a network that is, a watch that is behind:
             // the next attempt may get through.
-            StoreError::Refused { .. } | StoreError::Client(_) | StoreError::NotShown { .. } => {
+            store::StoreError::Refused { .. } | store::StoreError::Client(_) | store::StoreError::NotShown { .. } => {
                 Status::unavailable(text)
             }
         }
     }
 }
 
-fn capability(kind: rpc::Type) -> ControllerServiceCapability {
-    ControllerServiceCapability { r#type: Some(Type::Rpc(Rpc { r#type: kind.into() })) }
+fn capability(kind: rpc::Type) -> csi::ControllerServiceCapability {
+    csi::ControllerServiceCapability {
+        r#type: Some(controller_service_capability::Type::Rpc(controller_service_capability::Rpc {
+            r#type: kind.into(),
+        })),
+    }
 }
 
-impl<S: Inventory + Operations> ControllerService<S> {
+impl<S: store::Inventory + store::Operations> ControllerService<S> {
     /// The metrics page of the controller.
     pub async fn metrics(&self) -> String {
         match (self.store.volumes().await, self.store.nodes().await, self.store.operations().await) {
@@ -178,50 +159,50 @@ impl<S: Inventory + Operations> ControllerService<S> {
 }
 
 #[tonic::async_trait]
-impl<S: Store> Controller for ControllerService<S> {
+impl<S: store::Store> controller_server::Controller for ControllerService<S> {
     async fn create_volume(
         &self,
-        request: Request<CreateVolumeRequest>,
-    ) -> Result<Response<CreateVolumeResponse>, Status> {
+        request: Request<csi::CreateVolumeRequest>,
+    ) -> Result<Response<csi::CreateVolumeResponse>, Status> {
         let (name, volume) = self.create(request.into_inner()).await?;
-        Ok(Response::new(CreateVolumeResponse { volume: Some(csi_volume(&name, &volume)) }))
+        Ok(Response::new(csi::CreateVolumeResponse { volume: Some(request::csi_volume(&name, &volume)) }))
     }
 
     async fn delete_volume(
         &self,
-        request: Request<DeleteVolumeRequest>,
-    ) -> Result<Response<DeleteVolumeResponse>, Status> {
+        request: Request<csi::DeleteVolumeRequest>,
+    ) -> Result<Response<csi::DeleteVolumeResponse>, Status> {
         self.delete(&request.into_inner().volume_id).await?;
-        Ok(Response::new(DeleteVolumeResponse {}))
+        Ok(Response::new(csi::DeleteVolumeResponse {}))
     }
 
     async fn controller_publish_volume(
         &self,
-        request: Request<ControllerPublishVolumeRequest>,
-    ) -> Result<Response<ControllerPublishVolumeResponse>, Status> {
-        let ControllerPublishVolumeRequest { volume_id, node_id, .. } = request.into_inner();
+        request: Request<csi::ControllerPublishVolumeRequest>,
+    ) -> Result<Response<csi::ControllerPublishVolumeResponse>, Status> {
+        let csi::ControllerPublishVolumeRequest { volume_id, node_id, .. } = request.into_inner();
         self.publish(&volume_id, &node_id).await?;
-        Ok(Response::new(ControllerPublishVolumeResponse::default()))
+        Ok(Response::new(csi::ControllerPublishVolumeResponse::default()))
     }
 
     async fn controller_unpublish_volume(
         &self,
-        request: Request<ControllerUnpublishVolumeRequest>,
-    ) -> Result<Response<ControllerUnpublishVolumeResponse>, Status> {
-        let ControllerUnpublishVolumeRequest { volume_id, node_id, .. } = request.into_inner();
+        request: Request<csi::ControllerUnpublishVolumeRequest>,
+    ) -> Result<Response<csi::ControllerUnpublishVolumeResponse>, Status> {
+        let csi::ControllerUnpublishVolumeRequest { volume_id, node_id, .. } = request.into_inner();
         self.unpublish(&volume_id, &node_id).await?;
-        Ok(Response::new(ControllerUnpublishVolumeResponse {}))
+        Ok(Response::new(csi::ControllerUnpublishVolumeResponse {}))
     }
 
     async fn validate_volume_capabilities(
         &self,
-        request: Request<ValidateVolumeCapabilitiesRequest>,
-    ) -> Result<Response<ValidateVolumeCapabilitiesResponse>, Status> {
+        request: Request<csi::ValidateVolumeCapabilitiesRequest>,
+    ) -> Result<Response<csi::ValidateVolumeCapabilitiesResponse>, Status> {
         let request = request.into_inner();
         if self.store.volume(&request.volume_id).await?.is_none() {
             return Err(Status::not_found(format!("volume {} does not exist", request.volume_id)));
         }
-        let (confirmed, message) = match check_capabilities(&request.volume_capabilities) {
+        let (confirmed, message) = match request::check_capabilities(&request.volume_capabilities) {
             Ok(()) => {
                 let volume_capabilities = request.volume_capabilities;
                 let confirmed =
@@ -230,32 +211,32 @@ impl<S: Store> Controller for ControllerService<S> {
             }
             Err(refusal) => (None, refusal.message().to_string()),
         };
-        Ok(Response::new(ValidateVolumeCapabilitiesResponse { confirmed, message }))
+        Ok(Response::new(csi::ValidateVolumeCapabilitiesResponse { confirmed, message }))
     }
 
     async fn get_capacity(
         &self,
-        request: Request<GetCapacityRequest>,
-    ) -> Result<Response<GetCapacityResponse>, Status> {
+        request: Request<csi::GetCapacityRequest>,
+    ) -> Result<Response<csi::GetCapacityResponse>, Status> {
         let request = request.into_inner();
-        let node = request.accessible_topology.as_ref().and_then(|t| t.segments.get(topology_node()));
-        let pool = request.parameters.get(PARAM_POOL);
+        let node = request.accessible_topology.as_ref().and_then(|t| t.segments.get(crate::topology_node()));
+        let pool = request.parameters.get(request::PARAM_POOL);
         let available = match (node, pool) {
             (Some(node), Some(pool)) => self.free_bytes(node, pool).await?.unwrap_or(0),
             _ => 0,
         };
-        Ok(Response::new(GetCapacityResponse { available_capacity: available as i64, ..Default::default() }))
+        Ok(Response::new(csi::GetCapacityResponse { available_capacity: available as i64, ..Default::default() }))
     }
 
     async fn controller_expand_volume(
         &self,
-        request: Request<ControllerExpandVolumeRequest>,
-    ) -> Result<Response<ControllerExpandVolumeResponse>, Status> {
+        request: Request<csi::ControllerExpandVolumeRequest>,
+    ) -> Result<Response<csi::ControllerExpandVolumeResponse>, Status> {
         let request = request.into_inner();
         let name = request.volume_id;
-        let requested = requested_size(request.capacity_range.as_ref())?;
+        let requested = request::requested_size(request.capacity_range.as_ref())?;
         let volume = self.expand(&name, requested).await?;
-        Ok(Response::new(ControllerExpandVolumeResponse {
+        Ok(Response::new(csi::ControllerExpandVolumeResponse {
             capacity_bytes: volume.spec.size_bytes as i64,
             // The limit of a mounted volume changes in place.
             node_expansion_required: false,
@@ -264,9 +245,9 @@ impl<S: Store> Controller for ControllerService<S> {
 
     async fn controller_get_capabilities(
         &self,
-        _: Request<ControllerGetCapabilitiesRequest>,
-    ) -> Result<Response<ControllerGetCapabilitiesResponse>, Status> {
-        Ok(Response::new(ControllerGetCapabilitiesResponse {
+        _: Request<csi::ControllerGetCapabilitiesRequest>,
+    ) -> Result<Response<csi::ControllerGetCapabilitiesResponse>, Status> {
+        Ok(Response::new(csi::ControllerGetCapabilitiesResponse {
             capabilities: vec![
                 capability(rpc::Type::CreateDeleteVolume),
                 capability(rpc::Type::PublishUnpublishVolume),
@@ -280,46 +261,52 @@ impl<S: Store> Controller for ControllerService<S> {
         }))
     }
 
-    async fn list_volumes(&self, _: Request<ListVolumesRequest>) -> Result<Response<ListVolumesResponse>, Status> {
+    async fn list_volumes(
+        &self,
+        _: Request<csi::ListVolumesRequest>,
+    ) -> Result<Response<csi::ListVolumesResponse>, Status> {
         Err(Status::unimplemented("ListVolumes"))
     }
 
     async fn create_snapshot(
         &self,
-        _: Request<CreateSnapshotRequest>,
-    ) -> Result<Response<CreateSnapshotResponse>, Status> {
+        _: Request<csi::CreateSnapshotRequest>,
+    ) -> Result<Response<csi::CreateSnapshotResponse>, Status> {
         Err(Status::unimplemented("CreateSnapshot"))
     }
 
     async fn delete_snapshot(
         &self,
-        _: Request<DeleteSnapshotRequest>,
-    ) -> Result<Response<DeleteSnapshotResponse>, Status> {
+        _: Request<csi::DeleteSnapshotRequest>,
+    ) -> Result<Response<csi::DeleteSnapshotResponse>, Status> {
         Err(Status::unimplemented("DeleteSnapshot"))
     }
 
     async fn list_snapshots(
         &self,
-        _: Request<ListSnapshotsRequest>,
-    ) -> Result<Response<ListSnapshotsResponse>, Status> {
+        _: Request<csi::ListSnapshotsRequest>,
+    ) -> Result<Response<csi::ListSnapshotsResponse>, Status> {
         Err(Status::unimplemented("ListSnapshots"))
     }
 
-    async fn get_snapshot(&self, _: Request<GetSnapshotRequest>) -> Result<Response<GetSnapshotResponse>, Status> {
+    async fn get_snapshot(
+        &self,
+        _: Request<csi::GetSnapshotRequest>,
+    ) -> Result<Response<csi::GetSnapshotResponse>, Status> {
         Err(Status::unimplemented("GetSnapshot"))
     }
 
     async fn controller_get_volume(
         &self,
-        _: Request<ControllerGetVolumeRequest>,
-    ) -> Result<Response<ControllerGetVolumeResponse>, Status> {
+        _: Request<csi::ControllerGetVolumeRequest>,
+    ) -> Result<Response<csi::ControllerGetVolumeResponse>, Status> {
         Err(Status::unimplemented("ControllerGetVolume"))
     }
 
     async fn controller_modify_volume(
         &self,
-        _: Request<ControllerModifyVolumeRequest>,
-    ) -> Result<Response<ControllerModifyVolumeResponse>, Status> {
+        _: Request<csi::ControllerModifyVolumeRequest>,
+    ) -> Result<Response<csi::ControllerModifyVolumeResponse>, Status> {
         Err(Status::unimplemented("ControllerModifyVolume"))
     }
 }
@@ -329,22 +316,28 @@ mod tests {
     use tonic::Code;
 
     use super::*;
+    use crate::api;
+    use crate::csi::controller_server::Controller as _;
+    use crate::csi::volume_capability;
+    use crate::csi::volume_capability::access_mode;
+    use crate::store::{Inventory as _, Volumes as _};
+    use std::collections::HashMap;
 
     #[test]
     fn volume_that_was_brought_back_is_in_place_as_soon_as_it_has_a_persistent_volume() {
         // The agent writes `Ready` when it sees that the mark of the restore is gone; a pod of
         // the claim may ask for the volume before that. The directory is there, with its limits.
-        let mut volume = LocalPathVolume::new("pv-1", restored_spec());
+        let mut volume = api::LocalPathVolume::new("pv-1", restored_spec());
         let applied = volume.spec.size_bytes;
         volume.status = Some(crate::api::LocalPathVolumeStatus {
-            phase: Some(Phase::Orphaned),
+            phase: Some(api::Phase::Orphaned),
             capacity_bytes: Some(applied),
             ..Default::default()
         });
-        assert!(ready(Some(&volume)).unwrap());
+        assert!(provision::ready(Some(&volume)).unwrap());
         // As with any volume: not before the limits it has are the ones it is to have.
         volume.status.as_mut().unwrap().capacity_bytes = Some(applied - 1);
-        assert!(!ready(Some(&volume)).unwrap());
+        assert!(!provision::ready(Some(&volume)).unwrap());
     }
 
     fn restored_spec() -> crate::api::LocalPathVolumeSpec {
@@ -361,75 +354,78 @@ mod tests {
             claim: None,
         }
     }
-    use crate::store::memory::MemoryStore;
+    use crate::store::memory;
 
     const GIB: u64 = 1 << 30;
 
-    fn capability(mode: Mode) -> VolumeCapability {
-        VolumeCapability { access_mode: Some(volume_capability::AccessMode { mode: mode.into() }), access_type: None }
+    fn capability(mode: access_mode::Mode) -> csi::VolumeCapability {
+        csi::VolumeCapability {
+            access_mode: Some(volume_capability::AccessMode { mode: mode.into() }),
+            access_type: None,
+        }
     }
 
-    fn topology(key: &str, value: &str) -> Topology {
-        Topology { segments: HashMap::from([(key.to_string(), value.to_string())]) }
+    fn topology(key: &str, value: &str) -> csi::Topology {
+        csi::Topology { segments: HashMap::from([(key.to_string(), value.to_string())]) }
     }
 
-    fn create(name: &str, node: &str, size: u64, parameters: &[(&str, &str)]) -> Request<CreateVolumeRequest> {
-        let mut all = HashMap::from([(PARAM_POOL.to_string(), "default".to_string())]);
+    fn create(name: &str, node: &str, size: u64, parameters: &[(&str, &str)]) -> Request<csi::CreateVolumeRequest> {
+        let mut all = HashMap::from([(request::PARAM_POOL.to_string(), "default".to_string())]);
         all.extend(parameters.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-        Request::new(CreateVolumeRequest {
+        Request::new(csi::CreateVolumeRequest {
             name: name.into(),
-            capacity_range: Some(CapacityRange { required_bytes: size as i64, limit_bytes: 0 }),
-            volume_capabilities: vec![capability(Mode::SingleNodeWriter)],
+            capacity_range: Some(csi::CapacityRange { required_bytes: size as i64, limit_bytes: 0 }),
+            volume_capabilities: vec![capability(access_mode::Mode::SingleNodeWriter)],
             parameters: all,
-            accessibility_requirements: Some(TopologyRequirement {
-                requisite: vec![topology(topology_node(), "other"), topology(topology_node(), node)],
-                preferred: vec![topology(topology_node(), node)],
+            accessibility_requirements: Some(csi::TopologyRequirement {
+                requisite: vec![topology(crate::topology_node(), "other"), topology(crate::topology_node(), node)],
+                preferred: vec![topology(crate::topology_node(), node)],
             }),
             ..Default::default()
         })
     }
 
-    fn publish(volume: &str, node: &str) -> Request<ControllerPublishVolumeRequest> {
-        Request::new(ControllerPublishVolumeRequest {
+    fn publish(volume: &str, node: &str) -> Request<csi::ControllerPublishVolumeRequest> {
+        Request::new(csi::ControllerPublishVolumeRequest {
             volume_id: volume.into(),
             node_id: node.into(),
             ..Default::default()
         })
     }
 
-    fn unpublish(volume: &str, node: &str) -> Request<ControllerUnpublishVolumeRequest> {
-        Request::new(ControllerUnpublishVolumeRequest {
+    fn unpublish(volume: &str, node: &str) -> Request<csi::ControllerUnpublishVolumeRequest> {
+        Request::new(csi::ControllerUnpublishVolumeRequest {
             volume_id: volume.into(),
             node_id: node.into(),
             ..Default::default()
         })
     }
 
-    fn expand(volume: &str, size: u64) -> Request<ControllerExpandVolumeRequest> {
-        Request::new(ControllerExpandVolumeRequest {
+    fn expand(volume: &str, size: u64) -> Request<csi::ControllerExpandVolumeRequest> {
+        Request::new(csi::ControllerExpandVolumeRequest {
             volume_id: volume.into(),
-            capacity_range: Some(CapacityRange { required_bytes: size as i64, limit_bytes: 0 }),
+            capacity_range: Some(csi::CapacityRange { required_bytes: size as i64, limit_bytes: 0 }),
             ..Default::default()
         })
     }
 
-    fn capacity(node: &str, pool: &str) -> Request<GetCapacityRequest> {
-        Request::new(GetCapacityRequest {
-            parameters: HashMap::from([(PARAM_POOL.to_string(), pool.to_string())]),
-            accessible_topology: Some(topology(topology_node(), node)),
+    fn capacity(node: &str, pool: &str) -> Request<csi::GetCapacityRequest> {
+        Request::new(csi::GetCapacityRequest {
+            parameters: HashMap::from([(request::PARAM_POOL.to_string(), pool.to_string())]),
+            accessible_topology: Some(topology(crate::topology_node(), node)),
             ..Default::default()
         })
     }
 
     /// Nodes a and b, each with a ready 100 GiB pool `default`, and agents that act at once.
-    fn service() -> (ControllerService<MemoryStore>, Arc<MemoryStore>) {
-        let store = Arc::new(MemoryStore::with_agent());
+    fn service() -> (ControllerService<memory::MemoryStore>, Arc<memory::MemoryStore>) {
+        let store = Arc::new(memory::MemoryStore::with_agent());
         store.add_pool("a", "default", 100 * GIB);
         store.add_pool("b", "default", 100 * GIB);
         (ControllerService::new(store.clone()), store)
     }
 
-    async fn free(service: &ControllerService<MemoryStore>, node: &str) -> u64 {
+    async fn free(service: &ControllerService<memory::MemoryStore>, node: &str) -> u64 {
         service.get_capacity(capacity(node, "default")).await.unwrap().into_inner().available_capacity as u64
     }
 
@@ -437,23 +433,23 @@ mod tests {
     async fn shared_access_modes_are_rejected() {
         let (service, _) = service();
         let mut request = create("pv-1", "a", GIB, &[]).into_inner();
-        request.volume_capabilities = vec![capability(Mode::MultiNodeMultiWriter)];
+        request.volume_capabilities = vec![capability(access_mode::Mode::MultiNodeMultiWriter)];
         assert_eq!(service.create_volume(Request::new(request)).await.unwrap_err().code(), Code::InvalidArgument);
     }
 
     /// A capability as the sidecars send it: with the way the volume is used.
-    fn typed(access_type: volume_capability::AccessType) -> VolumeCapability {
-        VolumeCapability { access_type: Some(access_type), ..capability(Mode::SingleNodeWriter) }
+    fn typed(access_type: volume_capability::AccessType) -> csi::VolumeCapability {
+        csi::VolumeCapability { access_type: Some(access_type), ..capability(access_mode::Mode::SingleNodeWriter) }
     }
 
-    fn mounted(mount_flags: &[&str]) -> VolumeCapability {
+    fn mounted(mount_flags: &[&str]) -> csi::VolumeCapability {
         typed(volume_capability::AccessType::Mount(volume_capability::MountVolume {
             mount_flags: mount_flags.iter().map(|flag| flag.to_string()).collect(),
             ..Default::default()
         }))
     }
 
-    fn block() -> VolumeCapability {
+    fn block() -> csi::VolumeCapability {
         typed(volume_capability::AccessType::Block(volume_capability::BlockVolume {}))
     }
 
@@ -478,8 +474,8 @@ mod tests {
     async fn only_what_a_volume_can_do_is_confirmed() {
         let (service, _) = service();
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
-        let validate = |volume_capabilities: Vec<VolumeCapability>| {
-            let request = ValidateVolumeCapabilitiesRequest {
+        let validate = |volume_capabilities: Vec<csi::VolumeCapability>| {
+            let request = csi::ValidateVolumeCapabilitiesRequest {
                 volume_id: "pv-1".into(),
                 volume_capabilities,
                 ..Default::default()
@@ -491,7 +487,7 @@ mod tests {
         let refused = validate(vec![mounted(&[]), block()]).await.unwrap().into_inner();
         assert_eq!(refused.confirmed, None);
         assert!(refused.message.contains("Block"), "{}", refused.message);
-        let shared = validate(vec![capability(Mode::MultiNodeMultiWriter)]).await.unwrap().into_inner();
+        let shared = validate(vec![capability(access_mode::Mode::MultiNodeMultiWriter)]).await.unwrap().into_inner();
         assert_eq!(shared.confirmed, None);
         assert!(shared.message.contains("MULTI_NODE_MULTI_WRITER"), "{}", shared.message);
     }
@@ -531,25 +527,25 @@ mod tests {
             ("dirMode", "0750"),
             ("inodesPerGiB", "1000"),
             ("deleteGracePeriod", "24h"),
-            (PARAM_CLAIM_NAMESPACE, "infra"),
-            (PARAM_CLAIM_NAME, "storage-postgres-0"),
+            (request::PARAM_CLAIM_NAMESPACE, "infra"),
+            (request::PARAM_CLAIM_NAME, "storage-postgres-0"),
             ("csi.storage.k8s.io/pv/name", "pv-1"),
         ];
         service.create_volume(create("pv-1", "a", 10 * GIB, &parameters)).await.unwrap();
         let volume = store.get("pv-1").unwrap();
         assert_eq!(
             volume.spec,
-            LocalPathVolumeSpec {
+            api::LocalPathVolumeSpec {
                 pool: "default".into(),
                 size_bytes: 10 * GIB,
-                mobility: Mobility::Floating,
+                mobility: api::Mobility::Floating,
                 node: "a".into(),
                 inodes_per_gib: 1000,
                 dir_mode: "0750".into(),
                 delete_grace_seconds: 86400,
-                access_mode: AccessMode::ReadWriteOnce,
+                access_mode: api::AccessMode::ReadWriteOnce,
                 storage_class: Some("local-kept".into()),
-                claim: Some(Claim { namespace: "infra".into(), name: "storage-postgres-0".into() }),
+                claim: Some(api::Claim { namespace: "infra".into(), name: "storage-postgres-0".into() }),
             }
         );
         assert_eq!(volume.spec.inode_limit(), 10_000);
@@ -561,7 +557,7 @@ mod tests {
     async fn pinned_volume_is_reachable_from_its_node_only() {
         let (service, _) = service();
         let volume = service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap().into_inner().volume.unwrap();
-        assert_eq!(volume.accessible_topology, vec![topology(topology_node(), "a")]);
+        assert_eq!(volume.accessible_topology, vec![topology(crate::topology_node(), "a")]);
         assert_eq!(volume.capacity_bytes as u64, GIB);
         assert_eq!(volume.volume_context.get(CONTEXT_POOL).map(String::as_str), Some("default"));
     }
@@ -571,7 +567,7 @@ mod tests {
         let (service, _) = service();
         let request = create("pv-1", "a", GIB, &[("mobility", "Floating")]);
         let volume = service.create_volume(request).await.unwrap().into_inner().volume.unwrap();
-        assert_eq!(volume.accessible_topology, vec![topology(topology_storage(), "true")]);
+        assert_eq!(volume.accessible_topology, vec![topology(crate::topology_storage(), "true")]);
     }
 
     #[tokio::test]
@@ -580,7 +576,7 @@ mod tests {
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
         // The retry may come after the scheduler has moved on to another node: the volume stays where it is.
         let again = service.create_volume(create("pv-1", "b", GIB, &[])).await.unwrap().into_inner().volume.unwrap();
-        assert_eq!(again.accessible_topology, vec![topology(topology_node(), "a")]);
+        assert_eq!(again.accessible_topology, vec![topology(crate::topology_node(), "a")]);
         assert_eq!(store.volumes.lock().unwrap().len(), 1);
         let error = service.create_volume(create("pv-1", "a", 2 * GIB, &[])).await.unwrap_err();
         assert_eq!(error.code(), Code::AlreadyExists);
@@ -588,7 +584,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn create_asks_for_a_retry_while_the_agent_has_not_made_the_directory() {
-        let store = Arc::new(MemoryStore::default());
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         let service = ControllerService::new(store.clone());
         let error = service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap_err();
@@ -600,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn volume_is_not_created_where_it_does_not_fit() {
         let (service, store) = service();
-        store.add_pool_in_state("c", "default", 100 * GIB, PoolState::NoQuota);
+        store.add_pool_in_state("c", "default", 100 * GIB, api::PoolState::NoQuota);
         service.create_volume(create("pv-1", "a", 60 * GIB, &[])).await.unwrap();
         for (name, node, pool) in
             [("pv-2", "a", "default"), ("pv-3", "c", "default"), ("pv-4", "a", "fast"), ("pv-5", "nowhere", "default")]
@@ -653,7 +649,7 @@ mod tests {
     #[tokio::test]
     async fn capacity_is_what_volume_sizes_leave_of_the_pool() {
         let (service, store) = service();
-        store.add_pool_in_state("c", "default", 100 * GIB, PoolState::NotMountpoint);
+        store.add_pool_in_state("c", "default", 100 * GIB, api::PoolState::NotMountpoint);
         service.create_volume(create("pv-1", "a", 30 * GIB, &[])).await.unwrap();
         service.create_volume(create("pv-2", "a", 20 * GIB, &[])).await.unwrap();
         assert_eq!(free(&service, "a").await, 50 * GIB);
@@ -661,7 +657,7 @@ mod tests {
         assert_eq!(free(&service, "c").await, 0);
         assert_eq!(free(&service, "nowhere").await, 0);
         service
-            .delete_volume(Request::new(DeleteVolumeRequest { volume_id: "pv-1".into(), ..Default::default() }))
+            .delete_volume(Request::new(csi::DeleteVolumeRequest { volume_id: "pv-1".into(), ..Default::default() }))
             .await
             .unwrap();
         assert_eq!(free(&service, "a").await, 80 * GIB);
@@ -692,7 +688,7 @@ mod tests {
         service.create_volume(create("pv-1", "a", 10 * GIB, &[])).await.unwrap();
         // A request for 12 GiB has read the size of the volume. Before it writes, a request for
         // 20 GiB is done.
-        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &MemoryStore| {
+        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &memory::MemoryStore| {
             store.change("pv-1", |v| v.spec.size_bytes = 20 * GIB);
         }));
         let grown = service.controller_expand_volume(expand("pv-1", 12 * GIB)).await.unwrap().into_inner();
@@ -705,7 +701,7 @@ mod tests {
         let (service, store) = service();
         service.create_volume(create("pv-1", "a", 10 * GIB, &[])).await.unwrap();
         // The agent reports the usage between the read and the write.
-        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &MemoryStore| {
+        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &memory::MemoryStore| {
             store.change("pv-1", |v| v.status.as_mut().unwrap().used_bytes = Some(GIB));
         }));
         let grown = service.controller_expand_volume(expand("pv-1", 40 * GIB)).await.unwrap().into_inner();
@@ -737,7 +733,7 @@ mod tests {
         service.controller_publish_volume(publish("pv-1", "a")).await.unwrap();
         // A repeated call for node a has read the volume. Before it writes, the call it repeats
         // is done and the volume is published to node b.
-        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &MemoryStore| {
+        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &memory::MemoryStore| {
             store.change("pv-1", |v| v.status.as_mut().unwrap().attached_node = Some("b".into()));
         }));
         service.controller_unpublish_volume(unpublish("pv-1", "a")).await.unwrap();
@@ -750,7 +746,7 @@ mod tests {
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
         service.controller_publish_volume(publish("pv-1", "a")).await.unwrap();
         // The agent reports the usage between the read and the write.
-        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &MemoryStore| {
+        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &memory::MemoryStore| {
             store.change("pv-1", |v| v.status.as_mut().unwrap().used_bytes = Some(GIB / 2));
         }));
         service.controller_unpublish_volume(unpublish("pv-1", "a")).await.unwrap();
@@ -763,9 +759,9 @@ mod tests {
         let (service, store) = service();
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
         // An agent recreated it from a directory: whose data that is, only the agent has said.
-        let mark = |volume: &mut LocalPathVolume| {
+        let mark = |volume: &mut api::LocalPathVolume| {
             volume.metadata.labels = Some([(crate::restore_label().to_string(), "true".to_string())].into());
-            volume.status.as_mut().unwrap().phase = Some(Phase::Orphaned);
+            volume.status.as_mut().unwrap().phase = Some(api::Phase::Orphaned);
         };
         store.change("pv-1", mark);
         let refused = service.controller_publish_volume(publish("pv-1", "a")).await.unwrap_err();
@@ -792,7 +788,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn delete_returns_when_the_agent_has_removed_the_data() {
         let (service, store) = service();
-        let delete = |name: &str| Request::new(DeleteVolumeRequest { volume_id: name.into(), ..Default::default() });
+        let delete =
+            |name: &str| Request::new(csi::DeleteVolumeRequest { volume_id: name.into(), ..Default::default() });
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
         service.delete_volume(delete("pv-1")).await.unwrap();
         assert!(store.get("pv-1").is_none());
@@ -800,7 +797,7 @@ mod tests {
         service.delete_volume(delete("pv-1")).await.unwrap();
 
         // Without an agent the volume stays, marked for deletion, and the sidecar is asked to retry.
-        let store = Arc::new(MemoryStore::default());
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         store.create_volume("pv-2", store_spec()).await.unwrap();
         let service = ControllerService::new(store.clone());
@@ -810,13 +807,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn volume_of_a_node_that_left_the_cluster_is_deleted_without_its_agent() {
-        let store = Arc::new(MemoryStore::default());
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         store.create_volume("pv-1", store_spec()).await.unwrap();
         store.cluster_nodes.lock().unwrap().remove("a");
         let service = ControllerService::new(store.clone());
         service
-            .delete_volume(Request::new(DeleteVolumeRequest { volume_id: "pv-1".into(), ..Default::default() }))
+            .delete_volume(Request::new(csi::DeleteVolumeRequest { volume_id: "pv-1".into(), ..Default::default() }))
             .await
             .unwrap();
         assert!(store.get("pv-1").is_none());
@@ -826,11 +823,11 @@ mod tests {
     async fn claim_for_a_single_pod_is_recorded_as_such() {
         let (service, store) = service();
         let mut request = create("pv-1", "a", GIB, &[]).into_inner();
-        request.volume_capabilities = vec![capability(Mode::SingleNodeSingleWriter)];
+        request.volume_capabilities = vec![capability(access_mode::Mode::SingleNodeSingleWriter)];
         service.create_volume(Request::new(request)).await.unwrap();
-        assert_eq!(store.get("pv-1").unwrap().spec.access_mode, AccessMode::ReadWriteOncePod);
+        assert_eq!(store.get("pv-1").unwrap().spec.access_mode, api::AccessMode::ReadWriteOncePod);
         service.create_volume(create("pv-2", "a", GIB, &[])).await.unwrap();
-        assert_eq!(store.get("pv-2").unwrap().spec.access_mode, AccessMode::ReadWriteOnce);
+        assert_eq!(store.get("pv-2").unwrap().spec.access_mode, api::AccessMode::ReadWriteOnce);
     }
 
     #[tokio::test]
@@ -838,7 +835,7 @@ mod tests {
         // Without this capability the sidecars send ReadWriteOnce and ReadWriteOncePod as one mode,
         // SINGLE_NODE_WRITER, and a claim for a single pod cannot be told from any other.
         let (service, _) = service();
-        let request = Request::new(ControllerGetCapabilitiesRequest {});
+        let request = Request::new(csi::ControllerGetCapabilitiesRequest {});
         let capabilities = service.controller_get_capabilities(request).await.unwrap().into_inner().capabilities;
         assert!(capabilities.contains(&super::capability(rpc::Type::SingleNodeMultiWriter)), "{capabilities:?}");
     }
@@ -848,9 +845,9 @@ mod tests {
         // What the sidecars send for ReadWriteOnce once the capability is declared.
         let (service, store) = service();
         let mut request = create("pv-1", "a", GIB, &[]).into_inner();
-        request.volume_capabilities = vec![capability(Mode::SingleNodeMultiWriter)];
+        request.volume_capabilities = vec![capability(access_mode::Mode::SingleNodeMultiWriter)];
         service.create_volume(Request::new(request)).await.unwrap();
-        assert_eq!(store.get("pv-1").unwrap().spec.access_mode, AccessMode::ReadWriteOnce);
+        assert_eq!(store.get("pv-1").unwrap().spec.access_mode, api::AccessMode::ReadWriteOnce);
     }
 
     #[test]
@@ -858,30 +855,30 @@ mod tests {
         for (text, seconds) in
             [("0", Some(0)), ("90s", Some(90)), ("30m", Some(1800)), ("24h", Some(86400)), ("7d", Some(604800))]
         {
-            assert_eq!(parse_duration(text), seconds, "{text}");
+            assert_eq!(crate::parse_duration(text), seconds, "{text}");
         }
         for text in ["", "24", "h", "-1h", "+1h", "1.5h", "1w"] {
-            assert_eq!(parse_duration(text), None, "{text}");
+            assert_eq!(crate::parse_duration(text), None, "{text}");
         }
     }
 
-    fn store_spec() -> LocalPathVolumeSpec {
-        LocalPathVolumeSpec {
+    fn store_spec() -> api::LocalPathVolumeSpec {
+        api::LocalPathVolumeSpec {
             pool: "default".into(),
             size_bytes: GIB,
-            mobility: Mobility::Pinned,
+            mobility: api::Mobility::Pinned,
             node: "a".into(),
             inodes_per_gib: 0,
             dir_mode: "0770".into(),
             delete_grace_seconds: 0,
-            access_mode: AccessMode::ReadWriteOnce,
+            access_mode: api::AccessMode::ReadWriteOnce,
             storage_class: None,
             claim: None,
         }
     }
 
     /// What the node a volume is sent to reports about the copy of the volume as it is now.
-    fn reported(store: &MemoryStore, name: &str) -> Option<TransferState> {
+    fn reported(store: &memory::MemoryStore, name: &str) -> Option<api::TransferState> {
         let volume = store.get(name)?;
         let operations = store.operations.lock().unwrap();
         operations.values().find(|operation| operation.syncs(&volume)).and_then(|operation| operation.state())
@@ -889,11 +886,11 @@ mod tests {
 
     /// Nodes a and b with 100 GiB pools and no agents: the test plays them. A floating volume
     /// of `size` is ready on node a.
-    async fn floating_at_rest(size: u64) -> (Arc<ControllerService<MemoryStore>>, Arc<MemoryStore>) {
-        let store = Arc::new(MemoryStore::default());
+    async fn floating_at_rest(size: u64) -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         store.add_pool("b", "default", 100 * GIB);
-        let spec = LocalPathVolumeSpec { mobility: Mobility::Floating, size_bytes: size, ..store_spec() };
+        let spec = api::LocalPathVolumeSpec { mobility: api::Mobility::Floating, size_bytes: size, ..store_spec() };
         store.create_volume("pv-1", spec).await.unwrap();
         store.set_data_node("pv-1", "a").await.unwrap();
         store.report_ready("pv-1", "a");
@@ -902,9 +899,9 @@ mod tests {
         (Arc::new(service), store)
     }
 
-    type Publishing = tokio::task::JoinHandle<Result<Response<ControllerPublishVolumeResponse>, Status>>;
+    type Publishing = tokio::task::JoinHandle<Result<Response<csi::ControllerPublishVolumeResponse>, Status>>;
 
-    fn publishing(service: &Arc<ControllerService<MemoryStore>>, node: &'static str) -> Publishing {
+    fn publishing(service: &Arc<ControllerService<memory::MemoryStore>>, node: &'static str) -> Publishing {
         let service = service.clone();
         tokio::spawn(async move { service.controller_publish_volume(publish("pv-1", node)).await })
     }
@@ -912,7 +909,7 @@ mod tests {
     /// Waits until the volume looks as `expected` says. The tests that wait run with the clock
     /// of the runtime paused: it moves on only when every task is waiting for it, so a sleep
     /// is a number of turns the controller gets, not a guess at how long a busy machine takes.
-    async fn until(store: &MemoryStore, what: &str, expected: impl Fn(&LocalPathVolume) -> bool) {
+    async fn until(store: &memory::MemoryStore, what: &str, expected: impl Fn(&api::LocalPathVolume) -> bool) {
         for _ in 0..500 {
             if expected(&store.get("pv-1").unwrap()) {
                 return;
@@ -942,11 +939,12 @@ mod tests {
 
     /// A floating volume as a driver of an earlier version left it when it was brought back
     /// from a directory on node a and approved: in place, with no node on record.
-    async fn floating_with_no_node_on_record() -> (Arc<ControllerService<MemoryStore>>, Arc<MemoryStore>) {
-        let store = Arc::new(MemoryStore::default());
+    async fn floating_with_no_node_on_record() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>)
+    {
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         store.add_pool("b", "default", 100 * GIB);
-        let spec = LocalPathVolumeSpec { mobility: Mobility::Floating, size_bytes: GIB, ..store_spec() };
+        let spec = api::LocalPathVolumeSpec { mobility: api::Mobility::Floating, size_bytes: GIB, ..store_spec() };
         store.create_volume("pv-1", spec).await.unwrap();
         store.report_ready("pv-1", "a");
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().node, None);
@@ -970,7 +968,7 @@ mod tests {
         let status = store.get("pv-1").unwrap().status.unwrap();
         assert_eq!((status.attached_node, status.moves), (None, 0));
 
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         until(&store, "the volume is handed over to node b", |v| v.data_node() == "b").await;
         assert_eq!(store.get("pv-1").unwrap().moves(), 1);
         store.report_ready("pv-1", "b");
@@ -982,7 +980,7 @@ mod tests {
     async fn volume_that_changes_while_its_node_is_put_on_record_is_not_sent_anywhere() {
         let (service, store) = floating_with_no_node_on_record().await;
         // The agent reports the usage between the read of the call and its write.
-        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &MemoryStore| {
+        *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &memory::MemoryStore| {
             store.change("pv-1", |v| v.status.as_mut().unwrap().used_bytes = Some(GIB));
         }));
         let error = service.controller_publish_volume(publish("pv-1", "b")).await.unwrap_err();
@@ -1003,7 +1001,7 @@ mod tests {
         let (service, store) = floating_with_no_node_on_record().await;
         // A driver of an earlier version had sent the volume to node a without its data, and the
         // agent there found no directory: the data is on some other node, which one nobody knows.
-        store.change("pv-1", |v| v.status.as_mut().unwrap().phase = Some(Phase::Lost));
+        store.change("pv-1", |v| v.status.as_mut().unwrap().phase = Some(api::Phase::Lost));
         let call = publishing(&service, "b");
         until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1037,7 +1035,7 @@ mod tests {
         assert_eq!(store.get("pv-1").unwrap().spec.node, "a", "the volume is not sent anywhere");
 
         service
-            .delete_volume(Request::new(DeleteVolumeRequest { volume_id: "pv-2".into(), ..Default::default() }))
+            .delete_volume(Request::new(csi::DeleteVolumeRequest { volume_id: "pv-2".into(), ..Default::default() }))
             .await
             .unwrap();
         store.age_report("b", Some(600));
@@ -1055,7 +1053,7 @@ mod tests {
         // On its way the volume takes room on both nodes.
         assert_eq!((free(&service, "a").await, free(&service, "b").await), (40 * GIB, 40 * GIB));
 
-        for state in [TransferState::Queued, TransferState::Copying, TransferState::Failed] {
+        for state in [api::TransferState::Queued, api::TransferState::Copying, api::TransferState::Failed] {
             store.report_transfer("pv-1", state, Some("details"));
             tokio::time::sleep(Duration::from_millis(30)).await;
             let volume = store.get("pv-1").unwrap();
@@ -1063,10 +1061,10 @@ mod tests {
             assert!(!call.is_finished(), "{state:?}: the pod must not start yet");
         }
 
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         until(&store, "the volume is handed over to node b", |v| v.data_node() == "b").await;
         let status = store.get("pv-1").unwrap().status.unwrap();
-        assert_eq!((status.moves, status.phase), (1, Some(Phase::Pending)));
+        assert_eq!((status.moves, status.phase), (1, Some(api::Phase::Pending)));
         assert_eq!(reported(&store, "pv-1"), None, "the copy is the volume now");
         assert_eq!(free(&service, "a").await, 100 * GIB, "node a has its room back");
 
@@ -1112,7 +1110,7 @@ mod tests {
     async fn pod_that_comes_back_before_the_volume_left_gets_it_where_it_is() {
         let (service, store) = floating_at_rest(GIB).await;
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
-        store.report_transfer("pv-1", TransferState::Copying, None);
+        store.report_transfer("pv-1", api::TransferState::Copying, None);
 
         service.controller_publish_volume(publish("pv-1", "a")).await.unwrap();
         let volume = store.get("pv-1").unwrap();
@@ -1134,7 +1132,7 @@ mod tests {
         // What node b had reported was about a copy nobody waits for any more.
         assert_eq!(reported(&store, "pv-1"), None);
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         until(&store, "the volume is handed over to node c", |v| v.data_node() == "c").await;
         store.report_ready("pv-1", "c");
         to_c.await.unwrap().unwrap();
@@ -1146,7 +1144,7 @@ mod tests {
         let (service, store) = floating_at_rest(GIB).await;
         // The copy on node b was complete when its pod went away, and no call was there to see it.
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         service.controller_unpublish_volume(unpublish("pv-1", "b")).await.unwrap();
         assert_eq!(store.get("pv-1").unwrap().spec.node, "a");
         assert_eq!(reported(&store, "pv-1"), None);
@@ -1158,7 +1156,7 @@ mod tests {
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a", "the report of the cancelled move must not count");
         assert!(!call.is_finished());
 
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         until(&store, "the volume is handed over to node b", |v| v.data_node() == "b").await;
         store.report_ready("pv-1", "b");
         call.await.unwrap().unwrap();
@@ -1167,7 +1165,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn volume_on_its_way_grows_by_what_both_nodes_have() {
         let (service, store) = floating_at_rest(10 * GIB).await;
-        let neighbour = LocalPathVolumeSpec { node: "b".into(), size_bytes: 85 * GIB, ..store_spec() };
+        let neighbour = api::LocalPathVolumeSpec { node: "b".into(), size_bytes: 85 * GIB, ..store_spec() };
         store.create_volume("pv-2", neighbour).await.unwrap();
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
         // Node a, where the data is, has 90 GiB left; node b, where the volume is sent, has 5.
@@ -1204,8 +1202,8 @@ mod tests {
     }
 
     /// Bytes the volumes take of pool `default` on `node`.
-    fn taken(store: &MemoryStore, node: &str) -> u64 {
-        let volumes: Vec<LocalPathVolume> = store.volumes.lock().unwrap().values().cloned().collect();
+    fn taken(store: &memory::MemoryStore, node: &str) -> u64 {
+        let volumes: Vec<api::LocalPathVolume> = store.volumes.lock().unwrap().values().cloned().collect();
         allocated_in_pool(&volumes, node, "default")
     }
 
@@ -1247,7 +1245,8 @@ mod tests {
 
     #[test]
     fn progress_of_a_move_is_told_in_words() {
-        let mut volume = LocalPathVolume::new("pv-1", LocalPathVolumeSpec { node: "b".into(), ..store_spec() });
+        let mut volume =
+            api::LocalPathVolume::new("pv-1", api::LocalPathVolumeSpec { node: "b".into(), ..store_spec() });
         volume.metadata.generation = Some(3);
         volume.status = Some(crate::api::LocalPathVolumeStatus {
             node: Some("a".into()),
@@ -1265,50 +1264,52 @@ mod tests {
             });
             operation
         };
-        let told = |operation: Option<crate::api::LocalCSIAgentOperation>| progress(&volume, "b", operation.as_ref());
+        let told = |operation: Option<crate::api::LocalCSIAgentOperation>| {
+            relocation::progress(&volume, "b", operation.as_ref())
+        };
         assert_eq!(
             told(None),
-            Notice::normal("VolumeMoving", "waiting for the agent of node b to start copying from node a")
+            events::Notice::normal("VolumeMoving", "waiting for the agent of node b to start copying from node a")
         );
         assert_eq!(
-            told(Some(transfer(TransferState::Copying, Some(GIB + GIB / 2), None))),
-            Notice::normal("VolumeMoving", "copying from node a to node b: 1.5 GiB of about 3.0 GiB")
+            told(Some(transfer(api::TransferState::Copying, Some(GIB + GIB / 2), None))),
+            events::Notice::normal("VolumeMoving", "copying from node a to node b: 1.5 GiB of about 3.0 GiB")
         );
         assert_eq!(
-            told(Some(transfer(TransferState::Copying, None, None))),
-            Notice::normal("VolumeMoving", "copying from node a to node b")
+            told(Some(transfer(api::TransferState::Copying, None, None))),
+            events::Notice::normal("VolumeMoving", "copying from node a to node b")
         );
         assert_eq!(
-            told(Some(transfer(TransferState::Queued, None, Some("node b is receiving other volumes")))),
-            Notice::normal("VolumeMoving", "waiting for its turn: node b is receiving other volumes")
+            told(Some(transfer(api::TransferState::Queued, None, Some("node b is receiving other volumes")))),
+            events::Notice::normal("VolumeMoving", "waiting for its turn: node b is receiving other volumes")
         );
         assert_eq!(
-            told(Some(transfer(TransferState::Failed, None, Some("node a: volume pv-1 is still mounted")))),
-            Notice::warning("VolumeMoveFailed", "node a: volume pv-1 is still mounted; node b tries again")
+            told(Some(transfer(api::TransferState::Failed, None, Some("node a: volume pv-1 is still mounted")))),
+            events::Notice::warning("VolumeMoveFailed", "node a: volume pv-1 is still mounted; node b tries again")
         );
         // A report about a copy from another node is not about this move.
-        let mut other = transfer(TransferState::Copied, None, None);
+        let mut other = transfer(api::TransferState::Copied, None, None);
         other.spec.sync.as_mut().unwrap().source_node = "c".into();
         assert_eq!(told(Some(other)).note, "waiting for the agent of node b to start copying from node a");
         // Nor is one about a copy made before the volume was called back and sent here again.
-        let mut earlier = transfer(TransferState::Copied, None, None);
+        let mut earlier = transfer(api::TransferState::Copied, None, None);
         earlier.spec.volume_generation = 2;
         assert_eq!(told(Some(earlier)).note, "waiting for the agent of node b to start copying from node a");
     }
 
     #[test]
     fn sizes_are_told_in_binary_units() {
-        assert_eq!(human(0), "0 B");
-        assert_eq!(human(1023), "1023 B");
-        assert_eq!(human(1024), "1.0 KiB");
-        assert_eq!(human(1536 * 1024), "1.5 MiB");
-        assert_eq!(human(100 * GIB), "100.0 GiB");
-        assert_eq!(human(5000 * GIB), "4.9 TiB");
+        assert_eq!(relocation::human(0), "0 B");
+        assert_eq!(relocation::human(1023), "1023 B");
+        assert_eq!(relocation::human(1024), "1.0 KiB");
+        assert_eq!(relocation::human(1536 * 1024), "1.5 MiB");
+        assert_eq!(relocation::human(100 * GIB), "100.0 GiB");
+        assert_eq!(relocation::human(5000 * GIB), "4.9 TiB");
     }
 
     /// The reconciler of a controller that leads, or does not, and what tells it which.
     fn relocating(
-        service: &Arc<ControllerService<MemoryStore>>,
+        service: &Arc<ControllerService<memory::MemoryStore>>,
         leads: bool,
     ) -> (tokio::task::JoinHandle<()>, tokio::sync::watch::Sender<bool>) {
         let (leader, leading) = tokio::sync::watch::channel(leads);
@@ -1325,17 +1326,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a", "the copy is not complete yet");
 
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         until(&store, "the volume is handed over to node b", |v| v.data_node() == "b").await;
         let status = store.get("pv-1").unwrap().status.unwrap();
-        assert_eq!((status.moves, status.phase, status.attached_node), (1, Some(Phase::Pending), None));
+        assert_eq!((status.moves, status.phase, status.attached_node), (1, Some(api::Phase::Pending), None));
     }
 
     #[tokio::test(start_paused = true)]
     async fn move_is_called_off_with_no_call_waiting_for_it() {
         let (service, store) = floating_at_rest(GIB).await;
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
-        store.report_transfer("pv-1", TransferState::Copying, None);
+        store.report_transfer("pv-1", api::TransferState::Copying, None);
         // The pod is gone, and so is the call that had sent the volume.
         store.unwanted.lock().unwrap().insert(("pv-1".into(), "b".into()));
         let _reconciler = relocating(&service, true);
@@ -1349,7 +1350,7 @@ mod tests {
     async fn replica_that_does_not_lead_moves_nothing_until_it_does() {
         let (service, store) = floating_at_rest(GIB).await;
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         let before = store.get("pv-1").unwrap().metadata.resource_version;
         let (_reconciler, leader) = relocating(&service, false);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1365,7 +1366,7 @@ mod tests {
         let _reconciler = relocating(&service, true);
         let call = publishing(&service, "b");
         until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         until(&store, "the volume is handed over to node b", |v| v.data_node() == "b").await;
         store.report_ready("pv-1", "b");
         call.await.unwrap().unwrap();
@@ -1380,7 +1381,7 @@ mod tests {
     async fn volume_that_was_handed_over_is_published_when_its_node_has_made_it_the_volume() {
         let (service, store) = floating_at_rest(GIB).await;
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
-        store.report_transfer("pv-1", TransferState::Copied, None);
+        store.report_transfer("pv-1", api::TransferState::Copied, None);
         store.commit_move(&store.get("pv-1").unwrap(), "b").await.unwrap();
 
         let call = publishing(&service, "b");
@@ -1401,10 +1402,10 @@ mod tests {
     /// for a volume to arrive may take hours.
     #[tokio::test(start_paused = true)]
     async fn call_that_waits_for_a_move_is_answered_when_the_controller_stops() {
-        let store = Arc::new(MemoryStore::default());
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         store.add_pool("b", "default", 100 * GIB);
-        let spec = LocalPathVolumeSpec { mobility: Mobility::Floating, size_bytes: GIB, ..store_spec() };
+        let spec = api::LocalPathVolumeSpec { mobility: api::Mobility::Floating, size_bytes: GIB, ..store_spec() };
         store.create_volume("pv-1", spec).await.unwrap();
         store.set_data_node("pv-1", "a").await.unwrap();
         store.report_ready("pv-1", "a");
@@ -1424,7 +1425,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn call_that_waits_for_an_agent_is_answered_when_the_controller_stops() {
         // No agent: the directory of a new volume is never made.
-        let store = Arc::new(MemoryStore::default());
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let service = Arc::new(ControllerService::new(store.clone()).with_stopping(stopping));
@@ -1441,10 +1442,10 @@ mod tests {
 
     /// A volume of 10 GiB whose agent has made it so, on a store without an agent: the test
     /// writes what the agent would.
-    async fn reported_ready() -> (ControllerService<MemoryStore>, Arc<MemoryStore>) {
-        let store = Arc::new(MemoryStore::default());
+    async fn reported_ready() -> (ControllerService<memory::MemoryStore>, Arc<memory::MemoryStore>) {
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
-        store.create_volume("pv-1", LocalPathVolumeSpec { size_bytes: 10 * GIB, ..store_spec() }).await.unwrap();
+        store.create_volume("pv-1", api::LocalPathVolumeSpec { size_bytes: 10 * GIB, ..store_spec() }).await.unwrap();
         store.set_data_node("pv-1", "a").await.unwrap();
         store.report_ready("pv-1", "a");
         let mut service = ControllerService::new(store.clone());
@@ -1458,12 +1459,16 @@ mod tests {
     async fn volume_is_ready_when_its_agent_says_so_of_the_spec_it_has_now() {
         let (_, store) = reported_ready().await;
         store.report_condition("pv-1", "True", "Provisioned", 0);
-        assert!(ready(store.get("pv-1").as_ref()).unwrap());
+        assert!(provision::ready(store.get("pv-1").as_ref()).unwrap());
 
         store.report_condition("pv-1", "True", "Provisioned", 1);
-        assert!(!ready(store.get("pv-1").as_ref()).unwrap(), "said of the spec before the last change");
+        assert!(!provision::ready(store.get("pv-1").as_ref()).unwrap(), "said of the spec before the last change");
         let status = store.get("pv-1").unwrap().status.unwrap();
-        assert_eq!((status.phase, status.capacity_bytes), (Some(Phase::Ready), Some(10 * GIB)), "by these it would be");
+        assert_eq!(
+            (status.phase, status.capacity_bytes),
+            (Some(api::Phase::Ready), Some(10 * GIB)),
+            "by these it would be"
+        );
     }
 
     #[tokio::test]
@@ -1471,17 +1476,17 @@ mod tests {
         let (_, store) = reported_ready().await;
         for (status, reason) in [("False", "PoolNotReady"), ("False", "InvalidDirMode"), ("Unknown", "PoolNotReady")] {
             store.report_condition("pv-1", status, reason, 0);
-            assert!(!ready(store.get("pv-1").as_ref()).unwrap(), "{status} {reason}");
+            assert!(!provision::ready(store.get("pv-1").as_ref()).unwrap(), "{status} {reason}");
         }
         store.report_condition("pv-1", "False", "DirectoryLost", 0);
-        let lost = ready(store.get("pv-1").as_ref()).unwrap_err();
+        let lost = provision::ready(store.get("pv-1").as_ref()).unwrap_err();
         assert_eq!((lost.code(), lost.message()), (Code::DataLoss, "DirectoryLost in words"));
 
         // Brought back and waiting for its approval: in place, as before.
         store.report_condition("pv-1", "False", "AwaitingApproval", 0);
-        assert!(ready(store.get("pv-1").as_ref()).unwrap());
+        assert!(provision::ready(store.get("pv-1").as_ref()).unwrap());
         store.report_condition("pv-1", "False", "AwaitingApproval", 1);
-        assert!(!ready(store.get("pv-1").as_ref()).unwrap());
+        assert!(!provision::ready(store.get("pv-1").as_ref()).unwrap());
     }
 
     #[tokio::test]
@@ -1506,33 +1511,39 @@ mod tests {
         store.commit_move(&store.get("pv-1").unwrap(), "b").await.unwrap();
         let volume = store.get("pv-1").unwrap();
         assert_eq!(volume.condition("Ready"), None);
-        assert!(!ready(Some(&volume)).unwrap());
+        assert!(!provision::ready(Some(&volume)).unwrap());
     }
 
     #[test]
     fn failure_of_the_store_is_answered_by_what_the_sidecar_is_to_do_about_it() {
-        let refused = |code: u16| {
+        let refused = |code: StatusCode| {
             let message = "leases is forbidden".to_string();
-            Status::from(StoreError::Refused { code, reason: "Reason".into(), message })
+            Status::from(store::StoreError::Refused { code, reason: "Reason".into(), message })
         };
         // Another writer was first, the object is there already, or it is gone: repeat and read anew.
-        assert_eq!(refused(409).code(), Code::Aborted);
-        assert_eq!(refused(404).code(), Code::Aborted);
+        assert_eq!(refused(StatusCode::CONFLICT).code(), Code::Aborted);
+        assert_eq!(refused(StatusCode::NOT_FOUND).code(), Code::Aborted);
         // The rights of the service account: no repeat helps.
-        assert_eq!(refused(403).code(), Code::PermissionDenied);
-        assert_eq!(refused(401).code(), Code::PermissionDenied);
+        assert_eq!(refused(StatusCode::FORBIDDEN).code(), Code::PermissionDenied);
+        assert_eq!(refused(StatusCode::UNAUTHORIZED).code(), Code::PermissionDenied);
         // What the driver wrote is not valid.
-        assert_eq!(refused(422).code(), Code::Internal);
-        assert_eq!(refused(400).code(), Code::Internal);
+        assert_eq!(refused(StatusCode::UNPROCESSABLE_ENTITY).code(), Code::Internal);
+        assert_eq!(refused(StatusCode::BAD_REQUEST).code(), Code::Internal);
         // A server that is busy or failing.
-        for code in [429, 500, 503, 504] {
+        for code in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
             assert_eq!(refused(code).code(), Code::Unavailable, "{code}");
         }
-        assert!(refused(403).message().contains("leases is forbidden"), "{}", refused(403).message());
+        let forbidden = refused(StatusCode::FORBIDDEN);
+        assert!(forbidden.message().contains("leases is forbidden"), "{}", forbidden.message());
 
-        let behind = StoreError::NotShown { volume: "pv-1".into(), waited: Duration::from_secs(5) };
+        let behind = store::StoreError::NotShown { volume: "pv-1".into(), waited: Duration::from_secs(5) };
         assert_eq!(Status::from(behind).code(), Code::Unavailable);
-        let unversioned = StoreError::Unversioned { volume: "pv-1".into() };
+        let unversioned = store::StoreError::Unversioned { volume: "pv-1".into() };
         assert_eq!(Status::from(unversioned).code(), Code::Internal);
     }
 
@@ -1569,15 +1580,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn volume_copied_to_a_node_takes_its_room_there_until_the_copy_is_cancelled() {
-        use crate::api::testing::{operation, reported};
-        use crate::api::{OperationType, TransferState};
+        use crate::api;
+        use crate::api::testing;
         let (service, store) = floating_at_rest(10 * GIB).await;
-        let neighbour = LocalPathVolumeSpec { node: "b".into(), size_bytes: 85 * GIB, ..store_spec() };
+        let neighbour = api::LocalPathVolumeSpec { node: "b".into(), size_bytes: 85 * GIB, ..store_spec() };
         store.create_volume("pv-2", neighbour).await.unwrap();
         assert_eq!(free(&service, "b").await, 15 * GIB);
 
         let generation = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
-        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", generation, "a");
+        let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", generation, "a");
         store.operations.lock().unwrap().insert("pv-1-copy".into(), copy);
         // Node b keeps the size of the volume for its copy, not what the copy holds.
         assert_eq!((free(&service, "a").await, free(&service, "b").await), (90 * GIB, 5 * GIB));
@@ -1585,10 +1596,10 @@ mod tests {
         assert_eq!(error.code(), Code::OutOfRange, "{}", error.message());
         assert!(error.message().contains("node b"), "{}", error.message());
 
-        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", generation, "");
+        let cancel = testing::operation("pv-1-cancel", api::OperationType::Cancel, "b", "m-1", "pv-1", generation, "");
         store.operations.lock().unwrap().insert("pv-1-cancel".into(), cancel.clone());
         assert_eq!(free(&service, "b").await, 5 * GIB, "until the cancel is done");
-        let done = reported(cancel, TransferState::Completed, None);
+        let done = testing::reported(cancel, api::TransferState::Completed, None);
         store.operations.lock().unwrap().insert("pv-1-cancel".into(), done);
         assert_eq!(free(&service, "b").await, 15 * GIB);
     }
@@ -1598,12 +1609,16 @@ mod tests {
     /// not deleted under it. Once the migration is cancelled, the move is an ordinary one again.
     #[tokio::test(start_paused = true)]
     async fn volume_a_migration_sends_away_goes_whatever_its_pods_do() {
-        use crate::api::testing::{operation, reported};
-        use crate::api::{OperationType, TransferState};
+        use crate::api;
+        use crate::api::testing;
         let (service, store) = floating_at_rest(GIB).await;
         let before = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
-        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", before, "a");
-        store.operations.lock().unwrap().insert("pv-1-copy".into(), reported(copy, TransferState::Copied, Some(0)));
+        let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", before, "a");
+        store
+            .operations
+            .lock()
+            .unwrap()
+            .insert("pv-1-copy".into(), testing::reported(copy, api::TransferState::Copied, Some(0)));
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
         let sent = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
         // No pod waits for the volume on node b.
@@ -1622,13 +1637,22 @@ mod tests {
         assert_eq!(error.code(), Code::FailedPrecondition, "{}", error.message());
         assert_eq!(store.get("pv-1").unwrap().spec.node, "b", "neither a pod back on node a nor one gone from b");
 
-        let sync = operation(&format!("pv-1-sync-{sent}"), OperationType::Sync, "b", "m-1", "pv-1", sent, "a");
-        store.operations.lock().unwrap().insert("pv-1-sync".into(), reported(sync, TransferState::Copied, Some(0)));
+        let sync =
+            testing::operation(&format!("pv-1-sync-{sent}"), api::OperationType::Sync, "b", "m-1", "pv-1", sent, "a");
+        store
+            .operations
+            .lock()
+            .unwrap()
+            .insert("pv-1-sync".into(), testing::reported(sync, api::TransferState::Copied, Some(0)));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a", "the migration hands its volumes over");
 
-        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", sent, "");
-        store.operations.lock().unwrap().insert("pv-1-cancel".into(), reported(cancel, TransferState::Completed, None));
+        let cancel = testing::operation("pv-1-cancel", api::OperationType::Cancel, "b", "m-1", "pv-1", sent, "");
+        store
+            .operations
+            .lock()
+            .unwrap()
+            .insert("pv-1-cancel".into(), testing::reported(cancel, api::TransferState::Completed, None));
         until(&store, "the move nobody waits for is called back", |v| v.spec.node == "a").await;
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
     }

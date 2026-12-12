@@ -8,34 +8,32 @@
 //! It is an optimisation, never a gate: a pod it has not seen starts all the same, only its
 //! volume may have to travel, and a volume that does not fit is refused when it is attached.
 
-use std::collections::BTreeSet;
-use std::convert::Infallible;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use k8s_openapi::ByteString;
 use k8s_openapi::api::admissionregistration::v1::MutatingWebhookConfiguration;
 use k8s_openapi::api::core::v1::{
     Affinity, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, Pod, PreferredSchedulingTerm,
     Secret,
 };
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::ResourceExt;
 use kube::api::{Api, Patch, PatchParams, PostParams};
+use kube::core::admission;
+use rustls::pki_types::UnixTime;
 use serde_json::json;
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
-use crate::api::{LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility};
-use crate::controller::room_in_pool;
-use crate::store::{Cluster, Inventory, Operations, StoreError};
-use crate::tls::Serving;
+use crate::{api, controller, store, tls};
 
 /// What the scheduler is asked for on behalf of one volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,29 +47,30 @@ pub struct Advice {
 /// What to ask for `volume`; `None` for a volume the scheduler needs no help with. What
 /// `operations` copy to a node takes room there.
 pub fn advice(
-    volume: &LocalPathVolume,
-    nodes: &[LocalPathNode],
-    volumes: &[LocalPathVolume],
-    operations: &[LocalCSIAgentOperation],
+    volume: &api::LocalPathVolume,
+    nodes: &[api::LocalPathNode],
+    volumes: &[api::LocalPathVolume],
+    operations: &[api::LocalCSIAgentOperation],
     unix_now: u64,
     agent_timeout_seconds: u64,
 ) -> Option<Advice> {
-    if volume.spec.mobility != Mobility::Floating || volume.metadata.deletion_timestamp.is_some() {
+    if volume.spec.mobility != api::Mobility::Floating || volume.metadata.deletion_timestamp.is_some() {
         return None;
     }
     let holder = volume.data_node();
     // The volume itself must not count against the node it may already be on its way to, or
     // be copied to.
-    let others: Vec<LocalPathVolume> =
+    let others: Vec<api::LocalPathVolume> =
         volumes.iter().filter(|v| v.metadata.name != volume.metadata.name).cloned().collect();
-    let operations: Vec<LocalCSIAgentOperation> = operations
+    let operations: Vec<api::LocalCSIAgentOperation> = operations
         .iter()
         .filter(|o| volume.metadata.name.as_deref() != Some(o.spec.volume.as_str()))
         .cloned()
         .collect();
-    let fits = |node: &LocalPathNode, name: &str| {
+    let fits = |node: &api::LocalPathNode, name: &str| {
         let pool = &volume.spec.pool;
-        let free = room_in_pool(Some(node), &others, &operations, name, pool, unix_now, agent_timeout_seconds);
+        let free =
+            controller::room_in_pool(Some(node), &others, &operations, name, pool, unix_now, agent_timeout_seconds);
         free.is_ok_and(|free| free >= volume.spec.size_bytes)
     };
     let avoid: BTreeSet<String> = nodes
@@ -175,207 +174,165 @@ pub struct Admission {
     pub migration: Option<String>,
 }
 
-/// The affinity to give a pod created in `namespace`, or `None` to leave it as it is.
-pub async fn affinity_for<S: Inventory + Cluster + Operations>(
-    store: &S,
-    namespace: &str,
-    pod: &Pod,
-    agent_timeout_seconds: u64,
-) -> Result<Option<Affinity>, StoreError> {
-    Ok(admission_for(store, namespace, pod, agent_timeout_seconds).await?.affinity)
-}
-
-/// What to do to a pod created in `namespace`. A volume being migrated binds the pod to the
-/// target of the migration: on any other node the pod would not get the volume. Any other
-/// `Floating` volume draws it to its data.
-pub async fn admission_for<S: Inventory + Cluster + Operations>(
-    store: &S,
-    namespace: &str,
-    pod: &Pod,
-    agent_timeout_seconds: u64,
-) -> Result<Admission, StoreError> {
-    let spec = pod.spec.as_ref();
-    // A pod that names its node is not placed by the scheduler.
-    if spec.is_none_or(|spec| spec.node_name.as_ref().is_some_and(|node| !node.is_empty())) {
-        return Ok(Admission::default());
-    }
-    let mut volumes_of_pod = Vec::new();
-    for claim in claims(pod) {
-        let Some(name) = store.claim_volume(namespace, claim).await? else { continue };
-        if let Some(volume) = store.volume(&name).await? {
-            volumes_of_pod.push(volume);
-        }
-    }
-    if volumes_of_pod.is_empty() {
-        return Ok(Admission::default());
-    }
-    let operations = store.operations().await?;
-    // Bound for a LocalVolumeMigration only: when one is called back, it evicts the pods it
-    // bound. A pod of a `Pinned` volume waits until the PersistentVolume names the target too.
-    let migrated: Vec<(String, String)> = volumes_of_pod
-        .iter()
-        .filter_map(|volume| volume.migration(operations.iter()))
-        .filter(|op| op.of_a_migration())
-        .map(|op| (op.spec.node.clone(), op.spec.client_ref.uid.clone()))
-        .collect();
-    let floating: Vec<&LocalPathVolume> = volumes_of_pod
-        .iter()
-        .filter(|v| v.spec.mobility == Mobility::Floating && v.migration(operations.iter()).is_none())
-        .collect();
-    let original = spec.and_then(|spec| spec.affinity.as_ref());
-    let mut affinity = None;
-    if !floating.is_empty() {
-        let (nodes, volumes) = (store.nodes().await?, store.volumes().await?);
-        let now = crate::unix_now();
-        let advise =
-            |volume: &&LocalPathVolume| advice(volume, &nodes, &volumes, &operations, now, agent_timeout_seconds);
-        let advice: Vec<Advice> = floating.iter().filter_map(advise).collect();
-        affinity = with_advice(original, &advice);
-    }
-    // The volumes of a pod move together: one migration, one target.
-    let Some((target, uid)) = migrated.into_iter().next() else { return Ok(Admission { affinity, migration: None }) };
-    let pinned = with_target(affinity.as_ref().or(original), &target);
-    let affinity = (Some(&pinned) != original).then_some(pinned);
-    Ok(Admission { affinity, migration: Some(uid) })
-}
-
-/// The part of an `admission.k8s.io/v1` AdmissionReview the webhook reads.
-#[derive(serde::Deserialize)]
-struct Review {
-    request: Asked,
-}
-
-#[derive(serde::Deserialize)]
-struct Asked {
-    uid: String,
-    #[serde(default)]
-    namespace: String,
-    #[serde(default)]
-    name: String,
-    object: Option<Pod>,
-}
-
 /// Why a request to the webhook got no review for an answer.
 #[derive(Debug, thiserror::Error)]
 pub enum ReviewError {
     #[error("not an admission review: {0}")]
     NotAReview(#[source] serde_json::Error),
+    #[error("an admission review with no request in it")]
+    NoRequest,
     #[error(transparent)]
     Answer(#[from] serde_json::Error),
-}
-
-/// Answers an admission review of a pod. Whatever goes wrong, the pod is let through unchanged.
-pub async fn review<S: Inventory + Cluster + Operations>(
-    store: &S,
-    body: &[u8],
-    agent_timeout_seconds: u64,
-) -> Result<Vec<u8>, ReviewError> {
-    let Review { request } = serde_json::from_slice(body).map_err(ReviewError::NotAReview)?;
-    let (namespace, name) = (&request.namespace, &request.name);
-    let mut response = json!({"uid": request.uid, "allowed": true});
-    if let Some(pod) = &request.object {
-        match admission_for(store, namespace, pod, agent_timeout_seconds).await {
-            Ok(Admission { affinity: None, migration: None }) => {}
-            Ok(Admission { affinity, migration }) => {
-                // `add` replaces a member that exists.
-                let mut patch = Vec::new();
-                if let Some(affinity) = affinity {
-                    patch.push(json!({"op": "add", "path": "/spec/affinity", "value": affinity}));
-                }
-                if let Some(uid) = &migration {
-                    let key = crate::migration_annotation();
-                    if pod.metadata.annotations.is_none() {
-                        patch.push(json!({"op": "add", "path": "/metadata/annotations", "value": {key: uid}}));
-                    } else {
-                        let path = format!("/metadata/annotations/{}", key.replace('~', "~0").replace('/', "~1"));
-                        patch.push(json!({"op": "add", "path": path, "value": uid}));
-                    }
-                }
-                let patch = serde_json::to_vec(&patch)?;
-                response["patchType"] = json!("JSONPatch");
-                // Bytes travel base64-encoded.
-                response["patch"] = json!(ByteString(patch));
-                if migration.is_some() {
-                    tracing::info!(%namespace, pod = %name, "the pod is bound to the node a migration takes its volumes to");
-                } else {
-                    tracing::info!(%namespace, pod = %name, "the pod is steered to the data of its volumes");
-                }
-            }
-            Err(e) => tracing::warn!(%namespace, pod = %name, error = %e, "the pod is let through as it is"),
-        }
-    }
-    let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response});
-    Ok(serde_json::to_vec(&review)?)
 }
 
 /// Admission reviews are small; a pod with everything in it stays far below this.
 const BODY_LIMIT: usize = 8 << 20;
 
-async fn respond<S: Inventory + Cluster + Operations>(
-    store: &S,
-    request: Request<Incoming>,
-    agent_timeout_seconds: u64,
-) -> Response<Full<Bytes>> {
-    let plain = |status: StatusCode, text: String| {
-        let mut response = Response::new(Full::new(Bytes::from(text)));
-        *response.status_mut() = status;
-        response
-    };
-    if request.method() != Method::POST || request.uri().path() != "/mutate" {
-        return plain(StatusCode::NOT_FOUND, "404 page not found\n".into());
-    }
-    let body = match Limited::new(request.into_body(), BODY_LIMIT).collect().await {
-        Ok(body) => body.to_bytes(),
-        Err(e) => return plain(StatusCode::BAD_REQUEST, format!("{e}\n")),
-    };
-    match review(store, &body, agent_timeout_seconds).await {
-        Ok(answer) => {
-            let mut response = Response::new(Full::new(Bytes::from(answer)));
-            response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
-            response
-        }
-        Err(e) => plain(StatusCode::BAD_REQUEST, format!("{e}\n")),
-    }
+/// The webhook of new pods: steers a pod to the data of its volumes.
+pub struct Webhook<S> {
+    store: Arc<S>,
+    /// A node whose agent has not reported for this long is one a volume cannot move to.
+    agent_timeout: Duration,
 }
 
-/// Serves the webhook over TLS until the process is stopped.
-pub async fn serve<S: Inventory + Cluster + Operations>(
-    address: SocketAddr,
-    tls: Arc<rustls::ServerConfig>,
-    store: Arc<S>,
-    agent_timeout_seconds: u64,
-) -> std::io::Result<()> {
-    let listener = TcpListener::bind(address).await?;
-    let acceptor = TlsAcceptor::from(tls);
-    tracing::info!(%address, "serving the pod webhook");
-    loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                tracing::warn!(error = %e, "accept failed");
-                continue;
+impl<S: store::Inventory + store::Cluster + store::Operations> Webhook<S> {
+    pub fn new(store: Arc<S>) -> Self {
+        Self { store, agent_timeout: controller::DEFAULT_AGENT_TIMEOUT }
+    }
+
+    pub fn with_agent_timeout(mut self, agent_timeout: Duration) -> Self {
+        self.agent_timeout = agent_timeout;
+        self
+    }
+
+    /// The affinity to give a pod created in `namespace`, or `None` to leave it as it is.
+    pub async fn affinity(&self, namespace: &str, pod: &Pod) -> Result<Option<Affinity>, store::StoreError> {
+        Ok(self.admission(namespace, pod).await?.affinity)
+    }
+
+    /// What to do to a pod created in `namespace`. A volume being migrated binds the pod to the
+    /// target of the migration: on any other node the pod would not get the volume. Any other
+    /// `Floating` volume draws it to its data.
+    pub async fn admission(&self, namespace: &str, pod: &Pod) -> Result<Admission, store::StoreError> {
+        let store = self.store.as_ref();
+        let spec = pod.spec.as_ref();
+        // A pod that names its node is not placed by the scheduler.
+        if spec.is_none_or(|spec| spec.node_name.as_ref().is_some_and(|node| !node.is_empty())) {
+            return Ok(Admission::default());
+        }
+        let mut volumes_of_pod = Vec::new();
+        for claim in claims(pod) {
+            let Some(name) = store.claim_volume(namespace, claim).await? else { continue };
+            if let Some(volume) = store.volume(&name).await? {
+                volumes_of_pod.push(volume);
             }
-        };
-        let (acceptor, store) = (acceptor.clone(), store.clone());
-        tokio::spawn(async move {
-            let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await else {
-                return;
+        }
+        if volumes_of_pod.is_empty() {
+            return Ok(Admission::default());
+        }
+        let operations = store.operations().await?;
+        // Bound for a LocalVolumeMigration only: when one is called back, it evicts the pods it
+        // bound. A pod of a `Pinned` volume waits until the PersistentVolume names the target too.
+        let migrated: Vec<(String, String)> = volumes_of_pod
+            .iter()
+            .filter_map(|volume| volume.migration(operations.iter()))
+            .filter(|op| op.of_a_migration())
+            .map(|op| (op.spec.node.clone(), op.spec.client_ref.uid.clone()))
+            .collect();
+        let floating: Vec<&api::LocalPathVolume> = volumes_of_pod
+            .iter()
+            .filter(|v| v.spec.mobility == api::Mobility::Floating && v.migration(operations.iter()).is_none())
+            .collect();
+        let original = spec.and_then(|spec| spec.affinity.as_ref());
+        let mut affinity = None;
+        if !floating.is_empty() {
+            let (nodes, volumes) = (store.nodes().await?, store.volumes().await?);
+            let now = crate::unix_now();
+            let advise = |volume: &&api::LocalPathVolume| {
+                advice(volume, &nodes, &volumes, &operations, now, self.agent_timeout.as_secs())
             };
-            let service = service_fn(move |request: Request<Incoming>| {
-                let store = store.clone();
-                async move { Ok::<_, Infallible>(respond(store.as_ref(), request, agent_timeout_seconds).await) }
-            });
-            let connection = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(30))
-                .serve_connection(TokioIo::new(stream), service);
-            let _ = connection.await;
-        });
+            let advice: Vec<Advice> = floating.iter().filter_map(advise).collect();
+            affinity = with_advice(original, &advice);
+        }
+        // The volumes of a pod move together: one migration, one target.
+        let Some((target, uid)) = migrated.into_iter().next() else {
+            return Ok(Admission { affinity, migration: None });
+        };
+        let pinned = with_target(affinity.as_ref().or(original), &target);
+        let affinity = (Some(&pinned) != original).then_some(pinned);
+        Ok(Admission { affinity, migration: Some(uid) })
+    }
+
+    /// Answers an admission review of a pod. Whatever goes wrong, the pod is let through unchanged.
+    pub async fn review(&self, body: &[u8]) -> Result<Vec<u8>, ReviewError> {
+        let review: admission::AdmissionReview<Pod> = serde_json::from_slice(body).map_err(ReviewError::NotAReview)?;
+        let request: admission::AdmissionRequest<Pod> = review.try_into().map_err(|_| ReviewError::NoRequest)?;
+        let (namespace, name) = (request.namespace.as_deref().unwrap_or_default(), &request.name);
+        let mut response = json!({"uid": request.uid, "allowed": true});
+        if let Some(pod) = &request.object {
+            match self.admission(namespace, pod).await {
+                Ok(Admission { affinity: None, migration: None }) => {}
+                Ok(Admission { affinity, migration }) => {
+                    // `add` replaces a member that exists.
+                    let mut patch = Vec::new();
+                    if let Some(affinity) = affinity {
+                        patch.push(json!({"op": "add", "path": "/spec/affinity", "value": affinity}));
+                    }
+                    if let Some(uid) = &migration {
+                        let key = crate::migration_annotation();
+                        if pod.metadata.annotations.is_none() {
+                            patch.push(json!({"op": "add", "path": "/metadata/annotations", "value": {key: uid}}));
+                        } else {
+                            let path = format!("/metadata/annotations/{}", key.replace('~', "~0").replace('/', "~1"));
+                            patch.push(json!({"op": "add", "path": path, "value": uid}));
+                        }
+                    }
+                    let patch = serde_json::to_vec(&patch)?;
+                    response["patchType"] = json!("JSONPatch");
+                    // Bytes travel base64-encoded. `admission::AdmissionResponse` writes them as an
+                    // array of numbers, so the answer is not built from it.
+                    response["patch"] = json!(ByteString(patch));
+                    if migration.is_some() {
+                        tracing::info!(%namespace, pod = %name, "the pod is bound to the node a migration takes its volumes to");
+                    } else {
+                        tracing::info!(%namespace, pod = %name, "the pod is steered to the data of its volumes");
+                    }
+                }
+                Err(e) => tracing::warn!(%namespace, pod = %name, error = %e, "the pod is let through as it is"),
+            }
+        }
+        let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response});
+        Ok(serde_json::to_vec(&review)?)
+    }
+
+    async fn mutate(State(webhook): State<Arc<Self>>, body: Bytes) -> Response {
+        match webhook.review(&body).await {
+            Ok(answer) => ([(header::CONTENT_TYPE, "application/json")], answer).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
+        }
+    }
+
+    /// `POST /mutate`, the admission reviews of new pods.
+    pub fn router(self) -> Router {
+        Router::new()
+            .route("/mutate", post(Self::mutate))
+            .fallback(crate::http::not_found)
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
+            .with_state(Arc::new(self))
+    }
+
+    /// Serves the webhook over TLS until the process is stopped.
+    pub async fn serve(self, address: SocketAddr, tls: Arc<rustls::ServerConfig>) -> std::io::Result<()> {
+        tracing::info!(%address, "serving the pod webhook");
+        let tls = RustlsAcceptor::new(RustlsConfig::from_config(tls)).handshake_timeout(Duration::from_secs(10));
+        let server = crate::http::server(axum_server::bind(address).acceptor(tls));
+        server.serve(self.router().into_make_service()).await
     }
 }
 
 /// Where the certificate of the webhook lives and who has to trust it.
 pub struct Registration {
+    pub client: kube::Client,
     pub namespace: String,
     /// Secret that keeps the certificate: all replicas of the controller serve the same one.
     pub secret: String,
@@ -389,91 +346,145 @@ const KEY_AUTHORITY: &str = "ca.crt";
 const KEY_CERTIFICATE: &str = "tls.crt";
 const KEY_KEY: &str = "tls.key";
 
+/// The label of a Secret the controller made: such a Secret is made anew when its certificate
+/// is of no use. A Secret without it was put there by somebody else and is never written.
+const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
+/// The value of that label, and the name the controller applies its fields under.
+const MANAGER: &str = "local-path-csi-controller";
+
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// The certificate of the webhook: the one in the Secret, made and stored when there is none.
-pub async fn certificate(client: &kube::Client, registration: &Registration) -> Result<Serving, Error> {
-    let secrets: Api<Secret> = Api::namespaced(client.clone(), &registration.namespace);
-    let stored = |secret: Secret| -> Option<Serving> {
-        let data = secret.data?;
-        let text = |key: &str| String::from_utf8(data.get(key)?.0.clone()).ok();
-        Some(Serving { authority: text(KEY_AUTHORITY)?, certificate: text(KEY_CERTIFICATE)?, key: text(KEY_KEY)? })
-    };
-    // Two replicas may start together: the one that loses the race to create reads again.
-    for _ in 0..5 {
-        if let Some(serving) = secrets.get_opt(&registration.secret).await?.and_then(stored) {
-            return Ok(serving);
-        }
-        let service = format!("{}.{}.svc", registration.service, registration.namespace);
-        let serving = Serving::generate(&[service.clone(), format!("{service}.cluster.local")])?;
-        let secret: Secret = serde_json::from_value(json!({
-            "apiVersion": "v1",
-            "kind": "Secret",
-            "metadata": {"name": registration.secret, "namespace": registration.namespace},
-            "type": "kubernetes.io/tls",
-            "stringData": {KEY_AUTHORITY: serving.authority, KEY_CERTIFICATE: serving.certificate, KEY_KEY: serving.key},
-        }))?;
-        match secrets.create(&PostParams::default(), &secret).await {
+impl Registration {
+    /// Gets the webhook its certificate and tells the API server to trust it. Done once, when
+    /// the controller starts: whatever fails here, the controller does not start.
+    pub async fn register(&self) -> Result<Arc<rustls::ServerConfig>, Error> {
+        let certificate = self.certificate().await?;
+        let tls = certificate.server_config()?;
+        self.trust(&certificate.authority).await?;
+        Ok(tls)
+    }
+
+    /// The name the API server calls the webhook by, and looks for in its certificate.
+    fn host(&self) -> String {
+        format!("{}.{}.svc", self.service, self.namespace)
+    }
+
+    /// The certificate of the webhook. The one in the Secret, when it can be served. One that
+    /// cannot is made anew in a Secret the controller made, and is an error in any other. With
+    /// no Secret there, a certificate is made and stored.
+    pub async fn certificate(&self) -> Result<tls::ServerCertificate, Error> {
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let stale = match secrets.get_opt(&self.secret).await? {
+            None => None,
+            Some(secret) => match self.stored(&secret) {
+                Ok(certificate) => return Ok(certificate),
+                Err(why) if secret.labels().get(MANAGED_BY).map(String::as_str) != Some(MANAGER) => {
+                    let name = &self.secret;
+                    return Err(format!("Secret {name} was not made by the controller, and {why}").into());
+                }
+                Err(why) => {
+                    tracing::warn!(secret = %self.secret, %why, "the certificate of the webhook is made anew");
+                    Some(secret)
+                }
+            },
+        };
+        let host = self.host();
+        let issued = tls::ServerCertificate::generate(&[host.clone(), format!("{host}.cluster.local")])?;
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: Some(self.secret.clone()),
+                namespace: Some(self.namespace.clone()),
+                labels: Some(BTreeMap::from([(MANAGED_BY.into(), MANAGER.into())])),
+                // The Secret is replaced as it was read: one that has changed since is not.
+                resource_version: stale.as_ref().and_then(|stale| stale.metadata.resource_version.clone()),
+                ..ObjectMeta::default()
+            },
+            type_: Some("kubernetes.io/tls".into()),
+            string_data: Some(BTreeMap::from([
+                (KEY_AUTHORITY.into(), issued.authority.clone()),
+                (KEY_CERTIFICATE.into(), issued.certificate.clone()),
+                (KEY_KEY.into(), issued.key.clone()),
+            ])),
+            ..Secret::default()
+        };
+        let written = match stale {
+            Some(_) => secrets.replace(&self.secret, &PostParams::default(), &secret).await,
+            None => secrets.create(&PostParams::default(), &secret).await,
+        };
+        match written {
             Ok(_) => {
-                tracing::info!(secret = %registration.secret, "made a certificate for the webhook");
-                return Ok(serving);
+                tracing::info!(secret = %self.secret, "made a certificate for the webhook");
+                Ok(issued)
             }
-            Err(kube::Error::Api(response)) if response.code == 409 => {
-                // Exists by now, or exists without the keys: the latter is for a person to fix.
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            // Another replica wrote it first: all replicas serve the certificate it made.
+            Err(kube::Error::Api(status)) if status.is_already_exists() || status.is_conflict() => {
+                let secret = secrets.get(&self.secret).await?;
+                self.stored(&secret)
+                    .map_err(|why| format!("Secret {} was written meanwhile, and {why}", self.secret).into())
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => Err(e.into()),
         }
     }
-    Err(format!("Secret {} exists and holds no certificate: delete it", registration.secret).into())
-}
 
-/// Keeps the webhook configuration trusting `authority`, until the process is stopped: an
-/// upgrade of the chart may reset what was written there.
-pub async fn keep_trusted(client: kube::Client, registration: Registration, authority: String) {
-    let configurations: Api<MutatingWebhookConfiguration> = Api::all(client);
-    let bundle = ByteString(authority.into_bytes());
-    loop {
-        let trust = async {
-            let Some(current) = configurations.get_opt(&registration.configuration).await? else {
-                return Err(
-                    format!("MutatingWebhookConfiguration {} does not exist", registration.configuration).into()
-                );
-            };
-            let webhooks = current.webhooks.unwrap_or_default();
-            let stale: Vec<usize> = (0..webhooks.len())
-                .filter(|i| webhooks[*i].client_config.ca_bundle.as_ref() != Some(&bundle))
-                .collect();
-            if stale.is_empty() {
-                return Ok(());
-            }
-            let operations: Vec<_> = stale
-                .iter()
-                .map(|i| json!({"op": "add", "path": format!("/webhooks/{i}/clientConfig/caBundle"), "value": bundle}))
-                .collect();
-            let patch: json_patch::Patch = serde_json::from_value(json!(operations))?;
-            let patch = Patch::Json::<()>(patch);
-            configurations.patch(&registration.configuration, &PatchParams::default(), &patch).await?;
-            tracing::info!(configuration = %registration.configuration, "the API server is told the certificate of the webhook");
-            Ok::<(), Error>(())
+    /// The certificate kept in `secret`, when the webhook can serve it now.
+    fn stored(&self, secret: &Secret) -> Result<tls::ServerCertificate, Error> {
+        let text = |key: &str| {
+            let value = secret.data.as_ref().and_then(|data| data.get(key));
+            let value = value.ok_or_else(|| format!("it has no {key}"))?;
+            String::from_utf8(value.0.clone()).map_err(|_| format!("its {key} is not text"))
         };
-        if let Err(e) = trust.await {
-            tracing::warn!(error = %e, "cannot register the certificate of the webhook");
+        let certificate = tls::ServerCertificate {
+            authority: text(KEY_AUTHORITY)?,
+            certificate: text(KEY_CERTIFICATE)?,
+            key: text(KEY_KEY)?,
+        };
+        let host = self.host();
+        certificate
+            .verify(&host, UnixTime::now())
+            .map_err(|e| format!("its certificate is not one the API server takes for {host}: {e}"))?;
+        certificate.server_config().map_err(|e| format!("its certificate cannot be served: {e}"))?;
+        Ok(certificate)
+    }
+
+    /// Tells the API server the authority of the certificate. The webhook configuration is the
+    /// chart's: the controller applies the one field of each webhook it owns there.
+    pub async fn trust(&self, authority: &str) -> Result<(), Error> {
+        let configurations: Api<MutatingWebhookConfiguration> = Api::all(self.client.clone());
+        let name = &self.configuration;
+        let current = configurations.get_opt(name).await?;
+        let current = current.ok_or_else(|| format!("MutatingWebhookConfiguration {name} does not exist"))?;
+        let bundle = ByteString(authority.as_bytes().to_vec());
+        // Not the typed object: every field of it that is not optional would be applied too.
+        let webhooks: Vec<_> = current
+            .webhooks
+            .unwrap_or_default()
+            .iter()
+            .map(|webhook| json!({"name": webhook.name, "clientConfig": {"caBundle": bundle}}))
+            .collect();
+        if webhooks.is_empty() {
+            return Err(format!("MutatingWebhookConfiguration {name} has no webhooks").into());
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        let applied = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": {"name": name},
+            "webhooks": webhooks,
+        });
+        configurations.patch(name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(&applied)).await?;
+        tracing::info!(configuration = %name, "the API server is told the certificate of the webhook");
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{LocalPathVolumeSpec, LocalPathVolumeStatus};
-    use crate::store::memory::MemoryStore;
+    use crate::store::memory;
 
     const GIB: u64 = 1 << 30;
 
-    fn volume(name: &str, mobility: Mobility, node: &str, size: u64) -> LocalPathVolume {
-        let spec = LocalPathVolumeSpec {
+    fn volume(name: &str, mobility: api::Mobility, node: &str, size: u64) -> api::LocalPathVolume {
+        let spec = api::LocalPathVolumeSpec {
             pool: "default".into(),
             size_bytes: size,
             mobility,
@@ -485,14 +496,14 @@ mod tests {
             storage_class: None,
             claim: None,
         };
-        let mut volume = LocalPathVolume::new(name, spec);
-        volume.status = Some(LocalPathVolumeStatus { node: Some(node.into()), ..Default::default() });
+        let mut volume = api::LocalPathVolume::new(name, spec);
+        volume.status = Some(api::LocalPathVolumeStatus { node: Some(node.into()), ..Default::default() });
         volume
     }
 
     /// Nodes a, b and c with 100 GiB pools; `volumes` are in the store, claims named like them.
-    fn cluster(volumes: &[LocalPathVolume]) -> MemoryStore {
-        let store = MemoryStore::default();
+    fn cluster(volumes: &[api::LocalPathVolume]) -> Arc<memory::MemoryStore> {
+        let store = memory::MemoryStore::default();
         for node in ["a", "b", "c"] {
             store.add_pool(node, "default", 100 * GIB);
         }
@@ -501,7 +512,12 @@ mod tests {
             store.bound.lock().unwrap().insert(("apps".into(), name.clone()), name.clone());
             store.volumes.lock().unwrap().insert(name, volume.clone());
         }
-        store
+        Arc::new(store)
+    }
+
+    /// The webhook over `store`; an agent that has not reported for two minutes is gone.
+    fn webhook(store: &Arc<memory::MemoryStore>) -> Webhook<memory::MemoryStore> {
+        Webhook::new(store.clone()).with_agent_timeout(Duration::from_secs(120))
     }
 
     fn pod(claims: &[&str]) -> Pod {
@@ -525,8 +541,8 @@ mod tests {
 
     #[tokio::test]
     async fn pod_is_drawn_to_the_node_that_holds_its_floating_volume() {
-        let store = cluster(&[volume("data", Mobility::Floating, "b", GIB)]);
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let store = cluster(&[volume("data", api::Mobility::Floating, "b", GIB)]);
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [prefer("b")]}})
@@ -536,12 +552,12 @@ mod tests {
     #[tokio::test]
     async fn pod_is_kept_off_the_nodes_its_volume_cannot_move_to() {
         let store = cluster(&[
-            volume("data", Mobility::Floating, "a", 60 * GIB),
+            volume("data", api::Mobility::Floating, "a", 60 * GIB),
             // Node b is nearly full; node c has room but its agent is silent.
-            volume("other", Mobility::Pinned, "b", 70 * GIB),
+            volume("other", api::Mobility::Pinned, "b", 70 * GIB),
         ]);
         store.age_report("c", Some(600));
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {
@@ -555,10 +571,10 @@ mod tests {
     async fn node_that_holds_the_data_is_never_avoided() {
         // The pool of node a is overbooked (it shrank): the volume is there all the same.
         let store = cluster(&[
-            volume("data", Mobility::Floating, "a", 80 * GIB),
-            volume("other", Mobility::Pinned, "a", 80 * GIB),
+            volume("data", api::Mobility::Floating, "a", 80 * GIB),
+            volume("other", api::Mobility::Pinned, "a", 80 * GIB),
         ]);
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [prefer("a")]}})
@@ -568,10 +584,10 @@ mod tests {
     #[tokio::test]
     async fn volume_on_its_way_to_a_node_fits_there() {
         // 60 of the 100 GiB of node b are spoken for by this very volume.
-        let mut moving = volume("data", Mobility::Floating, "a", 60 * GIB);
+        let mut moving = volume("data", api::Mobility::Floating, "a", 60 * GIB);
         moving.spec.node = "b".into();
         let store = cluster(&[moving]);
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [prefer("a")]}})
@@ -580,20 +596,22 @@ mod tests {
 
     #[tokio::test]
     async fn pods_the_webhook_has_nothing_to_say_about_are_left_alone() {
-        let store =
-            cluster(&[volume("pinned", Mobility::Pinned, "a", GIB), volume("data", Mobility::Floating, "a", GIB)]);
+        let store = cluster(&[
+            volume("pinned", api::Mobility::Pinned, "a", GIB),
+            volume("data", api::Mobility::Floating, "a", GIB),
+        ]);
         // No volumes, a pinned volume, a claim that is not bound, a claim of another driver.
         for claims in [&[][..], &["pinned"], &["unbound"]] {
-            assert_eq!(affinity_for(&store, "apps", &pod(claims), 120).await.unwrap(), None, "{claims:?}");
+            assert_eq!(webhook(&store).affinity("apps", &pod(claims)).await.unwrap(), None, "{claims:?}");
         }
         store.bound.lock().unwrap().insert(("apps".into(), "foreign".into()), "pv-of-another-driver".into());
-        assert_eq!(affinity_for(&store, "apps", &pod(&["foreign"]), 120).await.unwrap(), None);
+        assert_eq!(webhook(&store).affinity("apps", &pod(&["foreign"])).await.unwrap(), None);
         // The same claim name in another namespace is another claim.
-        assert_eq!(affinity_for(&store, "other", &pod(&["data"]), 120).await.unwrap(), None);
+        assert_eq!(webhook(&store).affinity("other", &pod(&["data"])).await.unwrap(), None);
         // A pod that names its node is not scheduled at all.
         let mut placed = pod(&["data"]);
         placed.spec.as_mut().unwrap().node_name = Some("c".into());
-        assert_eq!(affinity_for(&store, "apps", &placed, 120).await.unwrap(), None);
+        assert_eq!(webhook(&store).affinity("apps", &placed).await.unwrap(), None);
     }
 
     #[test]
@@ -641,7 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_answers_with_a_patch_of_the_affinity_and_lets_everything_else_through() {
-        let store = cluster(&[volume("data", Mobility::Floating, "b", GIB)]);
+        let store = cluster(&[volume("data", api::Mobility::Floating, "b", GIB)]);
         let ask = |pod: &Pod| {
             serde_json::to_vec(&json!({
                 "apiVersion": "admission.k8s.io/v1",
@@ -661,7 +679,7 @@ mod tests {
         };
         let answer = |body: Vec<u8>| -> serde_json::Value { serde_json::from_slice(&body).unwrap() };
 
-        let steered = answer(review(&store, &ask(&pod(&["data"])), 120).await.unwrap());
+        let steered = answer(webhook(&store).review(&ask(&pod(&["data"]))).await.unwrap());
         let response = &steered["response"];
         assert_eq!(response["uid"], "705ab4f5-6393-11e8-b7cc-42010a800002");
         assert_eq!(response["allowed"], true);
@@ -671,36 +689,36 @@ mod tests {
         let expected = json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [prefer("b")]}});
         assert_eq!(patch, json!([{"op": "add", "path": "/spec/affinity", "value": expected}]));
 
-        let untouched = answer(review(&store, &ask(&pod(&[])), 120).await.unwrap());
+        let untouched = answer(webhook(&store).review(&ask(&pod(&[]))).await.unwrap());
         assert_eq!(untouched["response"]["allowed"], true);
         assert!(untouched["response"].get("patch").is_none(), "{untouched}");
-        assert!(review(&store, b"not a review", 120).await.is_err());
+        assert!(webhook(&store).review(b"not a review").await.is_err());
     }
 
     #[test]
     fn webhook_certificate_is_issued_for_the_service_by_an_authority_of_its_own() {
         let names = ["local-path-csi-webhook.local-path-csi.svc".to_string()];
-        let serving = Serving::generate(&names).unwrap();
-        assert!(serving.server_config().is_ok());
-        assert_ne!(serving.authority, serving.certificate);
-        for pem in [&serving.authority, &serving.certificate] {
+        let issued = tls::ServerCertificate::generate(&names).unwrap();
+        assert!(issued.server_config().is_ok());
+        assert_ne!(issued.authority, issued.certificate);
+        for pem in [&issued.authority, &issued.certificate] {
             assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"), "{pem}");
         }
-        assert!(serving.key.contains("PRIVATE KEY"));
+        assert!(issued.key.contains("PRIVATE KEY"));
     }
 
     #[tokio::test]
     async fn pod_is_kept_off_a_node_another_volume_is_copied_to_but_not_off_one_its_own_is() {
-        use crate::api::OperationType;
-        use crate::api::testing::operation;
+        use crate::api::testing;
         let store = cluster(&[
-            volume("data", Mobility::Floating, "a", 60 * GIB),
+            volume("data", api::Mobility::Floating, "a", 60 * GIB),
             // Node b has room for one of the two, and is where `big` is copied.
-            volume("big", Mobility::Pinned, "c", 50 * GIB),
+            volume("big", api::Mobility::Pinned, "c", 50 * GIB),
         ]);
-        let copy = |name: &str, volume: &str| operation(name, OperationType::Copy, "b", "m-1", volume, 1, "c");
+        let copy =
+            |name: &str, volume: &str| testing::operation(name, api::OperationType::Copy, "b", "m-1", volume, 1, "c");
         store.operations.lock().unwrap().insert("big-copy".into(), copy("big-copy", "big"));
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {
@@ -711,7 +729,7 @@ mod tests {
 
         store.operations.lock().unwrap().clear();
         store.operations.lock().unwrap().insert("data-copy".into(), copy("data-copy", "data"));
-        let affinity = affinity_for(&store, "apps", &pod(&["data"]), 120).await.unwrap().unwrap();
+        let affinity = webhook(&store).affinity("apps", &pod(&["data"])).await.unwrap().unwrap();
         assert_eq!(
             as_json(&affinity),
             json!({"nodeAffinity": {

@@ -7,12 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::api::{
-    LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, LocalVolumeMigration, Mobility, PoolState, PoolStatus,
-};
-use crate::compression::Traffic;
-use crate::controller::{room_in_pool, taken_in_pool};
-use crate::quota::Usage;
+use crate::{api, compression, controller, quota};
 
 type Labels = Vec<(&'static str, String)>;
 
@@ -43,7 +38,7 @@ pub struct VolumeSample {
     pub size_bytes: u64,
     pub inode_limit: u64,
     /// `None` in a pool without quota.
-    pub usage: Option<Usage>,
+    pub usage: Option<quota::Usage>,
 }
 
 /// The trash of a pool.
@@ -103,12 +98,12 @@ pub struct AgentCounters {
     /// Bytes of the complete copies, summed up; pools without quota add nothing.
     pub transfer_bytes: AtomicU64,
     /// What came through the network for each volume this node has fetched.
-    transfer_traffic: Mutex<BTreeMap<String, Arc<Traffic>>>,
+    transfer_traffic: Mutex<BTreeMap<String, Arc<compression::Traffic>>>,
 }
 
 impl AgentCounters {
     /// The traffic of `volume`: every attempt to fetch it adds to the same counters.
-    pub fn traffic(&self, volume: &str) -> Arc<Traffic> {
+    pub fn traffic(&self, volume: &str) -> Arc<compression::Traffic> {
         self.transfer_traffic.lock().unwrap().entry(volume.to_string()).or_default().clone()
     }
 
@@ -123,25 +118,25 @@ pub fn count(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
-fn state_name(state: PoolState) -> &'static str {
+fn state_name(state: api::PoolState) -> &'static str {
     match state {
-        PoolState::Ready => "Ready",
-        PoolState::Missing => "Missing",
-        PoolState::NotMountpoint => "NotMountpoint",
-        PoolState::NoQuota => "NoQuota",
+        api::PoolState::Ready => "Ready",
+        api::PoolState::Missing => "Missing",
+        api::PoolState::NotMountpoint => "NotMountpoint",
+        api::PoolState::NoQuota => "NoQuota",
     }
 }
 
 /// The metrics page of an agent.
 pub fn agent(
     node: &str,
-    pools: &[PoolStatus],
+    pools: &[api::PoolStatus],
     volumes: &[VolumeSample],
     trash: &[TrashSample],
     counters: &AgentCounters,
 ) -> String {
     let mut page = Page::default();
-    let pool = |p: &PoolStatus| -> Labels { vec![("node", node.to_string()), ("pool", p.name.clone())] };
+    let pool = |p: &api::PoolStatus| -> Labels { vec![("node", node.to_string()), ("pool", p.name.clone())] };
     page.family(
         "local_path_csi_pool_ready",
         "gauge",
@@ -149,7 +144,7 @@ pub fn agent(
         pools.iter().map(|p| {
             let mut labels = pool(p);
             labels.push(("state", state_name(p.state).to_string()));
-            (labels, u64::from(p.state == PoolState::Ready))
+            (labels, u64::from(p.state == api::PoolState::Ready))
         }),
     );
     page.family(
@@ -297,9 +292,9 @@ pub fn agent(
 
 /// The metrics page of the controller: the cluster-wide view, from the custom resources.
 pub fn controller(
-    volumes: &[LocalPathVolume],
-    nodes: &[LocalPathNode],
-    operations: &[LocalCSIAgentOperation],
+    volumes: &[api::LocalPathVolume],
+    nodes: &[api::LocalPathNode],
+    operations: &[api::LocalCSIAgentOperation],
     unix_now: u64,
     agent_timeout_seconds: u64,
 ) -> String {
@@ -308,8 +303,8 @@ pub fn controller(
     let mut counts: BTreeMap<(String, String, &str, String), u64> = BTreeMap::new();
     for volume in volumes {
         let mobility = match volume.spec.mobility {
-            Mobility::Pinned => "Pinned",
-            Mobility::Floating => "Floating",
+            api::Mobility::Pinned => "Pinned",
+            api::Mobility::Floating => "Floating",
         };
         let phase = volume.phase().map(|p| format!("{p:?}")).unwrap_or_else(|| "Pending".into());
         *counts.entry((volume.data_node().to_string(), volume.spec.pool.clone(), mobility, phase)).or_default() += 1;
@@ -330,7 +325,7 @@ pub fn controller(
     );
 
     // Every node that reports, and every node that holds volumes whether it reports or not.
-    let reports: BTreeMap<&str, &LocalPathNode> =
+    let reports: BTreeMap<&str, &api::LocalPathNode> =
         nodes.iter().filter_map(|n| Some((n.metadata.name.as_deref()?, n))).collect();
     let mut names: BTreeSet<&str> = reports.keys().copied().collect();
     names.extend(volumes.iter().map(|v| v.data_node()));
@@ -369,16 +364,17 @@ pub fn controller(
         "local_path_csi_pool_allocated_bytes",
         "gauge",
         "Sum of the sizes of the volumes of the pool, the ones on their way to the node and the ones copied there included.",
-        pools.iter().map(|(node, pool)| (pool_label(node, pool), taken_in_pool(volumes, operations, node, pool))),
+        pools.iter().map(|(node, pool)| (pool_label(node, pool), controller::taken_in_pool(volumes, operations, node, pool))),
     );
     // A volume that is sent to another node than the one that holds its data.
-    let moving: Vec<(&LocalPathVolume, &str)> = volumes.iter().filter_map(|v| Some((v, v.destination()?))).collect();
+    let moving: Vec<(&api::LocalPathVolume, &str)> =
+        volumes.iter().filter_map(|v| Some((v, v.destination()?))).collect();
     // What the node a volume is sent to reports about its copy.
-    let report = |volume: &LocalPathVolume| {
+    let report = |volume: &api::LocalPathVolume| {
         let sync = operations.iter().find(|operation| operation.syncs(volume));
         sync.and_then(|sync| sync.status.as_ref())
     };
-    let move_labels = |volume: &LocalPathVolume, target: &str| -> Labels {
+    let move_labels = |volume: &api::LocalPathVolume, target: &str| -> Labels {
         let claim = volume.spec.claim.as_ref();
         vec![
             ("persistentvolume", volume.metadata.name.clone().unwrap_or_default()),
@@ -416,7 +412,7 @@ pub fn controller(
         "What new volumes and resizes may still take in the pool, as the scheduler is told: 0 for a pool that is not ready or whose agent is not reporting.",
         pools.iter().map(|(node, pool)| {
             let report = reports.get(node).copied();
-            let free = room_in_pool(report, volumes, operations, node, pool, unix_now, agent_timeout_seconds);
+            let free = controller::room_in_pool(report, volumes, operations, node, pool, unix_now, agent_timeout_seconds);
             let free = free.unwrap_or(0);
             (pool_label(node, pool), free)
         }),
@@ -425,9 +421,9 @@ pub fn controller(
 }
 
 /// The part of the metrics page of the controller about migrations.
-pub fn migrations(migrations: &[LocalVolumeMigration]) -> String {
+pub fn migrations(migrations: &[api::LocalVolumeMigration]) -> String {
     let mut page = Page::default();
-    let labels = |migration: &LocalVolumeMigration| -> Labels {
+    let labels = |migration: &api::LocalVolumeMigration| -> Labels {
         vec![
             ("namespace", migration.metadata.namespace.clone().unwrap_or_default()),
             ("name", migration.metadata.name.clone().unwrap_or_default()),
@@ -459,12 +455,11 @@ pub fn migrations(migrations: &[LocalVolumeMigration]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Claim, LocalPathNodeStatus, LocalPathVolumeSpec, LocalPathVolumeStatus, Phase, time};
 
     const GIB: u64 = 1 << 30;
 
-    fn pool_status(name: &str, state: PoolState) -> PoolStatus {
-        PoolStatus {
+    fn pool_status(name: &str, state: api::PoolState) -> api::PoolStatus {
+        api::PoolStatus {
             name: name.into(),
             path: format!("/mnt/{name}"),
             state,
@@ -507,7 +502,7 @@ mod tests {
 
     #[test]
     fn agent_page_describes_pools_volumes_and_trash_of_the_node() {
-        let pools = [pool_status("default", PoolState::Ready), pool_status("broken", PoolState::NoQuota)];
+        let pools = [pool_status("default", api::PoolState::Ready), pool_status("broken", api::PoolState::NoQuota)];
         let volumes = [
             VolumeSample {
                 pool: "default".into(),
@@ -515,7 +510,12 @@ mod tests {
                 claim: Some(("infra".into(), "data".into())),
                 size_bytes: 10 * GIB,
                 inode_limit: 1000,
-                usage: Some(Usage { limit_bytes: 10 * GIB, used_bytes: 4 * GIB, limit_inodes: 1000, used_inodes: 37 }),
+                usage: Some(quota::Usage {
+                    limit_bytes: 10 * GIB,
+                    used_bytes: 4 * GIB,
+                    limit_inodes: 1000,
+                    used_inodes: 37,
+                }),
             },
             VolumeSample {
                 pool: "plain".into(),
@@ -592,8 +592,14 @@ mod tests {
         has(&page.0, r#"m{l="a\"b\\c\nd"} 1"#);
     }
 
-    fn volume(name: &str, node: &str, size: u64, mobility: Mobility, phase: Option<Phase>) -> LocalPathVolume {
-        let spec = LocalPathVolumeSpec {
+    fn volume(
+        name: &str,
+        node: &str,
+        size: u64,
+        mobility: api::Mobility,
+        phase: Option<api::Phase>,
+    ) -> api::LocalPathVolume {
+        let spec = api::LocalPathVolumeSpec {
             pool: "default".into(),
             size_bytes: size,
             mobility,
@@ -603,18 +609,18 @@ mod tests {
             delete_grace_seconds: 0,
             access_mode: Default::default(),
             storage_class: None,
-            claim: Some(Claim { namespace: "infra".into(), name: name.into() }),
+            claim: Some(api::Claim { namespace: "infra".into(), name: name.into() }),
         };
-        let mut volume = LocalPathVolume::new(name, spec);
-        volume.status = Some(LocalPathVolumeStatus { node: Some(node.into()), phase, ..Default::default() });
+        let mut volume = api::LocalPathVolume::new(name, spec);
+        volume.status = Some(api::LocalPathVolumeStatus { node: Some(node.into()), phase, ..Default::default() });
         volume
     }
 
-    fn node(name: &str, reported_seconds_ago: Option<u64>, now: u64) -> LocalPathNode {
-        let mut node = LocalPathNode::new(name, Default::default());
-        node.status = Some(LocalPathNodeStatus {
-            pools: vec![pool_status("default", PoolState::Ready)],
-            reported_at: reported_seconds_ago.map(|ago| time(now - ago)),
+    fn node(name: &str, reported_seconds_ago: Option<u64>, now: u64) -> api::LocalPathNode {
+        let mut node = api::LocalPathNode::new(name, Default::default());
+        node.status = Some(api::LocalPathNodeStatus {
+            pools: vec![pool_status("default", api::PoolState::Ready)],
+            reported_at: reported_seconds_ago.map(|ago| api::time(now - ago)),
             ..Default::default()
         });
         node
@@ -624,12 +630,12 @@ mod tests {
     fn controller_page_shows_what_the_scheduler_is_told_and_which_volumes_are_stranded() {
         let now = 1_795_000_000;
         let volumes = [
-            volume("pv-1", "a", 30 * GIB, Mobility::Pinned, Some(Phase::Ready)),
-            volume("pv-2", "a", 20 * GIB, Mobility::Pinned, Some(Phase::Ready)),
-            volume("pv-3", "a", 10 * GIB, Mobility::Floating, None),
-            volume("pv-4", "silent", 40 * GIB, Mobility::Pinned, Some(Phase::Ready)),
-            volume("pv-5", "silent", 5 * GIB, Mobility::Pinned, Some(Phase::Lost)),
-            volume("pv-6", "vanished", GIB, Mobility::Pinned, Some(Phase::Ready)),
+            volume("pv-1", "a", 30 * GIB, api::Mobility::Pinned, Some(api::Phase::Ready)),
+            volume("pv-2", "a", 20 * GIB, api::Mobility::Pinned, Some(api::Phase::Ready)),
+            volume("pv-3", "a", 10 * GIB, api::Mobility::Floating, None),
+            volume("pv-4", "silent", 40 * GIB, api::Mobility::Pinned, Some(api::Phase::Ready)),
+            volume("pv-5", "silent", 5 * GIB, api::Mobility::Pinned, Some(api::Phase::Lost)),
+            volume("pv-6", "vanished", GIB, api::Mobility::Pinned, Some(api::Phase::Ready)),
         ];
         let nodes = [node("a", Some(10), now), node("silent", Some(500), now), node("idle", Some(1), now)];
         let page = controller(&volumes, &nodes, &[], now, 120);

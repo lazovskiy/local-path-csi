@@ -22,13 +22,7 @@ use tokio::sync::watch;
 use tonic::Status;
 
 use super::ControllerService;
-use crate::api::{
-    CAPABILITY_OPERATIONS, ClientRef, CopySpec, LocalCSIAgentOperation, LocalCSIAgentOperationSpec, LocalPathVolume,
-    LocalVolumeMigration, LocalVolumeMigrationStatus, MigratedVolume, MigrationPhase, Mobility, OperationType, Phase,
-    SyncSpec, TransferState, Verify, time,
-};
-use crate::events::Notice;
-use crate::store::{Eviction, Migrations, Store};
+use crate::{api, events, store};
 
 /// How long the pods may take to let the volumes go when the migration does not say.
 pub const DEFAULT_CUTOVER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -41,7 +35,7 @@ const STRAY_EVICTIONS: u32 = 5;
 
 /// How long the pods of `migration` may take to let the volumes go, in seconds; `None` when the
 /// spec gives no duration.
-fn cutover_timeout(migration: &LocalVolumeMigration) -> Option<u64> {
+fn cutover_timeout(migration: &api::LocalVolumeMigration) -> Option<u64> {
     match migration.spec.cutover_timeout.as_deref() {
         None => Some(DEFAULT_CUTOVER_TIMEOUT.as_secs()),
         Some(text) => crate::parse_duration(text).filter(|seconds| *seconds > 0),
@@ -54,10 +48,10 @@ fn short(uid: &str) -> &str {
 }
 
 /// What the operations of a migration name as their client.
-fn client_ref(migration: &LocalVolumeMigration) -> ClientRef {
-    ClientRef {
-        api_version: LocalVolumeMigration::api_version(&()).into_owned(),
-        kind: LocalVolumeMigration::kind(&()).into_owned(),
+fn client_ref(migration: &api::LocalVolumeMigration) -> api::ClientRef {
+    api::ClientRef {
+        api_version: api::LocalVolumeMigration::api_version(&()).into_owned(),
+        kind: api::LocalVolumeMigration::kind(&()).into_owned(),
         namespace: migration.metadata.namespace.clone(),
         name: migration.metadata.name.clone().unwrap_or_default(),
         uid: migration.metadata.uid.clone().unwrap_or_default(),
@@ -66,44 +60,46 @@ fn client_ref(migration: &LocalVolumeMigration) -> ClientRef {
 
 /// The name of the operation of `kind` a migration asks for `volume`. The `Sync` bears the name
 /// the agent reports a copy to: one per volume and generation.
-fn operation_name(kind: OperationType, volume: &LocalPathVolume, client: &ClientRef) -> String {
+fn operation_name(kind: api::OperationType, volume: &api::LocalPathVolume, client: &api::ClientRef) -> String {
     let name = volume.metadata.name.as_deref().unwrap_or_default();
     match kind {
-        OperationType::Sync => LocalCSIAgentOperation::sync_name(name, volume.metadata.generation.unwrap_or(0)),
-        OperationType::Copy => format!("{name}-copy-{}", short(&client.uid)),
-        OperationType::Cancel | OperationType::Unknown => format!("{name}-cancel-{}", short(&client.uid)),
+        api::OperationType::Sync => {
+            api::LocalCSIAgentOperation::sync_name(name, volume.metadata.generation.unwrap_or(0))
+        }
+        api::OperationType::Copy => format!("{name}-copy-{}", short(&client.uid)),
+        api::OperationType::Cancel | api::OperationType::Unknown => format!("{name}-cancel-{}", short(&client.uid)),
     }
 }
 
 /// The operation of `kind` that `client` asks the agent of `node` for, about `volume` as it is
 /// now. A copy is kept for `retain` seconds after it completes.
 fn operation(
-    client: &ClientRef,
-    kind: OperationType,
-    volume: &LocalPathVolume,
+    client: &api::ClientRef,
+    kind: api::OperationType,
+    volume: &api::LocalPathVolume,
     node: &str,
     retain: u64,
-) -> LocalCSIAgentOperation {
+) -> api::LocalCSIAgentOperation {
     let name = volume.metadata.name.clone().unwrap_or_default();
     let (source, pool) = (volume.data_node().to_string(), volume.spec.pool.clone());
-    let spec = LocalCSIAgentOperationSpec {
+    let spec = api::LocalCSIAgentOperationSpec {
         kind,
         node: node.to_string(),
         client_ref: client.clone(),
         volume: name.clone(),
         volume_generation: volume.metadata.generation.unwrap_or(0),
-        sync: (kind == OperationType::Sync).then(|| SyncSpec {
+        sync: (kind == api::OperationType::Sync).then(|| api::SyncSpec {
             source_node: source.clone(),
             pool: pool.clone(),
-            verify: Some(Verify::Checksum),
+            verify: Some(api::Verify::Checksum),
         }),
-        copy: (kind == OperationType::Copy).then(|| CopySpec {
+        copy: (kind == api::OperationType::Copy).then(|| api::CopySpec {
             source_node: source.clone(),
             pool: pool.clone(),
             retain_for_seconds: retain,
         }),
     };
-    let mut operation = LocalCSIAgentOperation::new(&operation_name(kind, volume, client), spec);
+    let mut operation = api::LocalCSIAgentOperation::new(&operation_name(kind, volume, client), spec);
     operation.metadata.labels = Some(
         [(crate::volume_label().to_string(), name.clone()), (crate::client_label().to_string(), client.uid.clone())]
             .into(),
@@ -112,8 +108,8 @@ fn operation(
     // by the namespaced migration.
     if let Some(uid) = volume.metadata.uid.clone() {
         operation.metadata.owner_references = Some(vec![OwnerReference {
-            api_version: LocalPathVolume::api_version(&()).into_owned(),
-            kind: LocalPathVolume::kind(&()).into_owned(),
+            api_version: api::LocalPathVolume::api_version(&()).into_owned(),
+            kind: api::LocalPathVolume::kind(&()).into_owned(),
             name,
             uid,
             controller: None,
@@ -167,7 +163,7 @@ fn manifest(volume: &PersistentVolume) -> Option<String> {
 
 /// The PersistentVolume that replaces `saved`, its manifest, once the volume is on `node`: the
 /// same name, the same claim with its uid, the same reclaim policy, the size of the volume.
-fn replacement(saved: &PersistentVolume, volume: &LocalPathVolume, node: &str) -> PersistentVolume {
+fn replacement(saved: &PersistentVolume, volume: &api::LocalPathVolume, node: &str) -> PersistentVolume {
     let mut replacement = PersistentVolume::default();
     replacement.metadata.name = saved.metadata.name.clone();
     replacement.metadata.labels = saved.metadata.labels.clone();
@@ -257,9 +253,9 @@ fn listed<T: AsRef<str>>(items: &[T]) -> String {
 }
 
 /// The volumes of a migration as they are now: each as listed at admission and as read.
-type Current = Vec<(MigratedVolume, LocalPathVolume)>;
+type Current = Vec<(api::MigratedVolume, api::LocalPathVolume)>;
 
-impl<S: Store + Migrations> ControllerService<S> {
+impl<S: store::Store + store::Migrations> ControllerService<S> {
     /// Takes every migration one step further, again and again, while this controller leads and
     /// until the process is told to stop.
     pub async fn migrate(self: Arc<Self>, mut leading: watch::Receiver<bool>) {
@@ -294,17 +290,17 @@ impl<S: Store + Migrations> ControllerService<S> {
         }
     }
 
-    async fn step(&self, migration: &LocalVolumeMigration, now: u64) -> Result<(), Status> {
+    async fn step(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         if migration.metadata.deletion_timestamp.is_some() {
             return Ok(());
         }
         match migration.status.as_ref().and_then(|status| status.phase) {
             None => self.admit(migration, now).await,
-            Some(MigrationPhase::Precopying) => self.precopy(migration, now).await,
-            Some(MigrationPhase::CuttingOver) => self.cut_over(migration, now).await,
-            Some(MigrationPhase::Finishing) => self.finish(migration, now).await,
-            Some(MigrationPhase::RollingBack) => self.roll_back(migration, now).await,
-            Some(MigrationPhase::Succeeded | MigrationPhase::Failed | MigrationPhase::Unknown) => Ok(()),
+            Some(api::MigrationPhase::Precopying) => self.precopy(migration, now).await,
+            Some(api::MigrationPhase::CuttingOver) => self.cut_over(migration, now).await,
+            Some(api::MigrationPhase::Finishing) => self.finish(migration, now).await,
+            Some(api::MigrationPhase::RollingBack) => self.roll_back(migration, now).await,
+            Some(api::MigrationPhase::Succeeded | api::MigrationPhase::Failed | api::MigrationPhase::Unknown) => Ok(()),
         }
     }
 
@@ -312,8 +308,8 @@ impl<S: Store + Migrations> ControllerService<S> {
     /// anew on the next pass.
     async fn write(
         &self,
-        migration: &LocalVolumeMigration,
-        status: LocalVolumeMigrationStatus,
+        migration: &api::LocalVolumeMigration,
+        status: api::LocalVolumeMigrationStatus,
     ) -> Result<bool, Status> {
         Ok(self.store.set_migration_status(migration, &status).await?)
     }
@@ -322,10 +318,10 @@ impl<S: Store + Migrations> ControllerService<S> {
     /// through.
     async fn enter(
         &self,
-        migration: &LocalVolumeMigration,
-        phase: MigrationPhase,
-        notice: Notice,
-        change: impl FnOnce(&mut LocalVolumeMigrationStatus),
+        migration: &api::LocalVolumeMigration,
+        phase: api::MigrationPhase,
+        notice: events::Notice,
+        change: impl FnOnce(&mut api::LocalVolumeMigrationStatus),
     ) -> Result<bool, Status> {
         let mut status = migration.status.clone().unwrap_or_default();
         status.phase = Some(phase);
@@ -346,14 +342,14 @@ impl<S: Store + Migrations> ControllerService<S> {
         Ok(written)
     }
 
-    async fn announce(&self, migration: &LocalVolumeMigration, notice: &Notice) {
+    async fn announce(&self, migration: &api::LocalVolumeMigration, notice: &events::Notice) {
         if let Some(events) = &self.events {
             events.migration(migration, notice).await;
         }
     }
 
     /// Says in the message what the migration waits for, when it says something else now.
-    async fn note(&self, migration: &LocalVolumeMigration, message: String) -> Result<(), Status> {
+    async fn note(&self, migration: &api::LocalVolumeMigration, message: String) -> Result<(), Status> {
         let mut status = migration.status.clone().unwrap_or_default();
         if status.message.as_deref() != Some(message.as_str()) {
             status.message = Some(message);
@@ -363,9 +359,9 @@ impl<S: Store + Migrations> ControllerService<S> {
     }
 
     /// Calls the move back, for `reason`.
-    async fn give_up(&self, migration: &LocalVolumeMigration, reason: String) -> Result<(), Status> {
-        let notice = Notice::warning("MigrationRollingBack", format!("the move is called back: {reason}"));
-        self.enter(migration, MigrationPhase::RollingBack, notice, |_| {}).await.map(|_| ())
+    async fn give_up(&self, migration: &api::LocalVolumeMigration, reason: String) -> Result<(), Status> {
+        let notice = events::Notice::warning("MigrationRollingBack", format!("the move is called back: {reason}"));
+        self.enter(migration, api::MigrationPhase::RollingBack, notice, |_| {}).await.map(|_| ())
     }
 
     /// The pods of the namespace that are alive and mount one of `claims`.
@@ -375,7 +371,7 @@ impl<S: Store + Migrations> ControllerService<S> {
     }
 
     /// The LocalPathVolume a claim is bound to, when it is one of this driver.
-    async fn volume_of_claim(&self, namespace: &str, claim: &str) -> Result<Option<LocalPathVolume>, Status> {
+    async fn volume_of_claim(&self, namespace: &str, claim: &str) -> Result<Option<api::LocalPathVolume>, Status> {
         let Some(name) = self.store.claim_volume(namespace, claim).await? else { return Ok(None) };
         Ok(self.store.volume(&name).await?)
     }
@@ -384,7 +380,7 @@ impl<S: Store + Migrations> ControllerService<S> {
     async fn unable(&self, node: &str) -> Result<Option<String>, Status> {
         let local_node = self.store.node(node).await?;
         let status = local_node.as_ref().and_then(|node| node.status.as_ref());
-        let capable = status.is_some_and(|status| status.capabilities.iter().any(|c| c == CAPABILITY_OPERATIONS));
+        let capable = status.is_some_and(|status| status.capabilities.iter().any(|c| c == api::CAPABILITY_OPERATIONS));
         if !capable {
             return Ok(Some(format!(
                 "the agent of node {node} cannot be asked for copies: it is not running, or runs an older version"
@@ -406,7 +402,10 @@ impl<S: Store + Migrations> ControllerService<S> {
     }
 
     /// What the migration is to move, or why it cannot be done.
-    async fn resolve(&self, migration: &LocalVolumeMigration) -> Result<Result<Vec<MigratedVolume>, String>, Status> {
+    async fn resolve(
+        &self,
+        migration: &api::LocalVolumeMigration,
+    ) -> Result<Result<Vec<api::MigratedVolume>, String>, Status> {
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         let target = migration.spec.target_node.as_str();
         if cutover_timeout(migration).is_none() {
@@ -497,7 +496,7 @@ impl<S: Store + Migrations> ControllerService<S> {
             if volume.brought_back() {
                 return refuse("was brought back from its directory and waits for the approval of an administrator");
             }
-            if volume.phase() != Some(Phase::Ready) {
+            if volume.phase() != Some(api::Phase::Ready) {
                 return refuse("is not ready");
             }
             if let Some(node) = volume.destination() {
@@ -507,7 +506,7 @@ impl<S: Store + Migrations> ControllerService<S> {
                 op.spec.volume == name
                     && op.of_a_migration()
                     && op.spec.client_ref.uid != uid
-                    && matches!(op.spec.kind, OperationType::Copy | OperationType::Sync)
+                    && matches!(op.spec.kind, api::OperationType::Copy | api::OperationType::Sync)
                     && op.chain_open(&operations)
             });
             if let Some(other) = other {
@@ -517,7 +516,7 @@ impl<S: Store + Migrations> ControllerService<S> {
             }
             // A pod of a `Pinned` volume goes where its PersistentVolume says, and that is the
             // source until the volume is handed over: the webhook is not needed to keep it there.
-            if volume.spec.mobility == Mobility::Floating && !self.store.webhook_covers(namespace).await? {
+            if volume.spec.mobility == api::Mobility::Floating && !self.store.webhook_covers(namespace).await? {
                 let source = volume.data_node();
                 return refuse(&format!(
                     "follows its pods, and the pod webhook of the driver does not see namespace {namespace}: nothing would keep a new pod off node {source} during the move"
@@ -542,25 +541,26 @@ impl<S: Store + Migrations> ControllerService<S> {
                 }
             }
             let volume_uid = volume.metadata.uid.clone().unwrap_or_default();
-            admitted.push(MigratedVolume { claim, volume: name, volume_uid, source_node: source });
+            admitted.push(api::MigratedVolume { claim, volume: name, volume_uid, source_node: source });
         }
         Ok(Ok(admitted))
     }
 
-    async fn admit(&self, migration: &LocalVolumeMigration, now: u64) -> Result<(), Status> {
+    async fn admit(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let target = migration.spec.target_node.clone();
-        let started = Some(time(now));
+        let started = Some(api::time(now));
         match self.resolve(migration).await? {
             Err(why) => {
-                let notice = Notice::warning("MigrationRefused", why);
-                self.enter(migration, MigrationPhase::Failed, notice, |status| {
+                let notice = events::Notice::warning("MigrationRefused", why);
+                self.enter(migration, api::MigrationPhase::Failed, notice, |status| {
                     (status.started_at, status.completed_at) = (started.clone(), started.clone());
                 })
                 .await?;
             }
             Ok(volumes) if volumes.is_empty() => {
-                let notice = Notice::normal("MigrationSucceeded", format!("the volumes are on node {target} already"));
-                self.enter(migration, MigrationPhase::Succeeded, notice, |status| {
+                let notice =
+                    events::Notice::normal("MigrationSucceeded", format!("the volumes are on node {target} already"));
+                self.enter(migration, api::MigrationPhase::Succeeded, notice, |status| {
                     (status.started_at, status.completed_at) = (started.clone(), started.clone());
                     status.downtime_seconds = Some(0);
                 })
@@ -569,10 +569,15 @@ impl<S: Store + Migrations> ControllerService<S> {
             Ok(volumes) => {
                 let claims: Vec<&str> = volumes.iter().map(|v| v.claim.as_str()).collect();
                 let note = format!("claims {} are copied to node {target} while their pods run", listed(&claims));
-                self.enter(migration, MigrationPhase::Precopying, Notice::normal("MigrationStarted", note), |status| {
-                    status.volumes = volumes;
-                    status.started_at = started;
-                })
+                self.enter(
+                    migration,
+                    api::MigrationPhase::Precopying,
+                    events::Notice::normal("MigrationStarted", note),
+                    |status| {
+                        status.volumes = volumes;
+                        status.started_at = started;
+                    },
+                )
                 .await?;
             }
         }
@@ -580,7 +585,7 @@ impl<S: Store + Migrations> ControllerService<S> {
     }
 
     /// The volumes of the migration as they are now, or why the migration cannot go on with them.
-    async fn current(&self, migration: &LocalVolumeMigration) -> Result<Result<Current, String>, Status> {
+    async fn current(&self, migration: &api::LocalVolumeMigration) -> Result<Result<Current, String>, Status> {
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         let listed = migration.status.as_ref().map(|status| status.volumes.clone()).unwrap_or_default();
         let mut current = Vec::new();
@@ -600,7 +605,7 @@ impl<S: Store + Migrations> ControllerService<S> {
 
     /// The pods that mount the volumes of the migration, alive, on another node than the target
     /// or on none yet.
-    async fn away(&self, migration: &LocalVolumeMigration, current: &Current) -> Result<Vec<Pod>, Status> {
+    async fn away(&self, migration: &api::LocalVolumeMigration, current: &Current) -> Result<Vec<Pod>, Status> {
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         let claims: Vec<String> = current.iter().map(|(entry, _)| entry.claim.clone()).collect();
         let target = migration.spec.target_node.as_str();
@@ -609,7 +614,7 @@ impl<S: Store + Migrations> ControllerService<S> {
 
     /// Copies the volumes to the target while the pods run, then checks that the cutover can
     /// start and starts it.
-    async fn precopy(&self, migration: &LocalVolumeMigration, now: u64) -> Result<(), Status> {
+    async fn precopy(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let current = match self.current(migration).await? {
             Ok(current) => current,
             Err(why) => return self.give_up(migration, why).await,
@@ -621,11 +626,11 @@ impl<S: Store + Migrations> ControllerService<S> {
         let client = client_ref(migration);
         let retain = cutover_timeout(migration).unwrap_or_default() + RETAIN_MARGIN.as_secs();
         let operations = self.store.operations().await?;
-        let has = |volume: &LocalPathVolume| {
-            let name = operation_name(OperationType::Copy, volume, &client);
+        let has = |volume: &api::LocalPathVolume| {
+            let name = operation_name(api::OperationType::Copy, volume, &client);
             operations.iter().find(|op| op.metadata.name.as_deref() == Some(name.as_str())).cloned()
         };
-        let missing: Vec<&LocalPathVolume> = current.iter().map(|(_, v)| v).filter(|v| has(v).is_none()).collect();
+        let missing: Vec<&api::LocalPathVolume> = current.iter().map(|(_, v)| v).filter(|v| has(v).is_none()).collect();
         if !missing.is_empty() {
             // The room is looked at and taken under the lock of every placement.
             let _placing = self.placing.lock().await;
@@ -644,12 +649,13 @@ impl<S: Store + Migrations> ControllerService<S> {
                 }
             }
             for volume in missing {
-                let copy = operation(&client, OperationType::Copy, volume, target, retain);
+                let copy = operation(&client, api::OperationType::Copy, volume, target, retain);
                 self.store.create_operation(&copy).await?;
             }
             return Ok(());
         }
-        let copied = current.iter().filter(|(_, v)| has(v).is_some_and(|op| op.state() == Some(TransferState::Copied)));
+        let copied =
+            current.iter().filter(|(_, v)| has(v).is_some_and(|op| op.state() == Some(api::TransferState::Copied)));
         let copied = copied.count();
         if copied < current.len() {
             let note = format!(
@@ -672,15 +678,15 @@ impl<S: Store + Migrations> ControllerService<S> {
         }
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         for pod in self.away(migration, &current).await? {
-            if let Eviction::Refused(why) = self.store.evict(namespace, pod_name(&pod), true).await? {
+            if let store::Eviction::Refused(why) = self.store.evict(namespace, pod_name(&pod), true).await? {
                 let note = format!("pod {} cannot be evicted now ({why}): waiting", pod_name(&pod));
                 return self.note(migration, note).await;
             }
         }
         let note = format!("the volumes are sent to node {target}, their pods are evicted");
-        let notice = Notice::normal("MigrationCutover", note);
-        self.enter(migration, MigrationPhase::CuttingOver, notice, |status| {
-            status.cutover_started_at = Some(time(now));
+        let notice = events::Notice::normal("MigrationCutover", note);
+        self.enter(migration, api::MigrationPhase::CuttingOver, notice, |status| {
+            status.cutover_started_at = Some(api::time(now));
         })
         .await
         .map(|_| ())
@@ -688,7 +694,7 @@ impl<S: Store + Migrations> ControllerService<S> {
 
     /// Sends the volumes to the target, evicts their pods, runs the last pass and hands the
     /// volumes over, all of them at once.
-    async fn cut_over(&self, migration: &LocalVolumeMigration, now: u64) -> Result<(), Status> {
+    async fn cut_over(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let current = match self.current(migration).await? {
             Ok(current) => current,
             Err(why) => return self.give_up(migration, why).await,
@@ -737,11 +743,11 @@ impl<S: Store + Migrations> ControllerService<S> {
             .collect();
         for pod in before.iter().filter(|pod| !terminating(pod)) {
             match self.store.evict(namespace, pod_name(pod), false).await? {
-                Eviction::Evicted => {
+                store::Eviction::Evicted => {
                     let note = format!("pod {} is evicted: its volumes move to node {target}", pod_name(pod));
-                    self.announce(migration, &Notice::normal("PodEvicted", note)).await;
+                    self.announce(migration, &events::Notice::normal("PodEvicted", note)).await;
                 }
-                Eviction::Refused(why) => {
+                store::Eviction::Refused(why) => {
                     let note = format!("pod {} cannot be evicted now ({why}): trying again", pod_name(pod));
                     return self.note(migration, note).await;
                 }
@@ -760,7 +766,7 @@ impl<S: Store + Migrations> ControllerService<S> {
             let sync = operations.iter().find(|op| op.syncs(volume) && op.spec.client_ref.uid == client.uid);
             match sync {
                 None => self.store.create_operation(&self.last_pass(&client, volume, target).await?).await?,
-                Some(sync) if sync.state() == Some(TransferState::Copied) => copied += 1,
+                Some(sync) if sync.state() == Some(api::TransferState::Copied) => copied += 1,
                 Some(_) => {}
             }
         }
@@ -773,8 +779,11 @@ impl<S: Store + Migrations> ControllerService<S> {
         // The point of no return: the decision is written first, the handover follows it.
         let note = format!("the volumes are handed over to node {target}");
         let downtime = now.saturating_sub(started);
-        let notice = Notice::normal("VolumesHandedOver", note);
-        if self.enter(migration, MigrationPhase::Finishing, notice, |s| s.downtime_seconds = Some(downtime)).await? {
+        let notice = events::Notice::normal("VolumesHandedOver", note);
+        if self
+            .enter(migration, api::MigrationPhase::Finishing, notice, |s| s.downtime_seconds = Some(downtime))
+            .await?
+        {
             for (_, volume) in &current {
                 self.hand_over(volume, target).await?;
             }
@@ -784,7 +793,7 @@ impl<S: Store + Migrations> ControllerService<S> {
 
     /// Hands over what is not yet, brings the pods to the target, and ends the migration once
     /// the target has the volumes.
-    async fn finish(&self, migration: &LocalVolumeMigration, now: u64) -> Result<(), Status> {
+    async fn finish(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let target = migration.spec.target_node.as_str();
         let client = client_ref(migration);
         let status = migration.status.clone().unwrap_or_default();
@@ -803,7 +812,7 @@ impl<S: Store + Migrations> ControllerService<S> {
                 } else {
                     let sync = operations.iter().find(|op| op.syncs(&volume) && op.spec.client_ref.uid == client.uid);
                     match sync {
-                        Some(sync) if sync.state() == Some(TransferState::Copied) => {
+                        Some(sync) if sync.state() == Some(api::TransferState::Copied) => {
                             self.hand_over(&volume, target).await?
                         }
                         Some(_) => {}
@@ -821,7 +830,7 @@ impl<S: Store + Migrations> ControllerService<S> {
             return self.note(migration, format!("handing the volumes over to node {target}")).await;
         }
         let mut pointed = true;
-        for (_, volume) in current.iter().filter(|(_, volume)| volume.spec.mobility == Mobility::Pinned) {
+        for (_, volume) in current.iter().filter(|(_, volume)| volume.spec.mobility == api::Mobility::Pinned) {
             pointed &= self.repin(volume, &client.uid, &operations).await?;
         }
         if !pointed {
@@ -848,8 +857,9 @@ impl<S: Store + Migrations> ControllerService<S> {
             }
             return Ok(());
         }
-        let taken = |v: &LocalPathVolume| {
-            v.phase() == Some(Phase::Ready) && v.status.as_ref().and_then(|s| s.reported_by.as_deref()) == Some(target)
+        let taken = |v: &api::LocalPathVolume| {
+            v.phase() == Some(api::Phase::Ready)
+                && v.status.as_ref().and_then(|s| s.reported_by.as_deref()) == Some(target)
         };
         if !current.iter().all(|(_, volume)| taken(volume)) {
             return self.note(migration, format!("waiting for the agent of node {target} to take the volumes")).await;
@@ -859,13 +869,15 @@ impl<S: Store + Migrations> ControllerService<S> {
         } else {
             format!("the volumes are on node {target}; pods {} keep starting on other nodes", listed(&names))
         };
-        let notice = Notice::normal("MigrationSucceeded", note);
-        self.enter(migration, MigrationPhase::Succeeded, notice, |s| s.completed_at = Some(time(now))).await.map(|_| ())
+        let notice = events::Notice::normal("MigrationSucceeded", note);
+        self.enter(migration, api::MigrationPhase::Succeeded, notice, |s| s.completed_at = Some(api::time(now)))
+            .await
+            .map(|_| ())
     }
 
     /// Calls the move of every volume back and evicts the pods that were bound to the target
     /// for it; then the migration has failed.
-    async fn roll_back(&self, migration: &LocalVolumeMigration, now: u64) -> Result<(), Status> {
+    async fn roll_back(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let target = migration.spec.target_node.as_str();
         let client = client_ref(migration);
         let status = migration.status.clone().unwrap_or_default();
@@ -879,8 +891,9 @@ impl<S: Store + Migrations> ControllerService<S> {
         done &= self.release_pods(namespace, &client.uid).await?;
         if done {
             let note = status.message.clone().unwrap_or_else(|| "the move is called back".into());
-            let notice = Notice::warning("MigrationFailed", note);
-            self.enter(migration, MigrationPhase::Failed, notice, |s| s.completed_at = Some(time(now))).await?;
+            let notice = events::Notice::warning("MigrationFailed", note);
+            self.enter(migration, api::MigrationPhase::Failed, notice, |s| s.completed_at = Some(api::time(now)))
+                .await?;
         } else if self.silent(target).await?.is_some() {
             // The room on the target stays taken until its agent has removed the copies.
             let reason = status.message.clone().unwrap_or_default();
@@ -897,22 +910,22 @@ impl<S: Store + Migrations> ControllerService<S> {
     /// is left to do.
     async fn call_back(
         &self,
-        volume: &LocalPathVolume,
+        volume: &api::LocalPathVolume,
         node: &str,
-        client: &ClientRef,
-        operations: &[LocalCSIAgentOperation],
+        client: &api::ClientRef,
+        operations: &[api::LocalCSIAgentOperation],
     ) -> Result<bool, Status> {
         if volume.metadata.deletion_timestamp.is_some() || volume.data_node() == node {
             return Ok(true);
         }
         let mut done = true;
-        let name = operation_name(OperationType::Cancel, volume, client);
+        let name = operation_name(api::OperationType::Cancel, volume, client);
         match operations.iter().find(|op| op.metadata.name.as_deref() == Some(name.as_str())) {
             None => {
-                self.store.create_operation(&operation(client, OperationType::Cancel, volume, node, 0)).await?;
+                self.store.create_operation(&operation(client, api::OperationType::Cancel, volume, node, 0)).await?;
                 done = false;
             }
-            Some(cancel) => done &= cancel.state() == Some(TransferState::Completed),
+            Some(cancel) => done &= cancel.state() == Some(api::TransferState::Completed),
         }
         if volume.spec.node == node {
             let source = volume.data_node().to_string();
@@ -944,22 +957,22 @@ impl<S: Store + Migrations> ControllerService<S> {
 
     /// Settles what migrations that are gone left on the nodes. A group with a volume handed over
     /// is completed - a group is never split between two nodes - and any other is called back.
-    async fn tidy(&self, migrations: &[LocalVolumeMigration]) -> Result<(), Status> {
+    async fn tidy(&self, migrations: &[api::LocalVolumeMigration]) -> Result<(), Status> {
         let live: BTreeSet<&str> = migrations.iter().filter_map(|m| m.metadata.uid.as_deref()).collect();
         let operations = self.store.operations().await?;
         let volumes = self.store.volumes().await?;
-        let mut groups: BTreeMap<&str, Vec<&LocalCSIAgentOperation>> = BTreeMap::new();
+        let mut groups: BTreeMap<&str, Vec<&api::LocalCSIAgentOperation>> = BTreeMap::new();
         for op in operations.iter().filter(|op| op.of_a_migration() && !live.contains(op.spec.client_ref.uid.as_str()))
         {
             groups.entry(op.spec.client_ref.uid.as_str()).or_default().push(op);
         }
         for (uid, group) in groups {
-            let named = |volume: &LocalPathVolume, op: &LocalCSIAgentOperation| {
+            let named = |volume: &api::LocalPathVolume, op: &api::LocalCSIAgentOperation| {
                 volume.metadata.name.as_deref() == Some(op.spec.volume.as_str())
             };
             let handed = group.iter().any(|op| {
-                op.spec.kind == OperationType::Sync
-                    && op.state() == Some(TransferState::Copied)
+                op.spec.kind == api::OperationType::Sync
+                    && op.state() == Some(api::TransferState::Copied)
                     && volumes.iter().any(|v| named(v, op) && v.data_node() == op.spec.node)
             });
             let mut called_back = false;
@@ -967,7 +980,7 @@ impl<S: Store + Migrations> ControllerService<S> {
                 let fenced = volume.migration(operations.iter()).filter(|op| op.spec.client_ref.uid == uid);
                 let open = group.iter().find(|op| {
                     named(volume, op)
-                        && matches!(op.spec.kind, OperationType::Copy | OperationType::Sync)
+                        && matches!(op.spec.kind, api::OperationType::Copy | api::OperationType::Sync)
                         && op.chain_open(&operations)
                         && !op.cancelled(operations.iter())
                 });
@@ -977,7 +990,7 @@ impl<S: Store + Migrations> ControllerService<S> {
                 if handed && fenced.is_some() {
                     let sync = operations.iter().find(|o| o.syncs(volume) && o.spec.client_ref.uid == uid);
                     match sync {
-                        Some(sync) if sync.state() == Some(TransferState::Copied) => {
+                        Some(sync) if sync.state() == Some(api::TransferState::Copied) => {
                             self.hand_over(volume, &node).await?
                         }
                         Some(_) => {}
@@ -994,15 +1007,15 @@ impl<S: Store + Migrations> ControllerService<S> {
         }
         // A `Pinned` volume a migration that is gone has handed over: its PersistentVolume has
         // to name the node.
-        for volume in volumes.iter().filter(|v| v.spec.mobility == Mobility::Pinned && v.destination().is_none()) {
+        for volume in volumes.iter().filter(|v| v.spec.mobility == api::Mobility::Pinned && v.destination().is_none()) {
             let name = volume.metadata.name.as_deref().unwrap_or_default();
             let handed = operations.iter().find(|op| {
                 op.of_a_migration()
                     && !live.contains(op.spec.client_ref.uid.as_str())
-                    && op.spec.kind == OperationType::Sync
+                    && op.spec.kind == api::OperationType::Sync
                     && op.spec.volume == name
                     && op.spec.node == volume.data_node()
-                    && op.state() == Some(TransferState::Copied)
+                    && op.state() == Some(api::TransferState::Copied)
             });
             if let Some(sync) = handed {
                 self.repin(volume, &sync.spec.client_ref.uid, &operations).await?;
@@ -1016,12 +1029,12 @@ impl<S: Store + Migrations> ControllerService<S> {
     /// target, it is created again from that.
     async fn last_pass(
         &self,
-        client: &ClientRef,
-        volume: &LocalPathVolume,
+        client: &api::ClientRef,
+        volume: &api::LocalPathVolume,
         node: &str,
-    ) -> Result<LocalCSIAgentOperation, Status> {
-        let mut sync = operation(client, OperationType::Sync, volume, node, 0);
-        if volume.spec.mobility == Mobility::Pinned {
+    ) -> Result<api::LocalCSIAgentOperation, Status> {
+        let mut sync = operation(client, api::OperationType::Sync, volume, node, 0);
+        if volume.spec.mobility == api::Mobility::Pinned {
             let name = volume.metadata.name.as_deref().unwrap_or_default();
             if let Some(saved) = self.store.persistent_volume(name).await?.as_ref().and_then(manifest) {
                 sync.metadata.annotations = Some([(crate::persistent_volume_annotation().to_string(), saved)].into());
@@ -1040,9 +1053,9 @@ impl<S: Store + Migrations> ControllerService<S> {
     /// after a restart; none of them harms the volume taken twice.
     async fn repin(
         &self,
-        volume: &LocalPathVolume,
+        volume: &api::LocalPathVolume,
         uid: &str,
-        operations: &[LocalCSIAgentOperation],
+        operations: &[api::LocalCSIAgentOperation],
     ) -> Result<bool, Status> {
         let name = volume.metadata.name.as_deref().unwrap_or_default();
         let node = volume.data_node();
@@ -1079,7 +1092,7 @@ impl<S: Store + Migrations> ControllerService<S> {
             None => {
                 let saved: Option<PersistentVolume> = operations
                     .iter()
-                    .filter(|op| op.spec.kind == OperationType::Sync && op.spec.volume == name)
+                    .filter(|op| op.spec.kind == api::OperationType::Sync && op.spec.volume == name)
                     .filter(|op| op.spec.client_ref.uid == uid)
                     .filter_map(|op| op.metadata.annotations.as_ref()?.get(crate::persistent_volume_annotation()))
                     .find_map(|saved| serde_json::from_str(saved).ok());
@@ -1107,7 +1120,7 @@ impl<S: Store + Migrations> ControllerService<S> {
     }
 }
 
-impl<S: Migrations> ControllerService<S> {
+impl<S: store::Migrations> ControllerService<S> {
     /// The part of the metrics page about migrations.
     pub async fn migration_metrics(&self) -> String {
         match self.store.migrations().await {
@@ -1123,9 +1136,8 @@ impl<S: Migrations> ControllerService<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{LocalPathVolumeSpec, LocalVolumeMigrationSpec};
-    use crate::store::Volumes;
-    use crate::store::memory::MemoryStore;
+    use crate::store::Volumes as _;
+    use crate::store::memory;
 
     const GIB: u64 = 1 << 30;
     /// When the pods of the tests were created.
@@ -1152,22 +1164,22 @@ mod tests {
 
     /// Nodes a and b with agents that can be asked for copies; Floating volumes of `claims` on
     /// node a, ready; pod app-0 of a ReplicaSet uses them there.
-    async fn cluster(claims: &[&str]) -> (Arc<ControllerService<MemoryStore>>, Arc<MemoryStore>) {
-        let store = Arc::new(MemoryStore::default());
+    async fn cluster(claims: &[&str]) -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
+        let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         store.add_pool("b", "default", 100 * GIB);
         for claim in claims {
-            add_volume(&store, claim, Mobility::Floating).await;
+            add_volume(&store, claim, api::Mobility::Floating).await;
         }
         store.add_pod("default", pod("app-0", "a", claims, Some("ReplicaSet")));
         (Arc::new(ControllerService::new(store.clone())), store)
     }
 
     /// A ready volume `pv-<claim>` on node a, bound to claim `claim` of namespace default.
-    async fn add_volume(store: &MemoryStore, claim: &str, mobility: Mobility) {
+    async fn add_volume(store: &memory::MemoryStore, claim: &str, mobility: api::Mobility) {
         let name = format!("pv-{claim}");
         let spec = serde_json::json!({"pool": "default", "sizeBytes": GIB, "node": "a", "dirMode": "0770"});
-        let spec = LocalPathVolumeSpec { mobility, ..serde_json::from_value(spec).unwrap() };
+        let spec = api::LocalPathVolumeSpec { mobility, ..serde_json::from_value(spec).unwrap() };
         store.create_volume(&name, spec).await.unwrap();
         store.set_data_node(&name, "a").await.unwrap();
         store.report_ready(&name, "a");
@@ -1175,49 +1187,49 @@ mod tests {
         store.bound.lock().unwrap().insert(("default".into(), claim.into()), name);
     }
 
-    fn migration(claims: &[&str], timeout: Option<&str>) -> LocalVolumeMigration {
-        let spec = LocalVolumeMigrationSpec {
+    fn migration(claims: &[&str], timeout: Option<&str>) -> api::LocalVolumeMigration {
+        let spec = api::LocalVolumeMigrationSpec {
             claims: claims.iter().map(|c| c.to_string()).collect(),
             pod_selector: None,
             target_node: "b".into(),
             cutover_timeout: timeout.map(str::to_string),
         };
-        let mut migration = LocalVolumeMigration::new("move", spec);
+        let mut migration = api::LocalVolumeMigration::new("move", spec);
         migration.metadata.namespace = Some("default".into());
         migration
     }
 
-    fn status(store: &MemoryStore) -> LocalVolumeMigrationStatus {
+    fn status(store: &memory::MemoryStore) -> api::LocalVolumeMigrationStatus {
         store.migration("default", "move").and_then(|m| m.status).unwrap_or_default()
     }
 
-    fn phase(store: &MemoryStore) -> Option<MigrationPhase> {
+    fn phase(store: &memory::MemoryStore) -> Option<api::MigrationPhase> {
         status(store).phase
     }
 
     /// The agents do what they are asked at once.
-    fn agents(store: &MemoryStore) {
+    fn agents(store: &memory::MemoryStore) {
         for operation in store.operations.lock().unwrap().values_mut() {
             let state = match operation.spec.kind {
-                OperationType::Cancel => TransferState::Completed,
-                _ => TransferState::Copied,
+                api::OperationType::Cancel => api::TransferState::Completed,
+                _ => api::TransferState::Copied,
             };
             operation.status.get_or_insert_with(Default::default).state = Some(state);
         }
     }
 
-    fn operation_named(store: &MemoryStore, name: &str) -> Option<LocalCSIAgentOperation> {
+    fn operation_named(store: &memory::MemoryStore, name: &str) -> Option<api::LocalCSIAgentOperation> {
         store.operations.lock().unwrap().get(name).cloned()
     }
 
     /// Passes of the loop at `now` until the migration is in `phase`, the agents doing their part
     /// between them when `helped`.
     async fn until_phase(
-        service: &ControllerService<MemoryStore>,
-        store: &MemoryStore,
+        service: &ControllerService<memory::MemoryStore>,
+        store: &memory::MemoryStore,
         now: u64,
         helped: bool,
-        expected: MigrationPhase,
+        expected: api::MigrationPhase,
     ) {
         for _ in 0..20 {
             if phase(store) == Some(expected) {
@@ -1237,14 +1249,14 @@ mod tests {
         store.add_migration(migration(&["data", "wal"], None));
 
         service.migrate_once(NOW).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Precopying), "{:?}", status(&store));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Precopying), "{:?}", status(&store));
         let listed: Vec<String> =
             status(&store).volumes.iter().map(|v| format!("{}/{}", v.claim, v.source_node)).collect();
         assert_eq!(listed, ["data/a", "wal/a"]);
 
         service.migrate_once(NOW).await;
         let copy = operation_named(&store, "pv-data-copy-uid-of-m").expect("a warm copy is asked for");
-        assert_eq!((copy.spec.kind, copy.spec.node.as_str()), (OperationType::Copy, "b"));
+        assert_eq!((copy.spec.kind, copy.spec.node.as_str()), (api::OperationType::Copy, "b"));
         assert_eq!(copy.spec.client_ref.kind, "LocalVolumeMigration");
         assert!(copy.spec.copy.unwrap().retain_for_seconds > DEFAULT_CUTOVER_TIMEOUT.as_secs());
         assert!(operation_named(&store, "pv-wal-copy-uid-of-m").is_some());
@@ -1254,7 +1266,7 @@ mod tests {
 
         agents(&store);
         service.migrate_once(NOW).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::CuttingOver));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::CuttingOver));
         service.migrate_once(NOW).await;
         for volume in ["pv-data", "pv-wal"] {
             assert_eq!(store.get(volume).unwrap().spec.node, "b", "{volume} is fenced");
@@ -1264,42 +1276,46 @@ mod tests {
         assert_eq!(*store.evicted.lock().unwrap(), [("default".into(), "app-0".into())]);
         // A pod the ReplicaSet makes meanwhile, bound to the target by the webhook.
         let mut replacement = pod("app-1", "b", &["data", "wal"], Some("ReplicaSet"));
-        replacement.metadata.creation_timestamp = Some(time(NOW + 1));
+        replacement.metadata.creation_timestamp = Some(api::time(NOW + 1));
         store.add_pod("default", replacement);
 
         service.migrate_once(NOW + 5).await;
         let generation = store.get("pv-data").unwrap().metadata.generation.unwrap();
         let sync = operation_named(&store, &format!("pv-data-sync-{generation}")).expect("the last pass");
-        assert_eq!(sync.spec.sync.as_ref().unwrap().verify, Some(Verify::Checksum));
+        assert_eq!(sync.spec.sync.as_ref().unwrap().verify, Some(api::Verify::Checksum));
         assert!(sync.for_migration(&store.get("pv-data").unwrap()));
         assert_eq!(store.get("pv-data").unwrap().data_node(), "a", "not handed over before every pass is done");
 
         agents(&store);
         service.migrate_once(NOW + 7).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Finishing));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Finishing));
         assert_eq!(status(&store).downtime_seconds, Some(7));
         for volume in ["pv-data", "pv-wal"] {
             assert_eq!(store.get(volume).unwrap().data_node(), "b", "{volume} is handed over");
         }
         service.migrate_once(NOW + 8).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Finishing), "until the target has the volumes");
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Finishing), "until the target has the volumes");
         store.report_ready("pv-data", "b");
         store.report_ready("pv-wal", "b");
         service.migrate_once(NOW + 9).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Succeeded), "{:?}", status(&store));
-        assert_eq!(status(&store).completed_at, Some(time(NOW + 9)));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Succeeded), "{:?}", status(&store));
+        assert_eq!(status(&store).completed_at, Some(api::time(NOW + 9)));
         assert_eq!(store.evicted.lock().unwrap().len(), 1, "the pod on the target is left alone");
     }
 
     #[tokio::test]
     async fn migration_that_cannot_be_done_is_refused_and_touches_nothing() {
-        async fn refused(prepare: impl AsyncFnOnce(&MemoryStore), migration: LocalVolumeMigration, why: &str) {
+        async fn refused(
+            prepare: impl AsyncFnOnce(&memory::MemoryStore),
+            migration: api::LocalVolumeMigration,
+            why: &str,
+        ) {
             let (service, store) = cluster(&["data"]).await;
             prepare(&store).await;
             store.add_migration(migration);
             service.migrate_once(NOW).await;
             let status = status(&store);
-            assert_eq!(status.phase, Some(MigrationPhase::Failed), "{why}: {status:?}");
+            assert_eq!(status.phase, Some(api::MigrationPhase::Failed), "{why}: {status:?}");
             let message = status.message.unwrap_or_default();
             assert!(message.contains(why), "{message:?} does not say {why:?}");
             assert!(store.operations.lock().unwrap().is_empty(), "{why}");
@@ -1312,7 +1328,7 @@ mod tests {
             .await;
         refused(
             async |s| {
-                add_volume(s, "wal", Mobility::Floating).await;
+                add_volume(s, "wal", api::Mobility::Floating).await;
                 s.add_pod("default", pod("app-0", "a", &["data", "wal"], Some("ReplicaSet")));
             },
             plain(),
@@ -1341,7 +1357,7 @@ mod tests {
             Some(serde_json::from_value(serde_json::json!({"matchLabels": {"app": "db"}})).unwrap());
         refused(
             async |s| {
-                add_volume(s, "other", Mobility::Floating).await;
+                add_volume(s, "other", api::Mobility::Floating).await;
                 s.add_pod("default", pod("app-1", "b", &["other"], Some("ReplicaSet")));
             },
             selected,
@@ -1357,7 +1373,7 @@ mod tests {
         there.spec.target_node = "a".into();
         store.add_migration(there);
         service.migrate_once(NOW).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Succeeded));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Succeeded));
         assert!(store.operations.lock().unwrap().is_empty());
     }
 
@@ -1370,13 +1386,13 @@ mod tests {
             service.migrate_once(NOW).await;
             agents(&store);
         }
-        assert_eq!(phase(&store), Some(MigrationPhase::Precopying));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Precopying));
         assert!(status(&store).message.unwrap().contains("pod app-0 cannot be evicted now"));
         assert_eq!(store.get("pv-data").unwrap().spec.node, "a", "the volume is not fenced");
         assert!(store.evicted.lock().unwrap().is_empty());
 
         store.guarded.lock().unwrap().clear();
-        until_phase(&service, &store, NOW, true, MigrationPhase::Finishing).await;
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::Finishing).await;
     }
 
     #[tokio::test]
@@ -1390,7 +1406,7 @@ mod tests {
         // The pod went to node c, and its volume follows it.
         store.change("pv-data", |v| v.spec.node = "c".into());
         service.migrate_once(NOW).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Precopying));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Precopying));
         assert!(status(&store).message.unwrap().contains("is on its way to node c"));
         assert_eq!(store.get("pv-data").unwrap().spec.node, "c", "the move after the pod is left alone");
         assert!(store.evicted.lock().unwrap().is_empty());
@@ -1401,7 +1417,7 @@ mod tests {
         let (service, store) = cluster(&["data"]).await;
         store.lingering.lock().unwrap().insert(("default".into(), "app-0".into()));
         store.add_migration(migration(&["data"], Some("10m")));
-        until_phase(&service, &store, NOW, true, MigrationPhase::CuttingOver).await;
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
         for _ in 0..3 {
             service.migrate_once(NOW).await;
         }
@@ -1414,31 +1430,31 @@ mod tests {
         store.add_pod("default", bound);
 
         service.migrate_once(NOW + 600).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::RollingBack));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::RollingBack));
         assert!(status(&store).message.unwrap().contains("not let go within 10m"));
         service.migrate_once(NOW + 601).await;
         let cancel = operation_named(&store, "pv-data-cancel-uid-of-m").expect("the copy on b is cancelled");
-        assert_eq!((cancel.spec.kind, cancel.spec.node.as_str()), (OperationType::Cancel, "b"));
+        assert_eq!((cancel.spec.kind, cancel.spec.node.as_str()), (api::OperationType::Cancel, "b"));
         assert_eq!(store.get("pv-data").unwrap().spec.node, "a", "the volume is sent back");
         assert!(store.pod("default", "app-1").is_none(), "the pod bound to b is evicted");
-        assert_eq!(phase(&store), Some(MigrationPhase::RollingBack), "until the cancel is done");
+        assert_eq!(phase(&store), Some(api::MigrationPhase::RollingBack), "until the cancel is done");
         agents(&store);
         service.migrate_once(NOW + 602).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Failed));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Failed));
         assert_eq!(store.get("pv-data").unwrap().data_node(), "a");
     }
 
     #[tokio::test]
     async fn target_without_room_fails_the_migration_before_anything_is_copied() {
         let (service, store) = cluster(&["data", "wal"]).await;
-        let pools = |store: &MemoryStore, bytes: u64| {
+        let pools = |store: &memory::MemoryStore, bytes: u64| {
             store.nodes.lock().unwrap().get_mut("b").unwrap().status.as_mut().unwrap().pools[0].allocatable_bytes =
                 bytes;
         };
         pools(&store, GIB + GIB / 2);
         store.add_migration(migration(&["data", "wal"], None));
         service.migrate_once(NOW).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Failed), "refused: the two do not fit together");
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Failed), "refused: the two do not fit together");
         assert!(status(&store).message.unwrap().contains("has 1610612736 bytes left, 2147483648 needed"));
 
         // Room taken between the admission and the copies.
@@ -1446,9 +1462,10 @@ mod tests {
         store.add_migration(migration(&["data"], None));
         service.migrate_once(NOW).await;
         pools(&store, GIB / 2);
-        until_phase(&service, &store, NOW, true, MigrationPhase::Failed).await;
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::Failed).await;
         assert!(status(&store).message.unwrap().contains("pool default on node b has"), "{:?}", status(&store));
-        let copies = store.operations.lock().unwrap().values().filter(|op| op.spec.kind == OperationType::Copy).count();
+        let copies =
+            store.operations.lock().unwrap().values().filter(|op| op.spec.kind == api::OperationType::Copy).count();
         assert_eq!(copies, 0);
     }
 
@@ -1457,7 +1474,7 @@ mod tests {
         let (service, store) = cluster(&["data"]).await;
         store.lingering.lock().unwrap().insert(("default".into(), "app-0".into()));
         store.add_migration(migration(&["data"], None));
-        until_phase(&service, &store, NOW, true, MigrationPhase::CuttingOver).await;
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
         service.migrate_once(NOW).await;
         assert_eq!(store.get("pv-data").unwrap().spec.node, "b");
 
@@ -1492,13 +1509,18 @@ mod tests {
     async fn group_deleted_after_one_volume_is_handed_over_is_completed() {
         let (service, store) = cluster(&["data", "wal"]).await;
         store.add_migration(migration(&["data", "wal"], None));
-        until_phase(&service, &store, NOW, true, MigrationPhase::CuttingOver).await;
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
         // The fence, the eviction, the last passes.
         for _ in 0..3 {
             service.migrate_once(NOW).await;
             agents(&store);
         }
-        assert_eq!(phase(&store), Some(MigrationPhase::CuttingOver), "both last passes are done: {:?}", status(&store));
+        assert_eq!(
+            phase(&store),
+            Some(api::MigrationPhase::CuttingOver),
+            "both last passes are done: {:?}",
+            status(&store)
+        );
         // The controller stopped after the first handover, and the migration was deleted.
         service.hand_over(&store.get("pv-data").unwrap(), "b").await.unwrap();
         store.migrations.lock().unwrap().clear();
@@ -1511,11 +1533,11 @@ mod tests {
     async fn pod_of_a_volume_being_migrated_is_bound_to_the_target_and_marked() {
         let (service, store) = cluster(&["data"]).await;
         store.add_migration(migration(&["data"], None));
-        until_phase(&service, &store, NOW, true, MigrationPhase::CuttingOver).await;
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
         service.migrate_once(NOW).await;
         let mut new = pod("app-1", "", &["data"], Some("ReplicaSet"));
         new.spec.as_mut().unwrap().node_name = None;
-        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
         assert_eq!(admission.migration.as_deref(), Some("uid-of-move"));
         let affinity = serde_json::to_value(admission.affinity.unwrap()).unwrap();
         let terms = &affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"];
@@ -1528,9 +1550,9 @@ mod tests {
 
     /// Node a and b; a Pinned volume `pv-data` of claim data on node a with its PersistentVolume,
     /// as csi-provisioner made it; pod app-0 of a ReplicaSet uses it there.
-    async fn pinned() -> (Arc<ControllerService<MemoryStore>>, Arc<MemoryStore>) {
+    async fn pinned() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
         let (service, store) = cluster(&[]).await;
-        add_volume(&store, "data", Mobility::Pinned).await;
+        add_volume(&store, "data", api::Mobility::Pinned).await;
         store.change("pv-data", |v| {
             v.spec.claim =
                 Some(serde_json::from_value(serde_json::json!({"namespace": "default", "name": "data"})).unwrap())
@@ -1559,30 +1581,30 @@ mod tests {
         (service, store)
     }
 
-    fn persistent_volume(store: &MemoryStore) -> PersistentVolume {
+    fn persistent_volume(store: &memory::MemoryStore) -> PersistentVolume {
         store.persistent_volume_named("pv-data").expect("the PersistentVolume")
     }
 
-    fn writes(store: &MemoryStore) -> Vec<String> {
+    fn writes(store: &memory::MemoryStore) -> Vec<String> {
         store.persistent_volume_writes.lock().unwrap().clone()
     }
 
     /// Takes the migration of the pinned volume up to the handover, the pod on node a evicted and
     /// one its ReplicaSet made meanwhile waiting, bound to node b by the webhook.
-    async fn handed_over(service: &ControllerService<MemoryStore>, store: &MemoryStore) {
+    async fn handed_over(service: &ControllerService<memory::MemoryStore>, store: &memory::MemoryStore) {
         store.add_migration(migration(&["data"], None));
-        until_phase(service, store, NOW, true, MigrationPhase::CuttingOver).await;
+        until_phase(service, store, NOW, true, api::MigrationPhase::CuttingOver).await;
         for _ in 0..4 {
             service.migrate_once(NOW).await;
             if store.pod("default", "app-1").is_none() && store.pod("default", "app-0").is_none() {
                 let mut waiting = pod("app-1", "", &["data"], Some("ReplicaSet"));
                 waiting.spec.as_mut().unwrap().node_name = None;
-                waiting.metadata.creation_timestamp = Some(time(NOW + 1));
+                waiting.metadata.creation_timestamp = Some(api::time(NOW + 1));
                 store.add_pod("default", waiting);
             }
             agents(store);
         }
-        until_phase(service, store, NOW + 5, true, MigrationPhase::Finishing).await;
+        until_phase(service, store, NOW + 5, true, api::MigrationPhase::Finishing).await;
         assert_eq!(store.get("pv-data").unwrap().data_node(), "b");
     }
 
@@ -1590,12 +1612,12 @@ mod tests {
     async fn pinned_volume_moves_and_its_persistent_volume_is_replaced_to_name_the_target() {
         let (service, store) = pinned().await;
         store.add_migration(migration(&["data"], None));
-        until_phase(&service, &store, NOW, true, MigrationPhase::CuttingOver).await;
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
         // The pod of a pinned volume is bound to the target once the volume is fenced.
         service.migrate_once(NOW).await;
         let mut new = pod("app-9", "", &["data"], Some("ReplicaSet"));
         new.spec.as_mut().unwrap().node_name = None;
-        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
         assert_eq!(admission.migration.as_deref(), Some("uid-of-move"));
 
         let (service, store) = pinned().await;
@@ -1631,7 +1653,7 @@ mod tests {
 
         store.report_ready("pv-data", "b");
         service.migrate_once(NOW + 11).await;
-        assert_eq!(phase(&store), Some(MigrationPhase::Succeeded), "{:?}", status(&store));
+        assert_eq!(phase(&store), Some(api::MigrationPhase::Succeeded), "{:?}", status(&store));
         assert_eq!(writes(&store).len(), 4, "nothing more is done to it");
     }
 
@@ -1641,7 +1663,7 @@ mod tests {
         store.mutable_node_affinity.store(true, std::sync::atomic::Ordering::SeqCst);
         handed_over(&service, &store).await;
         store.report_ready("pv-data", "b");
-        until_phase(&service, &store, NOW + 10, false, MigrationPhase::Succeeded).await;
+        until_phase(&service, &store, NOW + 10, false, api::MigrationPhase::Succeeded).await;
         assert_eq!(writes(&store), ["patch pv-data"]);
         let patched = persistent_volume(&store);
         assert_eq!(patched.metadata.uid.as_deref(), Some("uid-pv-data"), "the same object");
@@ -1688,7 +1710,7 @@ mod tests {
         let (_, store) = pinned().await;
         store.change("pv-data", |v| v.spec.node = "b".into());
         let copy = |kind: &str| {
-            let mut op = LocalCSIAgentOperation::new(
+            let mut op = api::LocalCSIAgentOperation::new(
                 "pv-data-copy",
                 serde_json::from_value(serde_json::json!({
                     "type": "Copy", "node": "b", "volume": "pv-data", "volumeGeneration": 1,
@@ -1703,10 +1725,10 @@ mod tests {
         let mut new = pod("app-9", "", &["data"], Some("ReplicaSet"));
         new.spec.as_mut().unwrap().node_name = None;
         store.operations.lock().unwrap().insert("pv-data-copy".into(), copy("ConfigMap"));
-        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
         assert_eq!((admission.affinity, admission.migration), (None, None), "a chain of another client");
         store.operations.lock().unwrap().insert("pv-data-copy".into(), copy("LocalVolumeMigration"));
-        let admission = crate::webhook::admission_for(store.as_ref(), "default", &new, 120).await.unwrap();
+        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
         assert_eq!(admission.migration.as_deref(), Some("uid-x"));
     }
 }

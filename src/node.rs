@@ -7,37 +7,27 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
-use crate::api::LocalPathVolume;
-use crate::backend::Pools;
-use crate::config::Config;
-use crate::controller::{CONTEXT_POOL, check_access_type};
-use crate::csi::node_server::Node;
-use crate::csi::node_service_capability::{Rpc, Type, rpc};
-use crate::csi::volume_usage::Unit;
-use crate::csi::{
-    NodeExpandVolumeRequest, NodeExpandVolumeResponse, NodeGetCapabilitiesRequest, NodeGetCapabilitiesResponse,
-    NodeGetInfoRequest, NodeGetInfoResponse, NodeGetVolumeStatsRequest, NodeGetVolumeStatsResponse,
-    NodePublishVolumeRequest, NodePublishVolumeResponse, NodeServiceCapability, NodeStageVolumeRequest,
-    NodeStageVolumeResponse, NodeUnpublishVolumeRequest, NodeUnpublishVolumeResponse, NodeUnstageVolumeRequest,
-    NodeUnstageVolumeResponse, Topology, VolumeUsage,
-};
-use crate::{blocking, mount, pool, topology_node, topology_storage};
+use crate::csi::node_server;
+use crate::csi::node_service_capability;
+use crate::csi::node_service_capability::rpc;
+use crate::csi::volume_usage;
+use crate::{api, backend, config, controller, csi, mount, pool};
 
 pub struct NodeService {
     node_name: String,
-    pools: Pools,
+    pools: backend::Pools,
     /// Where the volumes are read from before one is published; `None` publishes whatever
     /// volume the pool has, without asking where it belongs.
-    records: Option<kube::Api<LocalPathVolume>>,
+    records: Option<kube::Api<api::LocalPathVolume>>,
 }
 
 impl NodeService {
-    pub fn new(node_name: String, config: Arc<Config>) -> Self {
-        Self { node_name, pools: Pools::new(&config), records: None }
+    pub fn new(node_name: String, config: Arc<config::Config>) -> Self {
+        Self { node_name, pools: backend::Pools::new(&config), records: None }
     }
 
     /// Publishes a volume only where the cluster says it is and has to be: see [`fence`].
-    pub fn fenced(self, records: kube::Api<LocalPathVolume>) -> Self {
+    pub fn fenced(self, records: kube::Api<api::LocalPathVolume>) -> Self {
         Self { records: Some(records), ..self }
     }
 }
@@ -49,7 +39,7 @@ impl NodeService {
 /// The cache of the agent is not asked: a volume that has just been sent elsewhere must not be
 /// mounted here while its last copy is read, or the copy would miss what the pod writes. A pod
 /// that comes back to a node the volume has left does not start, whatever placed it there.
-pub fn fence<'a>(record: Option<&'a LocalPathVolume>, name: &str, node: &str) -> Result<&'a str, Status> {
+pub fn fence<'a>(record: Option<&'a api::LocalPathVolume>, name: &str, node: &str) -> Result<&'a str, Status> {
     let Some(volume) = record else {
         return Err(Status::not_found(format!("volume {name} does not exist")));
     };
@@ -101,7 +91,7 @@ fn publish_plan(mountinfo: &str, source: &Path, target: &Path, read_only: bool) 
 
 /// Whether `path` shows volume `volume` of this node: the volume of one of the pools is mounted
 /// there.
-fn published_at(pools: impl Into<Pools>, mountinfo: &str, volume: &str, path: &Path) -> bool {
+fn published_at(pools: impl Into<backend::Pools>, mountinfo: &str, volume: &str, path: &Path) -> bool {
     let shows = |pool: &std::sync::Arc<dyn crate::backend::Backend>| {
         pool.valid_name(volume) && pool.mounted_at(mountinfo, volume).iter().any(|at| at == path)
     };
@@ -112,7 +102,7 @@ fn published_at(pools: impl Into<Pools>, mountinfo: &str, volume: &str, path: &P
 /// sees it. A path the volume is not mounted at - it was unpublished, or never was there - is a
 /// plain directory, and its statistics would be the ones of the disk of the node, given out
 /// for the volume.
-fn statistics(pools: &Pools, request: &NodeGetVolumeStatsRequest) -> Result<pool::Stats, Status> {
+fn statistics(pools: &backend::Pools, request: &csi::NodeGetVolumeStatsRequest) -> Result<pool::Stats, Status> {
     let missing = |what: &'static str| {
         move |e: std::io::Error| match e.kind() {
             ErrorKind::NotFound => Status::not_found(format!("{} does not exist", request.volume_path)),
@@ -132,7 +122,12 @@ fn statistics(pools: &Pools, request: &NodeGetVolumeStatsRequest) -> Result<pool
 }
 
 /// Makes the volume of `request` appear at its target path. Everything here waits for a disk.
-fn publish(pools: &Pools, node_name: &str, pool_name: &str, request: &NodePublishVolumeRequest) -> Result<(), Status> {
+fn publish(
+    pools: &backend::Pools,
+    node_name: &str,
+    pool_name: &str,
+    request: &csi::NodePublishVolumeRequest,
+) -> Result<(), Status> {
     let volume = &request.volume_id;
     let pool = pools.get(pool_name).filter(|pool| pool.valid_name(volume));
     let source = pool.map(|pool| pool.source(volume)).transpose().map_err(|e| internal("look for", volume, e))?;
@@ -159,7 +154,7 @@ fn publish(pools: &Pools, node_name: &str, pool_name: &str, request: &NodePublis
 }
 
 /// Takes the volume away from the target path of `request`, and the path with it.
-fn unpublish(request: &NodeUnpublishVolumeRequest) -> Result<(), Status> {
+fn unpublish(request: &csi::NodeUnpublishVolumeRequest) -> Result<(), Status> {
     let target = Path::new(&request.target_path);
     mount::unmount(target).map_err(|e| internal("unmount", &request.target_path, e))?;
     // remove_dir, not remove_dir_all: if the unmount silently left the volume in place, its
@@ -174,15 +169,18 @@ fn unpublish(request: &NodeUnpublishVolumeRequest) -> Result<(), Status> {
 }
 
 #[tonic::async_trait]
-impl Node for NodeService {
-    async fn node_get_info(&self, _: Request<NodeGetInfoRequest>) -> Result<Response<NodeGetInfoResponse>, Status> {
-        Ok(Response::new(NodeGetInfoResponse {
+impl node_server::Node for NodeService {
+    async fn node_get_info(
+        &self,
+        _: Request<csi::NodeGetInfoRequest>,
+    ) -> Result<Response<csi::NodeGetInfoResponse>, Status> {
+        Ok(Response::new(csi::NodeGetInfoResponse {
             node_id: self.node_name.clone(),
             max_volumes_per_node: 0,
-            accessible_topology: Some(Topology {
+            accessible_topology: Some(csi::Topology {
                 segments: HashMap::from([
-                    (topology_node().to_string(), self.node_name.clone()),
-                    (topology_storage().to_string(), "true".to_string()),
+                    (crate::topology_node().to_string(), self.node_name.clone()),
+                    (crate::topology_storage().to_string(), "true".to_string()),
                 ]),
             }),
         }))
@@ -190,20 +188,21 @@ impl Node for NodeService {
 
     async fn node_get_capabilities(
         &self,
-        _: Request<NodeGetCapabilitiesRequest>,
-    ) -> Result<Response<NodeGetCapabilitiesResponse>, Status> {
-        let capability =
-            |kind: rpc::Type| NodeServiceCapability { r#type: Some(Type::Rpc(Rpc { r#type: kind.into() })) };
+        _: Request<csi::NodeGetCapabilitiesRequest>,
+    ) -> Result<Response<csi::NodeGetCapabilitiesResponse>, Status> {
+        let capability = |kind: rpc::Type| csi::NodeServiceCapability {
+            r#type: Some(node_service_capability::Type::Rpc(node_service_capability::Rpc { r#type: kind.into() })),
+        };
         // The second one is what the controller declares too: the kubelet asks the node how to
         // name the access mode of a ReadWriteOncePod claim.
         let capabilities = vec![capability(rpc::Type::GetVolumeStats), capability(rpc::Type::SingleNodeMultiWriter)];
-        Ok(Response::new(NodeGetCapabilitiesResponse { capabilities }))
+        Ok(Response::new(csi::NodeGetCapabilitiesResponse { capabilities }))
     }
 
     async fn node_publish_volume(
         &self,
-        request: Request<NodePublishVolumeRequest>,
-    ) -> Result<Response<NodePublishVolumeResponse>, Status> {
+        request: Request<csi::NodePublishVolumeRequest>,
+    ) -> Result<Response<csi::NodePublishVolumeResponse>, Status> {
         let request = request.into_inner();
         if request.volume_id.is_empty() || request.target_path.is_empty() {
             return Err(Status::invalid_argument("volume id and target path are required"));
@@ -211,9 +210,9 @@ impl Node for NodeService {
         // The mount options of a PersistentVolume are not looked at here: a volume made before
         // they were refused at its creation was published without them and still is.
         if let Some(capability) = &request.volume_capability {
-            check_access_type(capability)?;
+            controller::check_access_type(capability)?;
         }
-        let context = request.volume_context.get(CONTEXT_POOL).cloned().unwrap_or_default();
+        let context = request.volume_context.get(controller::CONTEXT_POOL).cloned().unwrap_or_default();
         let pool = match &self.records {
             None => context,
             Some(records) => {
@@ -224,42 +223,42 @@ impl Node for NodeService {
             }
         };
         let (pools, node_name) = (self.pools.clone(), self.node_name.clone());
-        blocking(move || publish(&pools, &node_name, &pool, &request)).await?;
-        Ok(Response::new(NodePublishVolumeResponse {}))
+        crate::blocking(move || publish(&pools, &node_name, &pool, &request)).await?;
+        Ok(Response::new(csi::NodePublishVolumeResponse {}))
     }
 
     async fn node_unpublish_volume(
         &self,
-        request: Request<NodeUnpublishVolumeRequest>,
-    ) -> Result<Response<NodeUnpublishVolumeResponse>, Status> {
+        request: Request<csi::NodeUnpublishVolumeRequest>,
+    ) -> Result<Response<csi::NodeUnpublishVolumeResponse>, Status> {
         let request = request.into_inner();
         if request.target_path.is_empty() {
             return Err(Status::invalid_argument("target path is required"));
         }
-        blocking(move || unpublish(&request)).await?;
-        Ok(Response::new(NodeUnpublishVolumeResponse {}))
+        crate::blocking(move || unpublish(&request)).await?;
+        Ok(Response::new(csi::NodeUnpublishVolumeResponse {}))
     }
 
     async fn node_get_volume_stats(
         &self,
-        request: Request<NodeGetVolumeStatsRequest>,
-    ) -> Result<Response<NodeGetVolumeStatsResponse>, Status> {
+        request: Request<csi::NodeGetVolumeStatsRequest>,
+    ) -> Result<Response<csi::NodeGetVolumeStatsResponse>, Status> {
         let request = request.into_inner();
         if request.volume_id.is_empty() || request.volume_path.is_empty() {
             return Err(Status::invalid_argument("volume id and volume path are required"));
         }
         let pools = self.pools.clone();
-        let stats = blocking(move || statistics(&pools, &request)).await?;
-        let usage = |unit: Unit, total: u64, available: u64, used: u64| VolumeUsage {
+        let stats = crate::blocking(move || statistics(&pools, &request)).await?;
+        let usage = |unit: volume_usage::Unit, total: u64, available: u64, used: u64| csi::VolumeUsage {
             unit: unit.into(),
             total: total as i64,
             available: available as i64,
             used: used as i64,
         };
-        Ok(Response::new(NodeGetVolumeStatsResponse {
+        Ok(Response::new(csi::NodeGetVolumeStatsResponse {
             usage: vec![
-                usage(Unit::Bytes, stats.total_bytes, stats.available_bytes, stats.used_bytes),
-                usage(Unit::Inodes, stats.total_inodes, stats.free_inodes, stats.used_inodes),
+                usage(volume_usage::Unit::Bytes, stats.total_bytes, stats.available_bytes, stats.used_bytes),
+                usage(volume_usage::Unit::Inodes, stats.total_inodes, stats.free_inodes, stats.used_inodes),
             ],
             volume_condition: None,
         }))
@@ -267,22 +266,22 @@ impl Node for NodeService {
 
     async fn node_stage_volume(
         &self,
-        _: Request<NodeStageVolumeRequest>,
-    ) -> Result<Response<NodeStageVolumeResponse>, Status> {
+        _: Request<csi::NodeStageVolumeRequest>,
+    ) -> Result<Response<csi::NodeStageVolumeResponse>, Status> {
         Err(Status::unimplemented("NodeStageVolume"))
     }
 
     async fn node_unstage_volume(
         &self,
-        _: Request<NodeUnstageVolumeRequest>,
-    ) -> Result<Response<NodeUnstageVolumeResponse>, Status> {
+        _: Request<csi::NodeUnstageVolumeRequest>,
+    ) -> Result<Response<csi::NodeUnstageVolumeResponse>, Status> {
         Err(Status::unimplemented("NodeUnstageVolume"))
     }
 
     async fn node_expand_volume(
         &self,
-        _: Request<NodeExpandVolumeRequest>,
-    ) -> Result<Response<NodeExpandVolumeResponse>, Status> {
+        _: Request<csi::NodeExpandVolumeRequest>,
+    ) -> Result<Response<csi::NodeExpandVolumeResponse>, Status> {
         Err(Status::unimplemented("NodeExpandVolume"))
     }
 }
@@ -290,10 +289,11 @@ impl Node for NodeService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::csi::{VolumeCapability, volume_capability};
+    use crate::csi::node_server::Node as _;
+    use crate::csi::volume_capability;
 
     fn service() -> NodeService {
-        let config = Config { pools: Vec::new(), project_id_base: 1000, transfer: Default::default() };
+        let config = config::Config { pools: Vec::new(), project_id_base: 1000, transfer: Default::default() };
         NodeService::new("a".into(), Arc::new(config))
     }
 
@@ -334,10 +334,10 @@ mod tests {
 
     #[tokio::test]
     async fn volume_without_a_directory_on_the_node_is_not_published() {
-        let request = NodePublishVolumeRequest {
+        let request = csi::NodePublishVolumeRequest {
             volume_id: "pv-1".into(),
             target_path: nowhere("publish"),
-            volume_context: HashMap::from([(CONTEXT_POOL.to_string(), "default".to_string())]),
+            volume_context: HashMap::from([(controller::CONTEXT_POOL.to_string(), "default".to_string())]),
             ..Default::default()
         };
         let target = request.target_path.clone();
@@ -348,23 +348,25 @@ mod tests {
 
     #[tokio::test]
     async fn statistics_of_a_path_that_is_not_there_are_not_found() {
-        let request =
-            NodeGetVolumeStatsRequest { volume_id: "pv-1".into(), volume_path: nowhere("stats"), ..Default::default() };
+        let request = csi::NodeGetVolumeStatsRequest {
+            volume_id: "pv-1".into(),
+            volume_path: nowhere("stats"),
+            ..Default::default()
+        };
         let error = service().node_get_volume_stats(Request::new(request)).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::NotFound, "{}", error.message());
     }
 
     #[test]
     fn statistics_are_given_for_a_path_that_shows_the_volume() {
-        use crate::config::Pool;
-        let pool = |name: &str, path: &str| Pool {
+        let pool = |name: &str, path: &str| config::Pool {
             name: name.into(),
             path: path.into(),
             quota: true,
             require_mountpoint: true,
             overcommit: 1.0,
         };
-        let config = Config {
+        let config = config::Config {
             pools: vec![pool("default", "/mnt/pool"), pool("fast", "/mnt/fast")],
             project_id_base: 1000,
             transfer: Default::default(),
@@ -391,10 +393,10 @@ mod tests {
     #[tokio::test]
     async fn block_volume_is_refused_before_anything_is_looked_for_on_the_disk() {
         use volume_capability::{AccessType, BlockVolume};
-        let request = NodePublishVolumeRequest {
+        let request = csi::NodePublishVolumeRequest {
             volume_id: "pv-1".into(),
             target_path: "/nonexistent/local-path-csi/target".into(),
-            volume_capability: Some(VolumeCapability {
+            volume_capability: Some(csi::VolumeCapability {
                 access_type: Some(AccessType::Block(BlockVolume {})),
                 access_mode: None,
             }),
@@ -406,7 +408,7 @@ mod tests {
     }
 
     /// A volume of pool `fast` whose data is on `holder` and that has to be on `node`.
-    fn record(holder: Option<&str>, node: &str) -> LocalPathVolume {
+    fn record(holder: Option<&str>, node: &str) -> api::LocalPathVolume {
         serde_json::from_value(serde_json::json!({
             "apiVersion": "v1alpha1", "kind": "LocalPathVolume",
             "metadata": {"name": "pv-1"},
@@ -418,13 +420,14 @@ mod tests {
 
     #[test]
     fn volume_is_given_to_a_pod_only_where_its_data_is_and_stays() {
-        let allowed =
-            |record: &LocalPathVolume| fence(Some(record), "pv-1", "a").map(str::to_string).map_err(|e| e.to_string());
+        let allowed = |record: &api::LocalPathVolume| {
+            fence(Some(record), "pv-1", "a").map(str::to_string).map_err(|e| e.to_string())
+        };
         assert_eq!(allowed(&record(Some("a"), "a")), Ok("fast".to_string()), "the pool comes from the record");
         // Created, and not handed over anywhere yet: the data is where the volume has to be.
         assert_eq!(allowed(&record(None, "a")), Ok("fast".to_string()));
 
-        let refused = |record: Option<&LocalPathVolume>| fence(record, "pv-1", "a").unwrap_err();
+        let refused = |record: Option<&api::LocalPathVolume>| fence(record, "pv-1", "a").unwrap_err();
         let sent = refused(Some(&record(Some("a"), "b")));
         assert_eq!(sent.code(), tonic::Code::FailedPrecondition);
         assert!(sent.message().contains("moved to node b"), "{}", sent.message());
@@ -440,10 +443,12 @@ mod tests {
     async fn node_tells_the_kubelet_that_it_tells_one_writer_from_many() {
         // The kubelet asks the node, not the controller: without the capability it publishes a
         // volume of a ReadWriteOncePod claim as SINGLE_NODE_WRITER.
-        let request = Request::new(NodeGetCapabilitiesRequest {});
+        let request = Request::new(csi::NodeGetCapabilitiesRequest {});
         let capabilities = service().node_get_capabilities(request).await.unwrap().into_inner().capabilities;
-        let declared: Vec<rpc::Type> =
-            capabilities.iter().filter_map(|c| c.r#type.as_ref().map(|Type::Rpc(rpc)| rpc.r#type())).collect();
+        let declared: Vec<rpc::Type> = capabilities
+            .iter()
+            .filter_map(|c| c.r#type.as_ref().map(|node_service_capability::Type::Rpc(rpc)| rpc.r#type()))
+            .collect();
         assert!(declared.contains(&rpc::Type::SingleNodeMultiWriter), "{declared:?}");
         assert!(declared.contains(&rpc::Type::GetVolumeStats), "{declared:?}");
     }

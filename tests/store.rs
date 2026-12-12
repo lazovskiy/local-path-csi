@@ -4,21 +4,21 @@
 //! The caches are filled by the test, as the watches would fill them. The server answers the
 //! writes and the few reads that still go to it, and remembers every request.
 
-use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri, header};
+use axum::response::IntoResponse;
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kube::runtime::watcher::Event;
-use local_path_csi::api::{LocalPathNode, LocalPathVolume, timestamp};
-use local_path_csi::store::{Cluster, Feeds, Inventory, KubeStore, StoreError, Volumes, caches};
+use local_path_csi as app;
+
+use app::api;
+use app::store::{self, Cluster as _, Inventory as _, Volumes as _};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -53,7 +53,7 @@ fn volume_json(name: &str, version: &str, size: u64) -> Value {
     })
 }
 
-fn volume(name: &str, version: &str, size: u64) -> LocalPathVolume {
+fn volume(name: &str, version: &str, size: u64) -> api::LocalPathVolume {
     serde_json::from_value(volume_json(name, version, size)).unwrap()
 }
 
@@ -103,40 +103,26 @@ impl Server {
     }
 }
 
+async fn answer(State(server): State<Arc<Server>>, method: Method, uri: Uri, body: Bytes) -> impl IntoResponse {
+    let path = uri.path().to_string();
+    let (status, value) = server.answer(&method, &path, &body);
+    server.log.lock().unwrap().push((method, path));
+    (status, [(header::CONTENT_TYPE, "application/json")], value.to_string())
+}
+
 async fn serve(server: Arc<Server>) -> kube::Client {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { return };
-            let server = server.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |request: Request<Incoming>| {
-                    let server = server.clone();
-                    async move {
-                        let (parts, body) = request.into_parts();
-                        let body = body.collect().await.unwrap().to_bytes();
-                        let path = parts.uri.path().to_string();
-                        let (status, value) = server.answer(&parts.method, &path, &body);
-                        server.log.lock().unwrap().push((parts.method, path));
-                        let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
-                        *response.status_mut() = status;
-                        response.headers_mut().insert("content-type", "application/json".parse().unwrap());
-                        Ok::<_, Infallible>(response)
-                    }
-                });
-                let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
-            });
-        }
-    });
+    let router = Router::new().fallback(answer).with_state(server);
+    tokio::spawn(async move { axum::serve(listener, router).await });
     kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap()
 }
 
 /// A store on a server of its own, and what fills its caches.
-async fn store() -> (KubeStore, Feeds, Arc<Server>) {
+async fn store() -> (store::KubeStore, store::Feeds, Arc<Server>) {
     let server = Arc::new(Server::default());
-    let (caches, feeds) = caches();
-    (KubeStore::new(serve(server.clone()).await, caches), feeds, server)
+    let (caches, feeds) = store::caches();
+    (store::KubeStore::new(serve(server.clone()).await, caches), feeds, server)
 }
 
 /// How long the watch of a test takes to show what was written.
@@ -146,7 +132,7 @@ const WATCH_LAG: Duration = Duration::from_millis(300);
 async fn volumes_and_nodes_are_read_without_a_request() {
     let (store, mut feeds, server) = store().await;
     feeds.volumes.apply_watcher_event(&Event::Apply(volume("pv-1", "4", 1)));
-    let node: LocalPathNode =
+    let node: api::LocalPathNode =
         serde_json::from_value(json!({"metadata": {"name": "a", "resourceVersion": "2"}, "spec": {}})).unwrap();
     feeds.nodes.apply_watcher_event(&Event::Apply(node));
 
@@ -248,8 +234,8 @@ async fn attachment_the_cache_has_not_seen_yet_is_asked_for_before_it_is_taken_f
     assert!(!store.attachment_wanted("pv-1", "b").await.unwrap(), "and now nobody has one for node b");
 }
 
-fn node_reported_at(unix_seconds: u64) -> LocalPathNode {
-    let node = json!({"metadata": {"name": "a", "resourceVersion": "2"}, "spec": {}, "status": {"reportedAt": timestamp(unix_seconds)}});
+fn node_reported_at(unix_seconds: u64) -> api::LocalPathNode {
+    let node = json!({"metadata": {"name": "a", "resourceVersion": "2"}, "spec": {}, "status": {"reportedAt": api::timestamp(unix_seconds)}});
     serde_json::from_value(node).unwrap()
 }
 
@@ -259,10 +245,9 @@ fn node_reported_at(unix_seconds: u64) -> LocalPathNode {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_is_read_with_the_time_its_report_was_seen_to_change() {
     let (store, mut feeds, _) = store().await;
-    let age =
-        |node: Option<LocalPathNode>| node.unwrap().status.unwrap().report_age(local_path_csi::unix_now()).unwrap();
+    let age = |node: Option<api::LocalPathNode>| node.unwrap().status.unwrap().report_age(app::unix_now()).unwrap();
     // The clock of the node is ten minutes behind.
-    let now = local_path_csi::unix_now();
+    let now = app::unix_now();
     let first = node_reported_at(now - 600);
     feeds.sightings.observe(&first, Instant::now(), now);
     feeds.nodes.apply_watcher_event(&Event::Apply(first));
@@ -331,12 +316,15 @@ async fn refusal_of_the_api_server_keeps_its_code() {
     server.forbidden.store(true, Ordering::SeqCst);
     let spec = volume("pv-1", "1", 1).spec;
     let refusal = store.create_volume("pv-1", spec).await.unwrap_err();
-    assert!(matches!(&refusal, StoreError::Refused { code: 403, reason, .. } if reason == "Forbidden"), "{refusal:?}");
+    assert!(
+        matches!(&refusal, store::StoreError::Refused { code: StatusCode::FORBIDDEN, reason, .. } if reason == "Forbidden"),
+        "{refusal:?}"
+    );
     assert!(store.volume("pv-1").await.unwrap().is_none());
 
     // A server that cannot be reached is no refusal.
     let nobody = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
-    let unreachable = KubeStore::new(nobody, caches().0);
+    let unreachable = store::KubeStore::new(nobody, store::caches().0);
     let failure = unreachable.create_volume("pv-1", volume("pv-1", "1", 1).spec).await.unwrap_err();
-    assert!(matches!(failure, StoreError::Client(_)), "{failure:?}");
+    assert!(matches!(failure, store::StoreError::Client(_)), "{failure:?}");
 }

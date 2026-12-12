@@ -4,12 +4,13 @@
 use std::sync::Arc;
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
+use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -28,6 +29,11 @@ pub type Admits = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 /// The first certificate of a PEM text.
 pub fn certificate(pem: &str) -> Option<CertificateDer<'static>> {
     CertificateDer::from_pem_slice(pem.as_bytes()).ok()
+}
+
+/// All certificates of a PEM text, in its order.
+fn certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
+    Ok(CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<_, _>>()?)
 }
 
 /// Key and self-signed certificate of an agent. Made anew every time the agent starts and
@@ -206,14 +212,14 @@ impl ClientCertVerifier for Pinned {
 }
 
 /// A serving certificate with the authority that signed it, all PEM.
-pub struct Serving {
+pub struct ServerCertificate {
     /// What a client has to trust.
     pub authority: String,
     pub certificate: String,
     pub key: String,
 }
 
-impl Serving {
+impl ServerCertificate {
     /// Issues a certificate for `names`. The key of the authority is thrown away: nothing else
     /// can ever be signed by it.
     pub fn generate(names: &[String]) -> Result<Self, Error> {
@@ -233,14 +239,93 @@ impl Serving {
         Ok(Self { authority: authority_certificate.pem(), certificate: certificate.pem(), key: key.serialize_pem() })
     }
 
-    /// TLS for a server any client may talk to.
+    /// Tells whether a client that trusts `authority` takes the certificate for the one of
+    /// `name` at `now`, the way the client does it: the chain leads to the authority, every
+    /// certificate of it is in its time, and `name` is among the names of the first one.
+    pub fn verify(&self, name: &str, now: UnixTime) -> Result<(), Error> {
+        let mut roots = RootCertStore::empty();
+        for authority in certificates(&self.authority)? {
+            roots.add(authority)?;
+        }
+        if roots.is_empty() {
+            return Err("there is no certificate of an authority".into());
+        }
+        let chain = certificates(&self.certificate)?;
+        let (certificate, intermediates) = chain.split_first().ok_or("there is no serving certificate")?;
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider()).build()?;
+        let name = ServerName::try_from(name.to_string())?;
+        verifier.verify_server_cert(certificate, intermediates, &name, &[], now)?;
+        Ok(())
+    }
+
+    /// TLS for a server any client may talk to. The key has to be the one of the certificate.
     pub fn server_config(&self) -> Result<Arc<ServerConfig>, Error> {
-        let certificate = certificate(&self.certificate).ok_or("the serving certificate is not a PEM certificate")?;
+        let chain = certificates(&self.certificate)?;
+        if chain.is_empty() {
+            return Err("there is no serving certificate".into());
+        }
         let key = PrivateKeyDer::from_pem_slice(self.key.as_bytes())?;
         let config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
-            .with_single_cert(vec![certificate], key)?;
+            .with_single_cert(chain, key)?;
         Ok(Arc::new(config))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const NAME: &str = "local-path-csi-webhook.local-path-csi.svc";
+
+    fn issued() -> ServerCertificate {
+        ServerCertificate::generate(&[NAME.to_string()]).unwrap()
+    }
+
+    /// Why the certificate was not taken.
+    fn refusal(verified: Result<(), Error>) -> rustls::CertificateError {
+        match verified.unwrap_err().downcast::<rustls::Error>().map(|error| *error) {
+            Ok(rustls::Error::InvalidCertificate(why)) => why,
+            other => panic!("not a refusal of the certificate: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn certificate_is_taken_for_the_name_it_was_issued_for_and_for_no_other() {
+        let issued = issued();
+        issued.verify(NAME, UnixTime::now()).unwrap();
+        let other = refusal(issued.verify("another.local-path-csi.svc", UnixTime::now()));
+        assert!(matches!(other, rustls::CertificateError::NotValidForNameContext { .. }), "{other:?}");
+    }
+
+    #[test]
+    fn certificate_is_not_taken_before_its_time_nor_after_it() {
+        let issued = issued();
+        // What is issued here is good from 1975 to 4096.
+        let early = refusal(issued.verify(NAME, UnixTime::since_unix_epoch(Duration::from_secs(0))));
+        assert!(matches!(early, rustls::CertificateError::NotValidYetContext { .. }), "{early:?}");
+        let year = 365 * 24 * 3600;
+        let late = refusal(issued.verify(NAME, UnixTime::since_unix_epoch(Duration::from_secs(2200 * year))));
+        assert!(matches!(late, rustls::CertificateError::ExpiredContext { .. }), "{late:?}");
+    }
+
+    #[test]
+    fn certificate_is_not_taken_from_an_authority_that_did_not_sign_it() {
+        let stranger = ServerCertificate { authority: issued().authority, ..issued() };
+        // The two authorities bear one name: the signature is what tells them apart.
+        let forged = refusal(stranger.verify(NAME, UnixTime::now()));
+        assert!(matches!(forged, rustls::CertificateError::BadSignature), "{forged:?}");
+        let none = ServerCertificate { authority: String::new(), ..issued() };
+        assert!(none.verify(NAME, UnixTime::now()).is_err());
+    }
+
+    #[test]
+    fn certificate_is_not_served_with_the_key_of_another() {
+        let mismatched = ServerCertificate { key: issued().key, ..issued() };
+        assert!(mismatched.server_config().is_err());
+        assert!(issued().server_config().is_ok());
     }
 }

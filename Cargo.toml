@@ -29,17 +29,14 @@ prost = "0.14"
 prost-types = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "process", "io-util"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
-kube = { version = "4.2", default-features = false, features = ["client", "runtime", "derive", "rustls-tls", "ring", "jsonpatch"] }
+kube = { version = "4.2", default-features = false, features = ["client", "runtime", "derive", "rustls-tls", "ring", "jsonpatch", "admission"] }
 k8s-openapi = { version = "0.28", default-features = false, features = ["latest"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http = "1"
-http-body-util = "0.1"
-bytes = "1"
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive", "env"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -54,10 +51,11 @@ tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 jemalloc_pprof = { version = "0.9", features = ["symbolize"], optional = true }
 thiserror = "2"
 getrandom = "0.4"
-rustix = { version = "1", features = ["fs", "mount", "process"] }
+rustix = { version = "1", features = ["fs", "mount", "process", "system"] }
 socket2 = { version = "0.6", features = ["all"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+http = "1"
 
 [features]
 # Debug builds only (docs/development.md): the figures of jemalloc on /metrics and the heap profile
@@ -69,6 +67,8 @@ undocumented_unsafe_blocks = "deny"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+# oneshot: a request through a Router without a server.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

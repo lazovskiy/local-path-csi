@@ -5,18 +5,18 @@
 //! What is expected follows the `leaderelection` package of client-go; the timings are short
 //! copies of its defaults (lease duration 15 s, renew deadline 10 s, retry period 2 s).
 
-use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use local_path_csi::leader::{LeaseRef, Timings, run};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri, header};
+use axum::response::IntoResponse;
+use local_path_csi as app;
+
+use app::leader;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -25,16 +25,16 @@ use tokio::sync::watch;
 const LEASES_PATH: &str = "/apis/coordination.k8s.io/v1/namespaces/ns/leases";
 const LEASE_PATH: &str = "/apis/coordination.k8s.io/v1/namespaces/ns/leases/local-path-csi-controller";
 
-fn timings() -> Timings {
-    Timings {
+fn timings() -> leader::Timings {
+    leader::Timings {
         lease_duration: Duration::from_secs(1),
         renew_deadline: Duration::from_millis(600),
         retry_period: Duration::from_millis(100),
     }
 }
 
-fn lease_ref(identity: &str) -> LeaseRef {
-    LeaseRef { name: "local-path-csi-controller".into(), namespace: "ns".into(), identity: identity.into() }
+fn lease_ref(identity: &str) -> leader::LeaseRef {
+    leader::LeaseRef { name: "local-path-csi-controller".into(), namespace: "ns".into(), identity: identity.into() }
 }
 
 /// One Lease in memory, with the apiserver's semantics for GET, POST and PUT.
@@ -117,35 +117,19 @@ impl MockLease {
     }
 }
 
+async fn answer(State(mock): State<Arc<MockLease>>, method: Method, uri: Uri, body: Bytes) -> impl IntoResponse {
+    let path = uri.path();
+    let routed = (method == Method::POST && path == LEASES_PATH) || (method != Method::POST && path == LEASE_PATH);
+    let (status, value) = if routed { mock.handle(&method, &body) } else { MockLease::status(404, "NotFound") };
+    mock.log.lock().unwrap().push((method, status));
+    (status, [(header::CONTENT_TYPE, "application/json")], value.to_string())
+}
+
 async fn serve(mock: Arc<MockLease>) -> kube::Client {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { return };
-            let mock = mock.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let mock = mock.clone();
-                    async move {
-                        let (parts, body) = req.into_parts();
-                        let body = body.collect().await.unwrap().to_bytes();
-                        let path = parts.uri.path();
-                        let routed = (parts.method == Method::POST && path == LEASES_PATH)
-                            || (parts.method != Method::POST && path == LEASE_PATH);
-                        let (status, value) =
-                            if routed { mock.handle(&parts.method, &body) } else { MockLease::status(404, "NotFound") };
-                        mock.log.lock().unwrap().push((parts.method, status));
-                        let mut r = Response::new(Full::new(Bytes::from(value.to_string())));
-                        *r.status_mut() = status;
-                        r.headers_mut().insert("content-type", "application/json".parse().unwrap());
-                        Ok::<_, Infallible>(r)
-                    }
-                });
-                let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
-            });
-        }
-    });
+    let router = Router::new().fallback(answer).with_state(mock);
+    tokio::spawn(async move { axum::serve(listener, router).await });
     kube::Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap())).unwrap()
 }
 
@@ -166,8 +150,8 @@ async fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 /// A candidate that is never told to stop.
-fn candidate(client: kube::Client, identity: &str, timings: Timings, leading: watch::Sender<bool>) {
-    tokio::spawn(run(client, lease_ref(identity), timings, leading, std::future::pending()));
+fn candidate(client: kube::Client, identity: &str, timings: leader::Timings, leading: watch::Sender<bool>) {
+    tokio::spawn(leader::run(client, lease_ref(identity), timings, leading, std::future::pending()));
 }
 
 async fn leads(leading: &mut watch::Receiver<bool>) {
@@ -302,10 +286,10 @@ async fn conflict_is_retried_on_the_next_attempt() {
 async fn leader_that_stops_hands_the_lease_to_the_next_at_once() {
     let mock = Arc::new(MockLease::default());
     let client = serve(mock.clone()).await;
-    let long = Timings { lease_duration: Duration::from_secs(5), ..timings() };
+    let long = leader::Timings { lease_duration: Duration::from_secs(5), ..timings() };
     let (tx, mut rx) = watch::channel(false);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let leader = tokio::spawn(run(client.clone(), lease_ref("a"), long.clone(), tx, async move {
+    let leader = tokio::spawn(leader::run(client.clone(), lease_ref("a"), long.clone(), tx, async move {
         let _ = stopped.await;
     }));
     leads(&mut rx).await;
@@ -332,7 +316,7 @@ async fn candidate_that_stops_does_not_touch_the_lease_of_another() {
     let client = serve(mock.clone()).await;
     let (tx, _rx) = watch::channel(false);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let standby = tokio::spawn(run(client, lease_ref("a"), timings(), tx, async move {
+    let standby = tokio::spawn(leader::run(client, lease_ref("a"), timings(), tx, async move {
         let _ = stopped.await;
     }));
     tokio::time::sleep(Duration::from_millis(400)).await;

@@ -5,30 +5,28 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use super::ControllerService;
-use super::provision::ready;
-use super::relocation::{copied, outdated, progress};
-use crate::api::{LocalPathVolume, Mobility, Phase};
-use crate::events::Notice;
-use crate::store::Store;
+use super::provision;
+use super::relocation;
+use crate::{api, events, store};
 
 /// Whether the agent of `node`, which the volume was handed over to, has made its copy the volume.
-fn settled(volume: &LocalPathVolume, node: &str) -> Result<bool, Status> {
+fn settled(volume: &api::LocalPathVolume, node: &str) -> Result<bool, Status> {
     // What the agent of the former node wrote last does not count.
     if volume.status.as_ref().and_then(|status| status.reported_by.as_deref()) != Some(node) {
         return Ok(false);
     }
-    ready(Some(volume))
+    provision::ready(Some(volume))
 }
 
 /// Whether the volume was handed over to `node` and the agent there has not said yet that it has
 /// made its copy the volume: what the agent of the former node wrote is taken back with the
 /// handover, and nothing has been written since.
-fn arriving(volume: &LocalPathVolume, node: &str) -> bool {
+fn arriving(volume: &api::LocalPathVolume, node: &str) -> bool {
     let reported_by = volume.status.as_ref().and_then(|status| status.reported_by.as_deref());
     volume.data_node() == node && volume.destination().is_none() && volume.moves() > 0 && reported_by != Some(node)
 }
 
-impl<S: Store> ControllerService<S> {
+impl<S: store::Store> ControllerService<S> {
     /// Publishes a volume to the node its data is on.
     async fn publish_in_place(&self, name: &str, node: &str) -> Result<(), Status> {
         // Each step is taken only if nobody has changed the volume meanwhile.
@@ -72,11 +70,12 @@ impl<S: Store> ControllerService<S> {
     /// its data, and the volume given to a pod there with nothing copied. Every volume gets the
     /// record when it is created or approved; one that an earlier version of the driver brought
     /// back from a directory has none.
-    async fn with_data_node(&self, volume: LocalPathVolume) -> Result<LocalPathVolume, Status> {
-        let on_record = |volume: &LocalPathVolume| volume.status.as_ref().is_some_and(|status| status.node.is_some());
+    async fn with_data_node(&self, volume: api::LocalPathVolume) -> Result<api::LocalPathVolume, Status> {
+        let on_record =
+            |volume: &api::LocalPathVolume| volume.status.as_ref().is_some_and(|status| status.node.is_some());
         // The agent of its node says that the directory is gone: where the data is nobody knows,
         // and nothing is put on record. A node that has the directory still makes it the volume.
-        if on_record(&volume) || volume.phase() == Some(Phase::Lost) {
+        if on_record(&volume) || volume.phase() == Some(api::Phase::Lost) {
             return Ok(volume);
         }
         let name = volume.metadata.name.clone().unwrap_or_default();
@@ -97,7 +96,7 @@ impl<S: Store> ControllerService<S> {
     /// (`relocate`): the call may be gone, with the controller it was made to or with an
     /// attacher that waits between two attempts. Both write on condition that nobody has
     /// changed the volume, so the one that comes second only looks again.
-    async fn publish_after_move(&self, volume: LocalPathVolume, node: &str) -> Result<(), Status> {
+    async fn publish_after_move(&self, volume: api::LocalPathVolume, node: &str) -> Result<(), Status> {
         let name = volume.metadata.name.clone().unwrap_or_default();
         let source = volume.data_node().to_string();
         let started = Instant::now();
@@ -123,14 +122,14 @@ impl<S: Store> ControllerService<S> {
                 Ok(false) => return Err(Status::aborted(format!("volume {name} has changed, try again"))),
                 Err(reason) => {
                     let reason = format!("volume {name} cannot move to node {node}: {reason}");
-                    self.tell(&volume, node, &Notice::warning("VolumeMoveFailed", &reason)).await;
+                    self.tell(&volume, node, &events::Notice::warning("VolumeMoveFailed", &reason)).await;
                     return Err(Status::resource_exhausted(reason));
                 }
             }
             tracing::info!(volume = %name, from = %source, to = %node, "moving the volume");
             let note =
                 format!("the volume moves from node {source} to node {node}: the pod starts when its data has arrived");
-            self.tell(&volume, node, &Notice::normal("VolumeMoving", &note)).await;
+            self.tell(&volume, node, &events::Notice::normal("VolumeMoving", &note)).await;
         }
 
         let mut next_check = Instant::now();
@@ -151,7 +150,7 @@ impl<S: Store> ControllerService<S> {
                     let seconds = started.elapsed().as_secs();
                     tracing::info!(volume = %name, from = %source, to = %node, seconds, "moved and published");
                     let note = format!("the volume is on node {node} now");
-                    self.tell(&volume, node, &Notice::normal("VolumeMoved", &note)).await;
+                    self.tell(&volume, node, &events::Notice::normal("VolumeMoved", &note)).await;
                     return Ok(());
                 }
             } else if let Some(migration) = self.migration_of(&volume).await? {
@@ -163,19 +162,19 @@ impl<S: Store> ControllerService<S> {
                         "{} {namespace}{} migrates the volume from node {source} to node {node}: the pod starts when it is handed over",
                         client.kind, client.name
                     );
-                    self.tell(&volume, node, &Notice::normal("VolumeMoving", &note)).await;
+                    self.tell(&volume, node, &events::Notice::normal("VolumeMoving", &note)).await;
                     next_note = Instant::now() + self.progress_note;
                 }
             } else {
                 let sync = self.request_sync(&volume).await?;
-                if copied(sync.as_ref(), &volume) {
+                if relocation::copied(sync.as_ref(), &volume) {
                     // A lost race with another change only means another look at the volume.
                     self.hand_over(&volume, node).await?;
                     continue;
                 }
                 let notice = match &sync {
-                    Some(_) => progress(&volume, node, sync.as_ref()),
-                    None => outdated(node),
+                    Some(_) => relocation::progress(&volume, node, sync.as_ref()),
+                    None => relocation::outdated(node),
                 };
                 let news = notice.is_warning() && told_failure.as_ref() != Some(&notice.note);
                 if news || Instant::now() >= next_note {
@@ -220,7 +219,7 @@ impl<S: Store> ControllerService<S> {
             self.publish_after_move(volume, node_id).await?;
         } else if volume.data_node() == node_id {
             self.publish_in_place(volume_id, node_id).await?;
-        } else if volume.spec.mobility == Mobility::Pinned {
+        } else if volume.spec.mobility == api::Mobility::Pinned {
             return Err(Status::failed_precondition(format!(
                 "volume {volume_id} is pinned to node {}: only a volume of a StorageClass with mobility Floating follows its pod",
                 volume.data_node()
@@ -259,7 +258,7 @@ impl<S: Store> ControllerService<S> {
                 if self.store.set_target(&volume, &source).await? {
                     tracing::info!(volume = %volume_id, node = %node_id, "the move to the node is cancelled");
                     let note = format!("the move to node {node_id} is cancelled: no pod waits for the volume there");
-                    self.tell(&volume, node_id, &Notice::normal("VolumeMoveCancelled", &note)).await;
+                    self.tell(&volume, node_id, &events::Notice::normal("VolumeMoveCancelled", &note)).await;
                     return Ok(());
                 }
             } else {

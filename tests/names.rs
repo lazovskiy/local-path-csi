@@ -3,45 +3,47 @@
 //! defaults.
 
 use kube::Resource;
-use local_path_csi::api::{AccessMode, LocalPathNode, LocalPathVolume, LocalPathVolumeSpec, Mobility};
+use local_path_csi as app;
+
+use app::api;
 
 #[test]
 fn configured_names_are_the_ones_the_process_uses() {
-    local_path_csi::configure("example.com", "path.csi.example.com").unwrap();
+    app::configure("example.com", "path.csi.example.com").unwrap();
 
     // What the API server is asked for.
-    assert_eq!(LocalPathVolume::url_path(&(), None), "/apis/example.com/v1alpha1/localpathvolumes");
-    assert_eq!(LocalPathNode::url_path(&(), None), "/apis/example.com/v1alpha1/localpathnodes");
+    assert_eq!(api::LocalPathVolume::url_path(&(), None), "/apis/example.com/v1alpha1/localpathvolumes");
+    assert_eq!(api::LocalPathNode::url_path(&(), None), "/apis/example.com/v1alpha1/localpathnodes");
 
     // What an object says of itself.
-    let spec = LocalPathVolumeSpec {
+    let spec = api::LocalPathVolumeSpec {
         pool: "default".into(),
         size_bytes: 1,
-        mobility: Mobility::Pinned,
+        mobility: api::Mobility::Pinned,
         node: "a".into(),
         inodes_per_gib: 0,
         dir_mode: "0770".into(),
         delete_grace_seconds: 0,
-        access_mode: AccessMode::ReadWriteOnce,
+        access_mode: api::AccessMode::ReadWriteOnce,
         storage_class: None,
         claim: None,
     };
-    let object = serde_json::to_value(LocalPathVolume::new("pv-1", spec)).unwrap();
+    let object = serde_json::to_value(api::LocalPathVolume::new("pv-1", spec)).unwrap();
     assert_eq!(object["apiVersion"], "example.com/v1alpha1");
     assert_eq!(object["kind"], "LocalPathVolume");
 
     // What is written on objects and nodes.
-    assert_eq!(local_path_csi::api_group(), "example.com");
-    assert_eq!(local_path_csi::finalizer(), "example.com/data");
-    assert_eq!(local_path_csi::restore_label(), "example.com/restore-pv");
-    assert_eq!(local_path_csi::volume_label(), "example.com/volume");
-    assert_eq!(local_path_csi::client_label(), "example.com/client");
-    assert_eq!(local_path_csi::driver_name(), "path.csi.example.com");
-    assert_eq!(local_path_csi::topology_node(), "path.csi.example.com/node");
-    assert_eq!(local_path_csi::topology_storage(), "path.csi.example.com/storage");
+    assert_eq!(app::api_group(), "example.com");
+    assert_eq!(app::finalizer(), "example.com/data");
+    assert_eq!(app::restore_label(), "example.com/restore-pv");
+    assert_eq!(app::volume_label(), "example.com/volume");
+    assert_eq!(app::client_label(), "example.com/client");
+    assert_eq!(app::driver_name(), "path.csi.example.com");
+    assert_eq!(app::topology_node(), "path.csi.example.com/node");
+    assert_eq!(app::topology_storage(), "path.csi.example.com/storage");
 
     // The definitions follow the group.
-    let files: Vec<String> = local_path_csi::api::crds().into_iter().map(|(file, _)| file).collect();
+    let files: Vec<String> = api::crds().into_iter().map(|(file, _)| file).collect();
     assert_eq!(
         files,
         [
@@ -53,6 +55,6 @@ fn configured_names_are_the_ones_the_process_uses() {
     );
 
     // The names of a running process do not change.
-    assert!(local_path_csi::configure("other.example.com", "path.csi.example.com").is_err());
-    assert_eq!(local_path_csi::api_group(), "example.com");
+    assert!(app::configure("other.example.com", "path.csi.example.com").is_err());
+    assert_eq!(app::api_group(), "example.com");
 }

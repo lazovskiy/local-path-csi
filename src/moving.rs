@@ -24,16 +24,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::api::{
-    self, LocalCSIAgentOperation, LocalPathNode, LocalPathVolume, Mobility, OperationType, Passport, PoolState,
-    TransferState, Verify,
-};
-use crate::backend::{Backend, Pools};
-use crate::config::Config;
-use crate::metrics::{AgentCounters, count};
-use crate::tls::{self, Identity};
-use crate::transfer::{Gate, Pull, PullError, Purpose, Source, finish, warm};
-use crate::{blocking, unix_now, volumes};
+use crate::{api, backend, config, metrics, tls, transfer, volumes};
 
 /// How often the receiving node reports how much of a volume has arrived.
 const PROGRESS: Duration = Duration::from_secs(10);
@@ -50,17 +41,17 @@ const WARM_PASSES: u32 = 2;
 const WARM_CONCURRENCY: usize = 1;
 
 /// The node `volume` has to be fetched from, when it is on its way to `node`.
-pub fn wanted<'a>(volume: &'a LocalPathVolume, node: &str) -> Option<&'a str> {
-    let moving = volume.spec.mobility == Mobility::Floating && volume.metadata.deletion_timestamp.is_none();
+pub fn wanted<'a>(volume: &'a api::LocalPathVolume, node: &str) -> Option<&'a str> {
+    let moving = volume.spec.mobility == api::Mobility::Floating && volume.metadata.deletion_timestamp.is_none();
     (moving && volume.destination() == Some(node)).then(|| volume.data_node())
 }
 
 /// The node `volume` has to be fetched from, when it is on its way to `node`: it follows its pod
 /// there ([`wanted`]), or a migration takes it there, whatever its mobility.
 pub fn sent<'a>(
-    volume: &'a LocalPathVolume,
+    volume: &'a api::LocalPathVolume,
     node: &str,
-    operations: &[Arc<LocalCSIAgentOperation>],
+    operations: &[Arc<api::LocalCSIAgentOperation>],
 ) -> Option<&'a str> {
     wanted(volume, node).or_else(|| {
         let migration = volume.migration(operations.iter().map(AsRef::as_ref));
@@ -74,15 +65,15 @@ pub fn sent<'a>(
 /// gets no volume, since `NodePublishVolume` refuses a volume sent elsewhere. Whether anything
 /// has the volume mounted is for the caller to look at.
 pub fn may_finish<'a>(
-    volume: Option<&'a LocalPathVolume>,
-    operation: &LocalCSIAgentOperation,
+    volume: Option<&'a api::LocalPathVolume>,
+    operation: &api::LocalCSIAgentOperation,
     name: &str,
     holder: &str,
     asker: &str,
-) -> Result<&'a LocalPathVolume, Refusal> {
+) -> Result<&'a api::LocalPathVolume, Refusal> {
     let operation_name = operation.metadata.name.clone().unwrap_or_default();
     let spec = &operation.spec;
-    if spec.kind != OperationType::Sync
+    if spec.kind != api::OperationType::Sync
         || spec.node != asker
         || spec.volume != name
         || operation.source_node() != Some(holder)
@@ -128,7 +119,7 @@ pub enum Refusal {
     #[error("mountinfo: {0}")]
     Mountinfo(String),
     #[error("pool {pool} on node {holder} is {state:?}")]
-    PoolNotReady { holder: String, pool: String, state: PoolState },
+    PoolNotReady { holder: String, pool: String, state: api::PoolState },
     #[error("volume {volume} has no directory on node {holder}")]
     NoDirectory { volume: String, holder: String },
     #[error("volume {volume} is still mounted on node {holder} at {}", .at.display())]
@@ -144,15 +135,15 @@ pub enum Refusal {
 /// The volume, when the node `holder` may give it out to the node `asker` for `operation`, a
 /// `Copy`; `Err` is the refusal. A pod may go on writing to the volume.
 pub fn may_copy<'a>(
-    volume: Option<&'a LocalPathVolume>,
-    operation: &LocalCSIAgentOperation,
+    volume: Option<&'a api::LocalPathVolume>,
+    operation: &api::LocalCSIAgentOperation,
     name: &str,
     holder: &str,
     asker: &str,
-) -> Result<&'a LocalPathVolume, Refusal> {
+) -> Result<&'a api::LocalPathVolume, Refusal> {
     let operation_name = operation.metadata.name.clone().unwrap_or_default();
     let spec = &operation.spec;
-    if spec.kind != OperationType::Copy
+    if spec.kind != api::OperationType::Copy
         || spec.node != asker
         || spec.volume != name
         || operation.source_node() != Some(holder)
@@ -176,11 +167,11 @@ pub fn may_copy<'a>(
 
 /// The volume, when the node `holder` may give it out to the node `asker`; `Err` is the refusal.
 pub fn may_fetch<'a>(
-    volume: Option<&'a LocalPathVolume>,
+    volume: Option<&'a api::LocalPathVolume>,
     name: &str,
     holder: &str,
     asker: &str,
-) -> Result<&'a LocalPathVolume, Refusal> {
+) -> Result<&'a api::LocalPathVolume, Refusal> {
     let (name, holder) = (name.to_string(), holder.to_string());
     let Some(volume) = volume else { return Err(Refusal::NoVolume(name)) };
     if volume.data_node() != holder {
@@ -197,7 +188,7 @@ pub fn may_fetch<'a>(
 }
 
 /// Whether `certificate` (DER) is the one the agent of `node` has published.
-pub fn presents(node: &LocalPathNode, certificate: &[u8]) -> bool {
+pub fn presents(node: &api::LocalPathNode, certificate: &[u8]) -> bool {
     let published = node.status.as_ref().and_then(|s| s.transfer_certificate.as_deref()).and_then(tls::certificate);
     published.is_some_and(|published| published.as_ref() == certificate)
 }
@@ -206,9 +197,9 @@ pub fn presents(node: &LocalPathNode, certificate: &[u8]) -> bool {
 /// agent: what the serving side asks in the handshake, before it reads or does anything for the
 /// peer. Until the LocalPathNodes have been read it knows nobody.
 pub fn known_agents(client: kube::Client) -> tls::Admits {
-    let (store, writer) = reflector::store::<LocalPathNode>();
+    let (store, writer) = reflector::store::<api::LocalPathNode>();
     tokio::spawn(async move {
-        let api: Api<LocalPathNode> = Api::all(client);
+        let api: Api<api::LocalPathNode> = Api::all(client);
         let stream = reflector(writer, watcher(api, watcher::Config::default()).default_backoff());
         let mut stream = std::pin::pin!(stream);
         while let Some(event) = stream.next().await {
@@ -223,17 +214,17 @@ pub fn known_agents(client: kube::Client) -> tls::Admits {
 /// The serving side: gives the volumes of this node out to the nodes they are sent to.
 pub struct Holder {
     node: String,
-    pools: Pools,
-    volumes: Api<LocalPathVolume>,
-    nodes: Api<LocalPathNode>,
-    operations: Api<LocalCSIAgentOperation>,
+    pools: backend::Pools,
+    volumes: Api<api::LocalPathVolume>,
+    nodes: Api<api::LocalPathNode>,
+    operations: Api<api::LocalCSIAgentOperation>,
 }
 
 impl Holder {
-    pub fn new(client: kube::Client, node: String, config: Arc<Config>) -> Self {
+    pub fn new(client: kube::Client, node: String, config: Arc<config::Config>) -> Self {
         Self {
             node,
-            pools: Pools::new(&config),
+            pools: backend::Pools::new(&config),
             volumes: Api::all(client.clone()),
             nodes: Api::all(client.clone()),
             operations: Api::all(client),
@@ -257,7 +248,7 @@ impl Holder {
     }
 }
 
-impl Gate for Holder {
+impl transfer::Gate for Holder {
     type Refusal = Refusal;
 
     async fn admit(&self, node: &str, certificate: &[u8], volume: &str) -> Result<PathBuf, Refusal> {
@@ -278,9 +269,9 @@ impl Gate for Holder {
         let Some(asked) = asked else { return Err(Refusal::NoOperation(operation.to_string())) };
         let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
         let (record, at_rest) = match asked.spec.kind {
-            OperationType::Copy => (may_copy(record.as_ref(), &asked, volume, &self.node, node)?, false),
+            api::OperationType::Copy => (may_copy(record.as_ref(), &asked, volume, &self.node, node)?, false),
             // The last pass of a migration: at rest, but maybe still attached here.
-            OperationType::Sync if record.as_ref().is_some_and(|record| asked.for_migration(record)) => {
+            api::OperationType::Sync if record.as_ref().is_some_and(|record| asked.for_migration(record)) => {
                 (may_finish(record.as_ref(), &asked, volume, &self.node, node)?, true)
             }
             // A `Sync` of a volume that follows its pod is given out as every move is.
@@ -289,7 +280,7 @@ impl Gate for Holder {
 
         let (pools, holder, pool_name, volume) =
             (self.pools.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
-        blocking(move || directory(&pools, &holder, &pool_name, &volume, at_rest)).await
+        crate::blocking(move || directory(&pools, &holder, &pool_name, &volume, at_rest)).await
     }
 }
 
@@ -301,20 +292,26 @@ impl Holder {
 
         let (pools, holder, pool_name, volume) =
             (self.pools.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
-        blocking(move || directory(&pools, &holder, &pool_name, &volume, true)).await
+        crate::blocking(move || directory(&pools, &holder, &pool_name, &volume, true)).await
     }
 }
 
 /// The directory of `volume` on this node, `holder`, when it is there and, if `at_rest`, nothing
 /// has it mounted; `Err` is the refusal. Everything here waits for a disk.
-fn directory(pools: &Pools, holder: &str, pool_name: &str, volume: &str, at_rest: bool) -> Result<PathBuf, Refusal> {
+fn directory(
+    pools: &backend::Pools,
+    holder: &str,
+    pool_name: &str,
+    volume: &str,
+    at_rest: bool,
+) -> Result<PathBuf, Refusal> {
     let (holder, volume_name) = (holder.to_string(), volume.to_string());
     let Some(pool) = pools.get(pool_name) else {
         return Err(Refusal::NoPool { holder, pool: pool_name.to_string() });
     };
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| Refusal::Mountinfo(e.to_string()))?;
     let state = pool.examine(&mountinfo).state;
-    if state != PoolState::Ready {
+    if state != api::PoolState::Ready {
         return Err(Refusal::PoolNotReady { holder, pool: pool_name.to_string(), state });
     }
     // A volume the pool cannot be asked about is not given out.
@@ -338,10 +335,10 @@ enum Work {
 
 /// A volume this node is asked to fetch, and what for.
 struct Asked<'a> {
-    volume: &'a LocalPathVolume,
+    volume: &'a api::LocalPathVolume,
     /// The node that holds the data.
     source: &'a str,
-    operation: &'a LocalCSIAgentOperation,
+    operation: &'a api::LocalCSIAgentOperation,
     work: Work,
 }
 
@@ -360,22 +357,22 @@ impl Asked<'_> {
 /// What `operations` ask this node, `node`, to fetch `volume` for: the `Sync` of the move that
 /// takes the volume here, or else a `Copy` of it that is neither complete nor called off.
 fn asked<'a>(
-    volume: &'a LocalPathVolume,
+    volume: &'a api::LocalPathVolume,
     node: &str,
-    operations: &'a [Arc<LocalCSIAgentOperation>],
+    operations: &'a [Arc<api::LocalCSIAgentOperation>],
 ) -> Option<Asked<'a>> {
     let all = || operations.iter().map(AsRef::as_ref);
     if let Some(source) = sent(volume, node, operations)
         && let Some(sync) = all().find(|operation| operation.syncs(volume))
     {
         let verify = sync.spec.sync.as_ref().and_then(|sync| sync.verify).unwrap_or_default();
-        let work = Work::Sync { checksum: verify != Verify::QuickCheck };
+        let work = Work::Sync { checksum: verify != api::Verify::QuickCheck };
         return Some(Asked { volume, source, operation: sync, work });
     }
     let copy = all().find(|operation| {
         operation.spec.node == node
             && operation.copies(volume)
-            && operation.state() != Some(TransferState::Copied)
+            && operation.state() != Some(api::TransferState::Copied)
             && !operation.cancelled(all())
     })?;
     Some(Asked { volume, source: volume.data_node(), operation: copy, work: Work::Copy })
@@ -402,13 +399,13 @@ struct Complete {
 /// What a receiving task needs.
 struct Context {
     node: String,
-    config: Arc<Config>,
-    pools: Pools,
-    volumes: Api<LocalPathVolume>,
-    nodes: Api<LocalPathNode>,
-    operations: Api<LocalCSIAgentOperation>,
-    identity: Arc<Identity>,
-    counters: Arc<AgentCounters>,
+    config: Arc<config::Config>,
+    pools: backend::Pools,
+    volumes: Api<api::LocalPathVolume>,
+    nodes: Api<api::LocalPathNode>,
+    operations: Api<api::LocalCSIAgentOperation>,
+    identity: Arc<tls::Identity>,
+    counters: Arc<metrics::AgentCounters>,
     slots: Arc<Semaphore>,
     /// Slots of the `Copy` operations.
     warm_slots: Arc<Semaphore>,
@@ -428,9 +425,9 @@ impl Receiver {
     pub fn new(
         client: kube::Client,
         node: String,
-        config: Arc<Config>,
-        identity: Arc<Identity>,
-        counters: Arc<AgentCounters>,
+        config: Arc<config::Config>,
+        identity: Arc<tls::Identity>,
+        counters: Arc<metrics::AgentCounters>,
         rsync: PathBuf,
     ) -> std::io::Result<Self> {
         let context = Context {
@@ -441,7 +438,7 @@ impl Receiver {
             nodes: Api::all(client.clone()),
             operations: Api::all(client),
             node,
-            pools: Pools::new(&config),
+            pools: backend::Pools::new(&config),
             config,
             identity,
             counters,
@@ -460,7 +457,11 @@ impl Receiver {
     /// Starts the copies this node is asked for, stops the ones nobody asks for any more, and
     /// does the `Cancel`s. `volumes` and `operations` are everything the agent knows of: a volume
     /// is copied once the controller has asked this node for the copy.
-    pub async fn sync(&mut self, volumes: &[Arc<LocalPathVolume>], operations: &[Arc<LocalCSIAgentOperation>]) {
+    pub async fn sync(
+        &mut self,
+        volumes: &[Arc<api::LocalPathVolume>],
+        operations: &[Arc<api::LocalCSIAgentOperation>],
+    ) {
         let node = self.context.node.clone();
         let asked: HashMap<&str, Asked> =
             volumes.iter().filter_map(|v| Some((v.metadata.name.as_deref()?, asked(v, &node, operations)?))).collect();
@@ -504,14 +505,14 @@ impl Receiver {
         let idle = asked
             .iter()
             .filter(|(name, asked)| !self.running.contains_key(**name) && matches!(asked.work, Work::Sync { .. }));
-        let places: Vec<(String, Arc<dyn Backend>)> = idle
+        let places: Vec<(String, Arc<dyn backend::Backend>)> = idle
             .filter_map(|(name, asked)| {
                 Some((name.to_string(), self.context.pools.get(&asked.volume.spec.pool)?.clone()))
             })
             .collect();
         // A copy that cannot be looked at is made again.
-        let arrived: HashSet<String> = blocking(move || {
-            let arrived = |(name, pool): &(String, Arc<dyn Backend>)| pool.arrived(name).unwrap_or(false);
+        let arrived: HashSet<String> = crate::blocking(move || {
+            let arrived = |(name, pool): &(String, Arc<dyn backend::Backend>)| pool.arrived(name).unwrap_or(false);
             places.into_iter().filter(arrived).map(|(name, _)| name).collect()
         })
         .await;
@@ -521,7 +522,7 @@ impl Receiver {
             }
             let done = match asked.work {
                 Work::Sync { .. } => {
-                    let reported = asked.operation.state() == Some(TransferState::Copied);
+                    let reported = asked.operation.state() == Some(api::TransferState::Copied);
                     arrived.contains(*name) && (reported || self.copied.contains_key(*name))
                 }
                 Work::Copy => self.copied.contains_key(*name),
@@ -537,7 +538,7 @@ impl Receiver {
                 generation: asked.operation.spec.volume_generation,
                 migration: asked.operation.for_migration(asked.volume),
                 work: asked.work,
-                started: api::time(unix_now()),
+                started: api::time(crate::unix_now()),
             };
             let running = Running {
                 source: fetch.source.clone(),
@@ -565,15 +566,15 @@ impl Receiver {
     /// while it is being written: the `Cancel` waits for the next pass.
     async fn cancel(
         &self,
-        volumes: &[Arc<LocalPathVolume>],
-        operations: &[Arc<LocalCSIAgentOperation>],
+        volumes: &[Arc<api::LocalPathVolume>],
+        operations: &[Arc<api::LocalCSIAgentOperation>],
         asked: &HashMap<&str, Asked<'_>>,
     ) {
         let node = self.context.node.as_str();
         let pending = operations.iter().filter(|operation| {
-            operation.spec.kind == OperationType::Cancel
+            operation.spec.kind == api::OperationType::Cancel
                 && operation.spec.node == node
-                && operation.state() != Some(TransferState::Completed)
+                && operation.state() != Some(api::TransferState::Completed)
         });
         for cancel in pending {
             let (name, volume) = (cancel.metadata.name.as_deref().unwrap_or_default(), cancel.spec.volume.as_str());
@@ -585,15 +586,15 @@ impl Receiver {
                 Ok(())
             } else {
                 let (pools, volume) = (self.context.pools.clone(), volume.to_string());
-                blocking(move || discard_everywhere(&pools, &volume)).await
+                crate::blocking(move || discard_everywhere(&pools, &volume)).await
             };
-            let now = api::time(unix_now());
+            let now = api::time(crate::unix_now());
             let status = match &removed {
                 Ok(()) => json!({"status": {
-                    "state": TransferState::Completed, "startedAt": now, "completedAt": now, "message": null,
+                    "state": api::TransferState::Completed, "startedAt": now, "completedAt": now, "message": null,
                 }}),
                 Err(e) => json!({"status": {
-                    "state": TransferState::Failed, "startedAt": now, "completedAt": null,
+                    "state": api::TransferState::Failed, "startedAt": now, "completedAt": null,
                     "message": format!("cannot remove the copy of volume {volume}: {e}"),
                 }}),
             };
@@ -609,7 +610,7 @@ impl Receiver {
 }
 
 /// Removes the received copy of `volume` from every pool of the node that has one.
-fn discard_everywhere(pools: &Pools, volume: &str) -> std::io::Result<()> {
+fn discard_everywhere(pools: &backend::Pools, volume: &str) -> std::io::Result<()> {
     for pool in pools.iter() {
         if pool.incoming()?.iter().any(|name| name == volume) {
             pool.discard_incoming(volume)?;
@@ -660,7 +661,7 @@ async fn receive(context: Arc<Context>, fetch: Fetch) -> Option<i64> {
                 tracing::info!(volume = %name, %source, "the volume has changed while it was being copied: the copy is gone over again");
             }
             Ok(Outcome::Copied { generation, received_bytes }) => {
-                count(&context.counters.transfers_completed);
+                metrics::count(&context.counters.transfers_completed);
                 context.counters.transfer_seconds.fetch_add(started.elapsed().as_secs(), Ordering::Relaxed);
                 context.counters.transfer_bytes.fetch_add(received_bytes.unwrap_or(0), Ordering::Relaxed);
                 let (uncompressed, compressed) = context.counters.traffic(name).totals();
@@ -669,10 +670,10 @@ async fn receive(context: Arc<Context>, fetch: Fetch) -> Option<i64> {
                 return generation;
             }
             Err(Failure { generation, error }) => {
-                count(&context.counters.transfers_failed);
+                metrics::count(&context.counters.transfers_failed);
                 tracing::warn!(volume = %name, %source, %error, "cannot fetch the volume, trying again");
                 let message = Some(error.to_string());
-                let failed = Progress { state: TransferState::Failed, received_bytes: None, message };
+                let failed = Progress { state: api::TransferState::Failed, received_bytes: None, message };
                 if let Err(e) = report(&context, &fetch, generation, failed).await {
                     tracing::warn!(volume = %name, error = %e, "cannot report the failure");
                 }
@@ -683,7 +684,7 @@ async fn receive(context: Arc<Context>, fetch: Fetch) -> Option<i64> {
 }
 
 struct Progress {
-    state: TransferState,
+    state: api::TransferState,
     received_bytes: Option<u64>,
     message: Option<String>,
 }
@@ -698,7 +699,7 @@ enum CopyError {
     #[error("mountinfo: {0}")]
     Mountinfo(#[source] std::io::Error),
     #[error("pool {pool} on node {node} is {state:?}")]
-    PoolNotReady { node: String, pool: String, state: PoolState },
+    PoolNotReady { node: String, pool: String, state: api::PoolState },
     #[error("dirMode {0:?} is not an octal mode")]
     DirMode(String),
     #[error("the agent of node {0} has not said where it gives volumes out")]
@@ -708,7 +709,7 @@ enum CopyError {
     #[error("cannot prepare the directory for the copy: {0}")]
     Prepare(#[source] std::io::Error),
     #[error("node {node}: {source}")]
-    Pull { node: String, source: PullError },
+    Pull { node: String, source: transfer::PullError },
     #[error("cannot flush the copy to the disk: {0}")]
     Seal(#[source] std::io::Error),
     #[error("volume without a name")]
@@ -735,11 +736,11 @@ async fn report(
         // volume: a report about another one would be about a copy made for a move that is no more.
         Work::Sync { .. } => {
             let Some(generation) = generation else { return Ok(()) };
-            LocalCSIAgentOperation::sync_name(&fetch.name, generation)
+            api::LocalCSIAgentOperation::sync_name(&fetch.name, generation)
         }
         Work::Copy => fetch.operation.clone(),
     };
-    let completed = (progress.state == TransferState::Copied).then(|| api::time(unix_now()));
+    let completed = (progress.state == api::TransferState::Copied).then(|| api::time(crate::unix_now()));
     // All the fields, also the empty ones: a merge patch keeps what it does not mention.
     let patch = json!({"status": {
         "state": progress.state,
@@ -753,9 +754,9 @@ async fn report(
 }
 
 /// The volume as the API server has it, when it is still the one this node is to fetch.
-async fn still_wanted(context: &Context, fetch: &Fetch) -> Result<Option<LocalPathVolume>, kube::Error> {
+async fn still_wanted(context: &Context, fetch: &Fetch) -> Result<Option<api::LocalPathVolume>, kube::Error> {
     let volume = context.volumes.get_opt(&fetch.name).await?;
-    let wanted = |volume: &LocalPathVolume| {
+    let wanted = |volume: &api::LocalPathVolume| {
         let asked = match fetch.work {
             // Called back by sending the volume elsewhere, a migration too.
             Work::Sync { .. } if fetch.migration => {
@@ -786,7 +787,7 @@ async fn attempt(context: &Context, fetch: &Fetch) -> Result<Outcome, Failure> {
     outcome.map_err(|error| Failure { generation, error: Box::new(error) })
 }
 
-async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Result<Outcome, CopyError> {
+async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -> Result<Outcome, CopyError> {
     let (name, source) = (fetch.name.as_str(), fetch.source.as_str());
     let generation = volume.metadata.generation;
     let task = |e: tokio::task::JoinError| CopyError::Task(e.to_string());
@@ -798,7 +799,7 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
         Ok(slot) => slot,
         Err(_) => {
             let message = format!("node {} is receiving other volumes", context.node);
-            let queued = Progress { state: TransferState::Queued, received_bytes: None, message: Some(message) };
+            let queued = Progress { state: api::TransferState::Queued, received_bytes: None, message: Some(message) };
             report(context, fetch, generation, queued).await?;
             slots.clone().acquire_owned().await.map_err(|e| CopyError::Task(e.to_string()))?
         }
@@ -811,14 +812,14 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
     };
     let state = {
         let pool = pool.clone();
-        blocking(move || {
+        crate::blocking(move || {
             let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
             std::io::Result::Ok(pool.examine(&mountinfo).state)
         })
         .await
         .map_err(CopyError::Mountinfo)?
     };
-    if state != PoolState::Ready {
+    if state != api::PoolState::Ready {
         return Err(CopyError::PoolNotReady { node: here(), pool: pool_name.clone(), state });
     }
     let mode = volume.spec.mode().ok_or_else(|| CopyError::DirMode(volume.spec.dir_mode.clone()))?;
@@ -839,12 +840,12 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
     };
     let received = || {
         let (pool, name) = (pool.clone(), name.to_string());
-        blocking(move || pool.received_bytes(&name).ok().flatten())
+        crate::blocking(move || pool.received_bytes(&name).ok().flatten())
     };
-    let copying = |received_bytes| Progress { state: TransferState::Copying, received_bytes, message: None };
+    let copying = |received_bytes| Progress { state: api::TransferState::Copying, received_bytes, message: None };
     report(context, fetch, generation, copying(received().await)).await?;
 
-    let request = Pull {
+    let request = transfer::Pull {
         rsync: context.rsync.clone(),
         rsh: context.rsh.clone(),
         node: context.node.clone(),
@@ -853,16 +854,16 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
         bwlimit_kib: context.config.transfer.bandwidth_limit_kib,
         traffic: context.counters.traffic(name),
     };
-    let from = Source { address, tls };
+    let from = transfer::Source { address, tls };
     let copy = async {
         match fetch.work {
             Work::Sync { checksum } => {
-                let purpose = Purpose { operation: Some(fetch.operation.clone()), checksum };
-                finish(&request, &from, &purpose).await.map(|_| ())
+                let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum };
+                transfer::finish(&request, &from, &purpose).await.map(|_| ())
             }
             Work::Copy => {
-                let purpose = Purpose { operation: Some(fetch.operation.clone()), checksum: false };
-                warm(&request, &from, &purpose, WARM_PASSES).await
+                let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum: false };
+                transfer::warm(&request, &from, &purpose, WARM_PASSES).await
             }
         }
     };
@@ -888,12 +889,12 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
             return Ok(Outcome::Unwanted);
         }
         let received_bytes = received().await;
-        let copied = Progress { state: TransferState::Copied, received_bytes, message: None };
+        let copied = Progress { state: api::TransferState::Copied, received_bytes, message: None };
         report(context, fetch, generation, copied).await?;
         return Ok(Outcome::Copied { generation, received_bytes });
     }
 
-    let passport = Passport::of(volume).ok_or(CopyError::Unnamed)?.to_json();
+    let passport = api::Passport::of(volume).ok_or(CopyError::Unnamed)?.to_json();
     let sealed = {
         let (pool, name) = (pool.clone(), name.to_string());
         tokio::task::spawn_blocking(move || pool.seal_incoming(&name, &passport))
@@ -907,7 +908,7 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
         Some(_) => {}
     }
     let received_bytes = received().await;
-    let copied = Progress { state: TransferState::Copied, received_bytes, message: None };
+    let copied = Progress { state: api::TransferState::Copied, received_bytes, message: None };
     report(context, fetch, generation, copied).await?;
     Ok(Outcome::Copied { generation, received_bytes })
 }
@@ -915,11 +916,10 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &LocalPathVolume) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{LocalPathVolumeSpec, LocalPathVolumeStatus};
 
     /// A volume with its data on node `a`, sent to node `target`.
-    fn volume(mobility: Mobility, target: &str) -> LocalPathVolume {
-        let spec = LocalPathVolumeSpec {
+    fn volume(mobility: api::Mobility, target: &str) -> api::LocalPathVolume {
+        let spec = api::LocalPathVolumeSpec {
             pool: "default".into(),
             size_bytes: 1 << 30,
             mobility,
@@ -931,19 +931,19 @@ mod tests {
             storage_class: None,
             claim: None,
         };
-        let mut volume = LocalPathVolume::new("pv-1", spec);
-        volume.status = Some(LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
+        let mut volume = api::LocalPathVolume::new("pv-1", spec);
+        volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
         volume
     }
 
     #[test]
     fn only_the_node_a_floating_volume_is_sent_to_fetches_it() {
-        let moving = volume(Mobility::Floating, "b");
+        let moving = volume(api::Mobility::Floating, "b");
         assert_eq!(wanted(&moving, "b"), Some("a"));
         assert_eq!(wanted(&moving, "c"), None);
         assert_eq!(wanted(&moving, "a"), None, "the node that holds the data fetches nothing");
-        assert_eq!(wanted(&volume(Mobility::Floating, "a"), "a"), None, "a volume at rest");
-        assert_eq!(wanted(&volume(Mobility::Pinned, "b"), "b"), None, "a pinned volume never travels");
+        assert_eq!(wanted(&volume(api::Mobility::Floating, "a"), "a"), None, "a volume at rest");
+        assert_eq!(wanted(&volume(api::Mobility::Pinned, "b"), "b"), None, "a pinned volume never travels");
         let mut deleted = moving.clone();
         let epoch = k8s_openapi::jiff::Timestamp::UNIX_EPOCH;
         deleted.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(epoch));
@@ -952,15 +952,14 @@ mod tests {
 
     #[test]
     fn agent_is_known_by_the_certificate_its_local_node_shows() {
-        use crate::api::{LocalPathNodeSpec, LocalPathNodeStatus};
-        let (agent, stranger) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-        let der = |identity: &Identity| tls::certificate(identity.certificate_pem()).unwrap().to_vec();
-        let mut node = LocalPathNode::new("b", LocalPathNodeSpec::default());
+        let (agent, stranger) = (tls::Identity::generate().unwrap(), tls::Identity::generate().unwrap());
+        let der = |identity: &tls::Identity| tls::certificate(identity.certificate_pem()).unwrap().to_vec();
+        let mut node = api::LocalPathNode::new("b", api::LocalPathNodeSpec::default());
         assert!(!presents(&node, &der(&agent)), "a node that has not reported");
-        node.status = Some(LocalPathNodeStatus::default());
+        node.status = Some(api::LocalPathNodeStatus::default());
         assert!(!presents(&node, &der(&agent)), "a node that gives no volumes out");
         let published = Some(agent.certificate_pem().to_string());
-        node.status = Some(LocalPathNodeStatus { transfer_certificate: published, ..Default::default() });
+        node.status = Some(api::LocalPathNodeStatus { transfer_certificate: published, ..Default::default() });
         assert!(presents(&node, &der(&agent)));
         assert!(!presents(&node, &der(&stranger)), "another key under the same name");
         assert!(!presents(&node, b""));
@@ -968,56 +967,60 @@ mod tests {
 
     #[test]
     fn volume_is_given_out_only_by_its_node_to_its_destination_and_only_at_rest() {
-        let moving = volume(Mobility::Floating, "b");
+        let moving = volume(api::Mobility::Floating, "b");
         assert_eq!(may_fetch(Some(&moving), "pv-1", "a", "b"), Ok(&moving));
-        let refusal = |volume: Option<&LocalPathVolume>, holder: &str, asker: &str| {
+        let refusal = |volume: Option<&api::LocalPathVolume>, holder: &str, asker: &str| {
             may_fetch(volume, "pv-1", holder, asker).unwrap_err().to_string()
         };
         assert_eq!(refusal(None, "a", "b"), "volume pv-1 does not exist");
         assert_eq!(refusal(Some(&moving), "c", "b"), "volume pv-1 is not on node c");
         assert_eq!(refusal(Some(&moving), "a", "c"), "volume pv-1 is not on its way to node c");
-        assert_eq!(refusal(Some(&volume(Mobility::Pinned, "b")), "a", "b"), "volume pv-1 is not on its way to node b");
+        assert_eq!(
+            refusal(Some(&volume(api::Mobility::Pinned, "b")), "a", "b"),
+            "volume pv-1 is not on its way to node b"
+        );
         let mut attached = moving.clone();
         attached.status.as_mut().unwrap().attached_node = Some("a".into());
         assert_eq!(refusal(Some(&attached), "a", "b"), "volume pv-1 is still attached to node a");
     }
 
     /// `volume` at generation 3.
-    fn at_generation_3(mut volume: LocalPathVolume) -> LocalPathVolume {
+    fn at_generation_3(mut volume: api::LocalPathVolume) -> api::LocalPathVolume {
         volume.metadata.generation = Some(3);
         volume
     }
 
     #[test]
     fn migration_takes_a_pinned_volume_to_where_its_chain_goes() {
-        use crate::api::testing::operation;
-        let sent_away = at_generation_3(volume(Mobility::Pinned, "b"));
-        let copy = Arc::new(operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 2, "a"));
+        use crate::api::testing;
+        let sent_away = at_generation_3(volume(api::Mobility::Pinned, "b"));
+        let copy = Arc::new(testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", 2, "a"));
         assert_eq!(sent(&sent_away, "b", std::slice::from_ref(&copy)), Some("a"));
         assert_eq!(sent(&sent_away, "c", std::slice::from_ref(&copy)), None, "another node");
         assert_eq!(sent(&sent_away, "b", &[]), None, "a pinned volume goes nowhere by itself");
-        let floating = volume(Mobility::Floating, "b");
+        let floating = volume(api::Mobility::Floating, "b");
         assert_eq!(sent(&floating, "b", &[]), Some("a"), "one that follows its pod does");
     }
 
     #[test]
     fn last_pass_of_a_migration_waits_for_no_detach() {
-        use crate::api::testing::operation;
-        let mut sent_away = at_generation_3(volume(Mobility::Pinned, "b"));
+        use crate::api::testing;
+        let mut sent_away = at_generation_3(volume(api::Mobility::Pinned, "b"));
         // A pod came back to node a: the attachment stays there.
         sent_away.status.as_mut().unwrap().attached_node = Some("a".into());
-        let sync = operation("pv-1-sync-3", OperationType::Sync, "b", "m-1", "pv-1", 3, "a");
+        let sync = testing::operation("pv-1-sync-3", api::OperationType::Sync, "b", "m-1", "pv-1", 3, "a");
         assert!(sync.for_migration(&sent_away));
         assert_eq!(may_finish(Some(&sent_away), &sync, "pv-1", "a", "b"), Ok(&sent_away));
 
-        let refusal = |volume: &LocalPathVolume, operation: &LocalCSIAgentOperation, holder: &str, asker: &str| {
-            may_finish(Some(volume), operation, "pv-1", holder, asker).unwrap_err().to_string()
-        };
+        let refusal =
+            |volume: &api::LocalPathVolume, operation: &api::LocalCSIAgentOperation, holder: &str, asker: &str| {
+                may_finish(Some(volume), operation, "pv-1", holder, asker).unwrap_err().to_string()
+            };
         assert_eq!(
             refusal(&sent_away, &sync, "a", "c"),
             "operation pv-1-sync-3 does not ask node c to copy volume pv-1 from node a"
         );
-        let copy = operation("pv-1-sync-3", OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
+        let copy = testing::operation("pv-1-sync-3", api::OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
         assert_eq!(
             refusal(&sent_away, &copy, "a", "b"),
             "operation pv-1-sync-3 does not ask node b to copy volume pv-1 from node a"
@@ -1025,10 +1028,10 @@ mod tests {
         let mut handed_over = sent_away.clone();
         handed_over.status.as_mut().unwrap().node = Some("b".into());
         assert_eq!(refusal(&handed_over, &sync, "a", "b"), "volume pv-1 is not on node a");
-        let earlier = operation("pv-1-sync-2", OperationType::Sync, "b", "m-1", "pv-1", 2, "a");
+        let earlier = testing::operation("pv-1-sync-2", api::OperationType::Sync, "b", "m-1", "pv-1", 2, "a");
         let outdated = "volume pv-1 has changed or moved since operation pv-1-sync-2 was asked for";
         assert_eq!(refusal(&sent_away, &earlier, "a", "b"), outdated);
-        let called_back = at_generation_3(volume(Mobility::Pinned, "a"));
+        let called_back = at_generation_3(volume(api::Mobility::Pinned, "a"));
         assert_eq!(
             refusal(&called_back, &sync, "a", "b"),
             "volume pv-1 has changed or moved since operation pv-1-sync-3 was asked for"
@@ -1038,33 +1041,34 @@ mod tests {
 
     #[test]
     fn copy_of_a_volume_in_use_is_given_only_to_the_node_its_operation_names() {
-        use crate::api::testing::operation;
-        let pinned = at_generation_3(volume(Mobility::Pinned, "a"));
-        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
+        use crate::api::testing;
+        let pinned = at_generation_3(volume(api::Mobility::Pinned, "a"));
+        let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
         let mut attached = pinned.clone();
         attached.status.as_mut().unwrap().attached_node = Some("a".into());
         assert_eq!(may_copy(Some(&attached), &copy, "pv-1", "a", "b"), Ok(&attached), "a pod may write to it");
 
         let refusal =
-            |volume: Option<&LocalPathVolume>, operation: &LocalCSIAgentOperation, holder: &str, asker: &str| {
-                may_copy(volume, operation, "pv-1", holder, asker).unwrap_err().to_string()
-            };
+            |volume: Option<&api::LocalPathVolume>,
+             operation: &api::LocalCSIAgentOperation,
+             holder: &str,
+             asker: &str| { may_copy(volume, operation, "pv-1", holder, asker).unwrap_err().to_string() };
         let not_asked = "operation pv-1-copy does not ask node c to copy volume pv-1 from node a";
         assert_eq!(refusal(Some(&pinned), &copy, "a", "c"), not_asked);
         let not_from_here = "operation pv-1-copy does not ask node b to copy volume pv-1 from node c";
         assert_eq!(refusal(Some(&pinned), &copy, "c", "b"), not_from_here);
-        let sync = operation("pv-1-copy", OperationType::Sync, "b", "m-1", "pv-1", 3, "a");
+        let sync = testing::operation("pv-1-copy", api::OperationType::Sync, "b", "m-1", "pv-1", 3, "a");
         assert_eq!(
             refusal(Some(&pinned), &sync, "a", "b"),
             "operation pv-1-copy does not ask node b to copy volume pv-1 from node a"
         );
-        let other = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-2", 3, "a");
+        let other = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-2", 3, "a");
         assert_eq!(
             refusal(Some(&pinned), &other, "a", "b"),
             "operation pv-1-copy does not ask node b to copy volume pv-1 from node a"
         );
         assert_eq!(refusal(None, &copy, "a", "b"), "volume pv-1 does not exist");
-        let resized = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 2, "a");
+        let resized = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", 2, "a");
         assert_eq!(
             refusal(Some(&pinned), &resized, "a", "b"),
             "volume pv-1 has changed or moved since operation pv-1-copy was asked for"
@@ -1076,36 +1080,40 @@ mod tests {
 
     #[test]
     fn node_fetches_a_volume_for_its_sync_before_a_copy_and_not_for_a_copy_done_or_cancelled() {
-        use crate::api::testing::{operation, reported};
-        let pinned = at_generation_3(volume(Mobility::Pinned, "a"));
-        let copy = operation("pv-1-copy", OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
-        let work = |volume: &LocalPathVolume, operations: Vec<LocalCSIAgentOperation>| {
-            let operations: Vec<Arc<LocalCSIAgentOperation>> = operations.into_iter().map(Arc::new).collect();
+        use crate::api::testing;
+        let pinned = at_generation_3(volume(api::Mobility::Pinned, "a"));
+        let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", 3, "a");
+        let work = |volume: &api::LocalPathVolume, operations: Vec<api::LocalCSIAgentOperation>| {
+            let operations: Vec<Arc<api::LocalCSIAgentOperation>> = operations.into_iter().map(Arc::new).collect();
             asked(volume, "b", &operations)
                 .map(|asked| (asked.operation.metadata.name.clone().unwrap(), asked.work, asked.source.to_string()))
         };
         assert_eq!(work(&pinned, vec![copy.clone()]), Some(("pv-1-copy".into(), Work::Copy, "a".into())));
         assert_eq!(
-            work(&pinned, vec![reported(copy.clone(), TransferState::Copying, None)]).map(|w| w.1),
+            work(&pinned, vec![testing::reported(copy.clone(), api::TransferState::Copying, None)]).map(|w| w.1),
             Some(Work::Copy)
         );
-        assert_eq!(work(&pinned, vec![reported(copy.clone(), TransferState::Copied, Some(1))]), None, "done");
-        let cancel = operation("pv-1-cancel", OperationType::Cancel, "b", "m-1", "pv-1", 3, "");
+        assert_eq!(
+            work(&pinned, vec![testing::reported(copy.clone(), api::TransferState::Copied, Some(1))]),
+            None,
+            "done"
+        );
+        let cancel = testing::operation("pv-1-cancel", api::OperationType::Cancel, "b", "m-1", "pv-1", 3, "");
         assert_eq!(work(&pinned, vec![copy.clone(), cancel]), None, "called off");
-        let elsewhere = operation("pv-1-copy", OperationType::Copy, "c", "m-1", "pv-1", 3, "a");
+        let elsewhere = testing::operation("pv-1-copy", api::OperationType::Copy, "c", "m-1", "pv-1", 3, "a");
         assert_eq!(work(&pinned, vec![elsewhere]), None, "another node's");
 
         // A floating volume sent here is synced: the copy made before is where the sync starts.
-        let sent = at_generation_3(volume(Mobility::Floating, "b"));
-        let mut sync = operation("pv-1-sync-3", OperationType::Sync, "b", "pv-uid", "pv-1", 3, "a");
+        let sent = at_generation_3(volume(api::Mobility::Floating, "b"));
+        let mut sync = testing::operation("pv-1-sync-3", api::OperationType::Sync, "b", "pv-uid", "pv-1", 3, "a");
         assert_eq!(work(&sent, vec![copy.clone()]).map(|w| w.1), Some(Work::Copy), "no sync asked for yet");
         assert_eq!(
             work(&sent, vec![copy.clone(), sync.clone()]),
             Some(("pv-1-sync-3".into(), Work::Sync { checksum: false }, "a".into()))
         );
-        sync.spec.sync.as_mut().unwrap().verify = Some(Verify::Checksum);
+        sync.spec.sync.as_mut().unwrap().verify = Some(api::Verify::Checksum);
         assert_eq!(work(&sent, vec![sync.clone()]).map(|w| w.1), Some(Work::Sync { checksum: true }));
-        sync.spec.sync.as_mut().unwrap().verify = Some(Verify::Unknown);
+        sync.spec.sync.as_mut().unwrap().verify = Some(api::Verify::Unknown);
         assert_eq!(
             work(&sent, vec![sync]).map(|w| w.1),
             Some(Work::Sync { checksum: true }),

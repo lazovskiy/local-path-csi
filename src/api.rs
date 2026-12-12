@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     mod chains {
-        use super::super::testing::{operation, reported};
+        use super::super::testing;
         use super::*;
         use OperationType::{Cancel, Copy, Sync};
 
@@ -1242,35 +1242,39 @@ mod tests {
             let mut sent = volume();
             sent.spec.node = "b".into();
             sent.metadata.generation = Some(4);
-            let copy = reported(operation("c", Copy, "b", "m-1", "pv-1", 3, "a"), TransferState::Copied, Some(0));
+            let copy = testing::reported(
+                testing::operation("c", Copy, "b", "m-1", "pv-1", 3, "a"),
+                TransferState::Copied,
+                Some(0),
+            );
             let name = |all: &[LocalCSIAgentOperation]| {
                 sent.migration(all).and_then(|operation| operation.metadata.name.clone())
             };
 
             assert_eq!(name(std::slice::from_ref(&copy)), Some("c".into()), "after the warm copy, before the sync");
             assert_eq!(volume().migration(std::slice::from_ref(&copy)), None, "a volume at rest goes nowhere");
-            let elsewhere = operation("c", Copy, "c", "m-1", "pv-1", 3, "a");
+            let elsewhere = testing::operation("c", Copy, "c", "m-1", "pv-1", 3, "a");
             assert_eq!(sent.migration(std::slice::from_ref(&elsewhere)), None, "a chain to another node");
             let mut deleted = sent.clone();
             deleted.metadata.deletion_timestamp = Some(time(1));
             assert_eq!(deleted.migration(std::slice::from_ref(&copy)), None, "a volume that is being deleted");
 
-            let sync = operation("s", Sync, "b", "m-1", "pv-1", 4, "a");
-            let copied = reported(sync.clone(), TransferState::Copied, Some(0));
+            let sync = testing::operation("s", Sync, "b", "m-1", "pv-1", 4, "a");
+            let copied = testing::reported(sync.clone(), TransferState::Copied, Some(0));
             assert!(name(&[copy.clone(), sync]).is_some());
             assert!(name(&[copy.clone(), copied.clone()]).is_some(), "copied, and waiting to be handed over");
             let mut later = sent.clone();
             later.metadata.generation = Some(5);
             assert_eq!(later.migration(&[copy.clone(), copied]), None, "the volume was sent again since");
 
-            let cancel = operation("x", Cancel, "b", "m-1", "pv-1", 4, "");
+            let cancel = testing::operation("x", Cancel, "b", "m-1", "pv-1", 4, "");
             assert!(name(&[copy.clone(), cancel.clone()]).is_some(), "being cancelled");
-            let cancelled = reported(cancel, TransferState::Completed, Some(0));
+            let cancelled = testing::reported(cancel, TransferState::Completed, Some(0));
             assert_eq!(name(&[copy.clone(), cancelled.clone()]), None, "cancelled");
-            let again = operation("c2", Copy, "b", "m-2", "pv-1", 4, "a");
+            let again = testing::operation("c2", Copy, "b", "m-2", "pv-1", 4, "a");
             assert_eq!(name(&[copy, cancelled, again]), Some("c2".into()), "another migration after it");
 
-            let mut follows = operation("s", Sync, "b", "pv-uid", "pv-1", 4, "a");
+            let mut follows = testing::operation("s", Sync, "b", "pv-uid", "pv-1", 4, "a");
             follows.spec.client_ref.kind = LocalPathVolume::kind(&()).into_owned();
             follows.spec.client_ref.name = "pv-1".into();
             assert!(!follows.for_migration(&sent));
@@ -1279,14 +1283,14 @@ mod tests {
 
         #[test]
         fn copy_is_of_the_volume_only_as_it_was_asked_for() {
-            let copy = operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
+            let copy = testing::operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
             assert!(copy.copies(&volume()));
             assert_eq!(copy.source_node(), Some("a"));
-            assert!(!operation("c", Copy, "b", "m-1", "pv-1", 2, "a").copies(&volume()), "resized since");
-            assert!(!operation("c", Copy, "b", "m-1", "pv-1", 3, "c").copies(&volume()), "moved since");
-            assert!(!operation("c", Copy, "a", "m-1", "pv-1", 3, "a").copies(&volume()), "onto its own node");
-            assert!(!operation("c", Copy, "b", "m-1", "pv-2", 3, "a").copies(&volume()), "another volume");
-            assert!(!operation("s", Sync, "b", "m-1", "pv-1", 3, "a").copies(&volume()), "a sync");
+            assert!(!testing::operation("c", Copy, "b", "m-1", "pv-1", 2, "a").copies(&volume()), "resized since");
+            assert!(!testing::operation("c", Copy, "b", "m-1", "pv-1", 3, "c").copies(&volume()), "moved since");
+            assert!(!testing::operation("c", Copy, "a", "m-1", "pv-1", 3, "a").copies(&volume()), "onto its own node");
+            assert!(!testing::operation("c", Copy, "b", "m-1", "pv-2", 3, "a").copies(&volume()), "another volume");
+            assert!(!testing::operation("s", Sync, "b", "m-1", "pv-1", 3, "a").copies(&volume()), "a sync");
             let mut deleted = volume();
             deleted.metadata.deletion_timestamp = Some(time(1));
             assert!(!copy.copies(&deleted));
@@ -1294,24 +1298,30 @@ mod tests {
 
         #[test]
         fn chain_is_closed_by_a_sync_that_copied_or_a_cancel_that_is_done() {
-            let copy = operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
+            let copy = testing::operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
             let open = |others: Vec<LocalCSIAgentOperation>| {
                 let all: Vec<_> = [copy.clone()].into_iter().chain(others).collect();
                 copy.chain_open(&all)
             };
             assert!(open(vec![]));
-            assert!(open(vec![reported(copy.clone(), TransferState::Copied, Some(10))]), "a complete copy stays open");
-            let sync = operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
-            assert!(open(vec![reported(sync.clone(), TransferState::Copying, None)]));
-            assert!(!open(vec![reported(sync, TransferState::Copied, Some(10))]));
-            let cancel = operation("x", Cancel, "b", "m-1", "pv-1", 3, "");
+            assert!(
+                open(vec![testing::reported(copy.clone(), TransferState::Copied, Some(10))]),
+                "a complete copy stays open"
+            );
+            let sync = testing::operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
+            assert!(open(vec![testing::reported(sync.clone(), TransferState::Copying, None)]));
+            assert!(!open(vec![testing::reported(sync, TransferState::Copied, Some(10))]));
+            let cancel = testing::operation("x", Cancel, "b", "m-1", "pv-1", 3, "");
             assert!(open(vec![cancel.clone()]), "a cancel not done yet");
             assert!(copy.cancelled(std::slice::from_ref(&cancel)));
-            assert!(!open(vec![reported(cancel, TransferState::Completed, Some(10))]));
+            assert!(!open(vec![testing::reported(cancel, TransferState::Completed, Some(10))]));
             // Of other chains: another client, another volume, another node.
             for (client, volume, node) in [("m-2", "pv-1", "b"), ("m-1", "pv-2", "b"), ("m-1", "pv-1", "c")] {
-                let other =
-                    reported(operation("x", Cancel, node, client, volume, 3, ""), TransferState::Completed, None);
+                let other = testing::reported(
+                    testing::operation("x", Cancel, node, client, volume, 3, ""),
+                    TransferState::Completed,
+                    None,
+                );
                 assert!(open(vec![other.clone()]), "{client} {volume} {node}");
                 assert!(!copy.cancelled(&[other]));
             }
@@ -1319,25 +1329,29 @@ mod tests {
 
         #[test]
         fn room_is_reserved_by_a_copy_of_an_open_chain() {
-            let copy = operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
+            let copy = testing::operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
             assert!(copy.reserves("pv-1", [&copy]));
             assert!(!copy.reserves("pv-2", [&copy]));
-            let sync = operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
+            let sync = testing::operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
             assert!(!sync.reserves("pv-1", [&sync]), "a sync goes by where the volume is sent");
-            let done = reported(operation("x", Cancel, "b", "m-1", "pv-1", 3, ""), TransferState::Completed, None);
+            let done = testing::reported(
+                testing::operation("x", Cancel, "b", "m-1", "pv-1", 3, ""),
+                TransferState::Completed,
+                None,
+            );
             assert!(!copy.reserves("pv-1", [&copy, &done]));
         }
 
         #[test]
         fn copy_is_kept_until_it_has_waited_its_time_after_it_was_complete() {
-            let copy = operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
+            let copy = testing::operation("c", Copy, "b", "m-1", "pv-1", 3, "a");
             assert!(copy.retained(1_000_000), "not started");
-            assert!(reported(copy.clone(), TransferState::Copying, None).retained(1_000_000));
-            assert!(reported(copy.clone(), TransferState::Failed, None).retained(1_000_000), "tried again");
-            let complete = reported(copy, TransferState::Copied, Some(1_000));
+            assert!(testing::reported(copy.clone(), TransferState::Copying, None).retained(1_000_000));
+            assert!(testing::reported(copy.clone(), TransferState::Failed, None).retained(1_000_000), "tried again");
+            let complete = testing::reported(copy, TransferState::Copied, Some(1_000));
             assert!(complete.retained(1_599));
             assert!(!complete.retained(1_600), "600 seconds after");
-            let sync = operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
+            let sync = testing::operation("s", Sync, "b", "m-1", "pv-1", 3, "a");
             assert!(!sync.retained(0), "only a copy is kept");
         }
 
