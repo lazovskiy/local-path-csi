@@ -61,13 +61,13 @@ struct Names {
     driver_name: String,
     topology_node: String,
     topology_storage: String,
+    placement_prefix: String,
     finalizer: String,
     restore_label: String,
     restore_approval: String,
     volume_label: String,
     client_label: String,
     migration_annotation: String,
-    persistent_volume_annotation: String,
 }
 
 impl Names {
@@ -76,18 +76,25 @@ impl Names {
     fn build(api_group: &str, driver_name: &str) -> Result<Self, NameError> {
         check_dns("api group", api_group, 253)?;
         check_dns("driver name", driver_name, 63)?;
+        // The prefix of a label key is a DNS name as well.
+        let placement = format!("volume.{api_group}");
+        check_dns("api group", &placement, 253).map_err(|_| NameError::NotDns {
+            what: "api group",
+            name: api_group.to_string(),
+            max: 253 - "volume.".len(),
+        })?;
         Ok(Self {
             api_group: api_group.to_string(),
             driver_name: driver_name.to_string(),
             topology_node: format!("{driver_name}/node"),
             topology_storage: format!("{driver_name}/storage"),
+            placement_prefix: format!("{placement}/"),
             finalizer: format!("{api_group}/data"),
             restore_label: format!("{api_group}/restore-pv"),
             restore_approval: format!("{api_group}/restore-approved"),
             volume_label: format!("{api_group}/volume"),
             client_label: format!("{api_group}/client"),
             migration_annotation: format!("{api_group}/migration"),
-            persistent_volume_annotation: format!("{api_group}/persistent-volume"),
         })
     }
 }
@@ -140,6 +147,34 @@ pub fn topology_storage() -> &'static str {
     &names().topology_storage
 }
 
+/// What the keys of the node labels of volumes begin with: nothing but the driver writes labels
+/// under it.
+pub fn placement_prefix() -> &'static str {
+    &names().placement_prefix
+}
+
+/// Value of the node label of a volume.
+pub const PLACEMENT_VALUE: &str = "true";
+
+/// Key of the label a node carries for the volume `name` while a pod of the volume may be
+/// scheduled there. The PersistentVolume of the volume requires it of its node and never names
+/// a node itself: where the volume may be is changed by moving the label.
+pub fn placement_label(name: &str) -> String {
+    format!("{}{name}", placement_prefix())
+}
+
+/// Whether `name` can be the name part of a label key, and so the name of a volume: at most 63
+/// characters, letters, digits, `-`, `_` and `.`, with a letter or a digit at both ends.
+pub fn placement_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let inner = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes.iter().all(inner)
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+}
+
 /// Finalizer of a LocalPathVolume: removed by the agent once the data is gone from the node.
 pub fn finalizer() -> &'static str {
     &names().finalizer
@@ -166,13 +201,6 @@ pub fn client_label() -> &'static str {
 /// migration. A migration that is called back evicts these pods, which could not start elsewhere.
 pub fn migration_annotation() -> &'static str {
     &names().migration_annotation
-}
-
-/// Annotation of the `Sync` of a migration that moves a `Pinned` volume: the PersistentVolume of
-/// the volume as JSON, as it was before the migration touched it. A PersistentVolume that has to
-/// be replaced to name the target is created again from it.
-pub fn persistent_volume_annotation() -> &'static str {
-    &names().persistent_volume_annotation
 }
 
 /// Annotation of such a LocalPathVolume, with the value `true`: an administrator agrees that the

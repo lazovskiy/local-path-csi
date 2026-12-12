@@ -1,5 +1,6 @@
 //! Where the controller keeps volumes: custom resources in the cluster, a map in tests.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::time::Duration;
 
 use futures_util::{StreamExt, TryStreamExt};
 use http::StatusCode;
-use k8s_openapi::api::core::v1::{PersistentVolume, VolumeNodeAffinity};
+use k8s_openapi::api::core::v1::{Event as PodEvent, Node, PersistentVolume};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kube::Resource;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
@@ -194,42 +195,60 @@ pub trait Migrations: Send + Sync + 'static {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<PersistentVolume>, StoreError>> + Send;
-    /// Gives the PersistentVolume, while it is the object read, another node affinity. `false`
-    /// when the API server keeps the node affinity of a PersistentVolume unchanged (without
-    /// mutable node affinity, KEP-5381).
-    fn set_node_affinity(
+}
+
+/// A Node of the cluster, as far as the placement of volumes goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClusterNode {
+    pub name: String,
+    /// Closed for scheduling: `spec.unschedulable`.
+    pub closed: bool,
+    /// The volumes whose label the node carries.
+    pub volumes: BTreeSet<String>,
+    /// The volumes whose label key the node carries with a value no PersistentVolume asks for.
+    pub mislabelled: BTreeSet<String>,
+}
+
+/// A pod the scheduler could not place because of the node affinity of a PersistentVolume, as
+/// its event tells: the pod itself is not read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StuckPod {
+    pub namespace: String,
+    pub name: String,
+    pub uid: String,
+}
+
+/// What a `FailedScheduling` event says when a PersistentVolume kept the pod off a node: the
+/// wording of the scheduler of today, and the one it had before Kubernetes 1.28.
+pub const NODE_AFFINITY_CONFLICT: [&str; 2] = ["PersistentVolume's node affinity", "volume node affinity conflict"];
+
+/// Where pods of the volumes may be scheduled: the labels of the nodes, and what decides them.
+pub trait Placement: Send + Sync + 'static {
+    /// The Nodes of the cluster with the volume labels they carry, as the watch has shown them.
+    fn cluster_nodes(&self) -> impl Future<Output = Result<Vec<ClusterNode>, StoreError>> + Send;
+    /// Gives `node` the labels of the volumes in `add` and takes the ones in `remove` off it. A
+    /// node that is gone has no labels to change.
+    fn label_node(
         &self,
-        volume: &PersistentVolume,
-        affinity: &VolumeNodeAffinity,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Makes the PersistentVolume, while it is the object read, keep the volume when it is
-    /// deleted (`Retain`), and marks it with the uid of the migration that replaces it.
-    fn retain_persistent_volume(
-        &self,
-        volume: &PersistentVolume,
-        migration: &str,
+        node: &str,
+        add: &[String],
+        remove: &[String],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Deletes the PersistentVolume, while it is the object read.
-    fn delete_persistent_volume(
-        &self,
-        volume: &PersistentVolume,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Takes every finalizer off the PersistentVolume, while it is the object read.
-    fn drop_persistent_volume_finalizers(
-        &self,
-        volume: &PersistentVolume,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Creates the PersistentVolume; one of its name that is there already counts as created.
-    fn create_persistent_volume(
-        &self,
-        volume: &PersistentVolume,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// The attachments the cluster wants of this driver, as `(volume, node)`.
+    fn attachments(&self) -> impl Future<Output = Result<Vec<(String, String)>, StoreError>> + Send;
+    /// The pods the scheduler has reported as kept off nodes by a PersistentVolume.
+    fn stuck_pods(&self) -> impl Future<Output = Result<Vec<StuckPod>, StoreError>> + Send;
+    /// Whether the API server has the volume now. The watch is not asked: another replica may
+    /// have created the volume a moment ago.
+    fn volume_exists(&self, name: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Returns when something placement goes by has changed since the last call.
+    fn placement_changed(&self) -> impl Future<Output = ()> + Send;
 }
 
 /// All of the above: what the CSI controller works with.
-pub trait Store: Inventory + Volumes + Cluster + Operations {}
+pub trait Store: Inventory + Volumes + Cluster + Operations + Placement {}
 
-impl<T: Inventory + Volumes + Cluster + Operations> Store for T {}
+impl<T: Inventory + Volumes + Cluster + Operations + Placement> Store for T {}
 
 /// Whether `pod` is alive and mounts the claim `claim` of its namespace.
 pub fn pod_waits_for(pod: &k8s_openapi::api::core::v1::Pod, claim: &str) -> bool {
@@ -258,8 +277,15 @@ pub struct Caches {
     pub migrations: reflector::Store<api::LocalVolumeMigration>,
     /// The PersistentVolumes of this driver only.
     pub persistent_volumes: reflector::Store<PersistentVolume>,
+    /// The Nodes of the cluster, each cut down to its name, whether it is closed for scheduling
+    /// and the labels of volumes.
+    pub cluster_nodes: reflector::Store<Node>,
+    /// The events of pods the scheduler could not place because of a PersistentVolume.
+    pub stuck: reflector::Store<PodEvent>,
     /// When the agents of the nodes were seen to report.
     sightings: Arc<sightings::Sightings>,
+    /// Told when a watch placement goes by has shown something.
+    changed: Arc<tokio::sync::Notify>,
 }
 
 /// What fills the caches: the watches of `KubeStore::start`, or a test.
@@ -270,8 +296,12 @@ pub struct Feeds {
     pub operations: Writer<api::LocalCSIAgentOperation>,
     pub migrations: Writer<api::LocalVolumeMigration>,
     pub persistent_volumes: Writer<PersistentVolume>,
+    pub cluster_nodes: Writer<Node>,
+    pub stuck: Writer<PodEvent>,
     /// Told of every node before the node is put into the cache.
     pub sightings: Arc<sightings::Sightings>,
+    /// To be told of every change placement goes by.
+    pub changed: Arc<tokio::sync::Notify>,
 }
 
 pub fn caches() -> (Caches, Feeds) {
@@ -281,7 +311,10 @@ pub fn caches() -> (Caches, Feeds) {
     let (operations, operation_feed) = reflector::store();
     let (migrations, migration_feed) = reflector::store();
     let (persistent_volumes, persistent_volume_feed) = reflector::store();
+    let (cluster_nodes, cluster_node_feed) = reflector::store();
+    let (stuck, stuck_feed) = reflector::store();
     let sightings = Arc::new(sightings::Sightings::default());
+    let changed = Arc::new(tokio::sync::Notify::new());
     let feeds = Feeds {
         volumes: volume_feed,
         nodes: node_feed,
@@ -289,17 +322,65 @@ pub fn caches() -> (Caches, Feeds) {
         operations: operation_feed,
         migrations: migration_feed,
         persistent_volumes: persistent_volume_feed,
+        cluster_nodes: cluster_node_feed,
+        stuck: stuck_feed,
         sightings: sightings.clone(),
+        changed: changed.clone(),
     };
-    (Caches { volumes, nodes, attachments, operations, migrations, persistent_volumes, sightings }, feeds)
+    let caches = Caches {
+        volumes,
+        nodes,
+        attachments,
+        operations,
+        migrations,
+        persistent_volumes,
+        cluster_nodes,
+        stuck,
+        sightings,
+        changed,
+    };
+    (caches, feeds)
 }
 
-/// Watches the objects of `api` into the cache behind `feed`, until the process is stopped.
-/// Only what `kept` lets through is kept, and `seen` is told of it before the cache has it.
+/// What of a Node placement goes by: its name, whether it is closed for scheduling, and the
+/// labels of volumes. The rest of a Node - its images, its conditions - is most of it and
+/// changes all the time.
+pub fn trimmed(node: &mut Node) {
+    let prefix = crate::placement_prefix();
+    let labels = node.metadata.labels.take().unwrap_or_default();
+    let ours = labels.into_iter().filter(|(key, _)| key.starts_with(prefix)).collect();
+    let unschedulable = node.spec.as_ref().and_then(|spec| spec.unschedulable);
+    let metadata = std::mem::take(&mut node.metadata);
+    *node = Node::default();
+    node.metadata.name = metadata.name;
+    node.metadata.uid = metadata.uid;
+    node.metadata.resource_version = metadata.resource_version;
+    node.metadata.labels = Some(ours);
+    node.spec = Some(k8s_openapi::api::core::v1::NodeSpec { unschedulable, ..Default::default() });
+}
+
+/// Whether the event tells of a pod that a PersistentVolume kept off a node.
+pub fn tells_of_a_stuck_pod(event: &PodEvent) -> bool {
+    event.involved_object.kind.as_deref() == Some("Pod")
+        && event.reason.as_deref() == Some(STUCK_REASON)
+        && event
+            .message
+            .as_deref()
+            .is_some_and(|message| NODE_AFFINITY_CONFLICT.iter().any(|said| message.contains(said)))
+}
+
+/// The reason of the event the scheduler writes about a pod it could not place.
+const STUCK_REASON: &str = "FailedScheduling";
+
+/// Watches the objects of `api` that `config` selects into the cache behind `feed`, until the
+/// process is stopped. Each is cut down by `trim` first; only what `kept` lets through is kept,
+/// and `seen` is told of it before the cache has it.
 fn follow<K>(
     api: Api<K>,
+    config: watcher::Config,
     feed: Writer<K>,
     what: &'static str,
+    trim: fn(&mut K),
     kept: fn(&K) -> bool,
     seen: impl Fn(&watcher::Event<K>) + Send + 'static,
 ) where
@@ -307,9 +388,12 @@ fn follow<K>(
     K::DynamicType: Eq + Hash + Clone + Default + Send + Sync,
 {
     tokio::spawn(async move {
-        let events = watcher(api, watcher::Config::default()).default_backoff();
+        let events = watcher(api, config).default_backoff();
         // Who has written which field is a large part of an object, and nothing reads it here.
-        let events = events.modify(|object| object.meta_mut().managed_fields = None);
+        let events = events.modify(move |object| {
+            object.meta_mut().managed_fields = None;
+            trim(object);
+        });
         let events = events.try_filter(move |event| {
             std::future::ready(match event {
                 watcher::Event::Apply(object) | watcher::Event::InitApply(object) | watcher::Event::Delete(object) => {
@@ -385,7 +469,15 @@ impl KubeStore {
     /// Starts the watches and returns when each has listed what there is.
     pub async fn start(client: kube::Client) -> Self {
         let (caches, feeds) = caches();
-        follow(Api::<api::LocalPathVolume>::all(client.clone()), feeds.volumes, "LocalPathVolumes", |_| true, |_| {});
+        let all = watcher::Config::default;
+        // Placement goes by most of what is watched: it looks again when any of it has changed.
+        let changed = feeds.changed;
+        fn tells<K>(changed: &Arc<tokio::sync::Notify>) -> impl Fn(&watcher::Event<K>) + Send + 'static {
+            let changed = changed.clone();
+            move |_| changed.notify_one()
+        }
+        let volumes = Api::<api::LocalPathVolume>::all(client.clone());
+        follow(volumes, all(), feeds.volumes, "LocalPathVolumes", |_| {}, |_| true, tells(&changed));
         let sightings = feeds.sightings;
         let report = move |event: &watcher::Event<api::LocalPathNode>| match event {
             watcher::Event::Apply(node) | watcher::Event::InitApply(node) => {
@@ -394,20 +486,28 @@ impl KubeStore {
             watcher::Event::Delete(node) => sightings.forget(node.metadata.name.as_deref().unwrap_or_default()),
             watcher::Event::Init | watcher::Event::InitDone => {}
         };
-        follow(Api::<api::LocalPathNode>::all(client.clone()), feeds.nodes, "LocalPathNodes", |_| true, report);
+        let nodes = Api::<api::LocalPathNode>::all(client.clone());
+        follow(nodes, all(), feeds.nodes, "LocalPathNodes", |_| {}, |_| true, report);
         // Every driver of the cluster has its attachments among them.
         let own = |attachment: &VolumeAttachment| attachment.spec.attacher == crate::driver_name();
-        follow(Api::<VolumeAttachment>::all(client.clone()), feeds.attachments, "VolumeAttachments", own, |_| {});
+        let attachments = Api::<VolumeAttachment>::all(client.clone());
+        follow(attachments, all(), feeds.attachments, "VolumeAttachments", |_| {}, own, tells(&changed));
         let operations = Api::<api::LocalCSIAgentOperation>::all(client.clone());
-        follow(operations, feeds.operations, "LocalCSIAgentOperations", |_| true, |_| {});
+        follow(operations, all(), feeds.operations, "LocalCSIAgentOperations", |_| {}, |_| true, tells(&changed));
         let migrations = Api::<api::LocalVolumeMigration>::all(client.clone());
-        follow(migrations, feeds.migrations, "LocalVolumeMigrations", |_| true, |_| {});
+        follow(migrations, all(), feeds.migrations, "LocalVolumeMigrations", |_| {}, |_| true, |_| {});
         let ours = |volume: &PersistentVolume| {
             let csi = volume.spec.as_ref().and_then(|spec| spec.csi.as_ref());
             csi.is_some_and(|csi| csi.driver == crate::driver_name())
         };
         let persistent_volumes = Api::<PersistentVolume>::all(client.clone());
-        follow(persistent_volumes, feeds.persistent_volumes, "PersistentVolumes", ours, |_| {});
+        follow(persistent_volumes, all(), feeds.persistent_volumes, "PersistentVolumes", |_| {}, ours, |_| {});
+        let cluster_nodes = Api::<Node>::all(client.clone());
+        follow(cluster_nodes, all(), feeds.cluster_nodes, "Nodes", trimmed, |_| true, tells(&changed));
+        // The API server sends only the events of this reason: the others are most of them.
+        let failed = all().fields(&format!("reason={STUCK_REASON}"));
+        let events = Api::<PodEvent>::all(client.clone());
+        follow(events, failed, feeds.stuck, "Events", |_| {}, tells_of_a_stuck_pod, tells(&changed));
         // The feeds live in tasks that never end.
         let _ = caches.volumes.wait_until_ready().await;
         let _ = caches.nodes.wait_until_ready().await;
@@ -415,6 +515,8 @@ impl KubeStore {
         let _ = caches.operations.wait_until_ready().await;
         let _ = caches.migrations.wait_until_ready().await;
         let _ = caches.persistent_volumes.wait_until_ready().await;
+        let _ = caches.cluster_nodes.wait_until_ready().await;
+        let _ = caches.stuck.wait_until_ready().await;
         Self::new(client, caches)
     }
 
@@ -786,74 +888,75 @@ impl Migrations for KubeStore {
     async fn persistent_volume(&self, name: &str) -> Result<Option<PersistentVolume>, StoreError> {
         Ok(self.caches.persistent_volumes.get(&ObjectRef::new(name)).map(|volume| volume.as_ref().clone()))
     }
-
-    async fn set_node_affinity(
-        &self,
-        volume: &PersistentVolume,
-        affinity: &VolumeNodeAffinity,
-    ) -> Result<bool, StoreError> {
-        let patch = json!({"spec": {"nodeAffinity": affinity}});
-        match self.patch_persistent_volume(volume, patch).await {
-            Ok(()) => Ok(true),
-            // The field is immutable.
-            Err(StoreError::Refused { code: StatusCode::UNPROCESSABLE_ENTITY, .. }) => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
-    async fn retain_persistent_volume(&self, volume: &PersistentVolume, migration: &str) -> Result<(), StoreError> {
-        let patch = json!({
-            "metadata": {"annotations": {crate::migration_annotation(): migration}},
-            "spec": {"persistentVolumeReclaimPolicy": "Retain"},
-        });
-        self.patch_persistent_volume(volume, patch).await
-    }
-
-    async fn delete_persistent_volume(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
-        let name = volume.metadata.name.as_deref().ok_or(StoreError::Unnamed)?;
-        let api: Api<PersistentVolume> = Api::all(self.client.clone());
-        let params = DeleteParams {
-            preconditions: Some(kube::api::Preconditions { uid: volume.metadata.uid.clone(), resource_version: None }),
-            ..DeleteParams::default()
-        };
-        match api.delete(name, &params).await {
-            Ok(_) => Ok(()),
-            // Gone, or another object of the name: the one read is deleted either way.
-            Err(kube::Error::Api(status)) if status.is_not_found() || status.is_conflict() => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    async fn drop_persistent_volume_finalizers(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
-        match self.patch_persistent_volume(volume, json!({"metadata": {"finalizers": null}})).await {
-            Err(StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. }) => Ok(()),
-            other => other,
-        }
-    }
-
-    async fn create_persistent_volume(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
-        let api: Api<PersistentVolume> = Api::all(self.client.clone());
-        match api.create(&PostParams::default(), volume).await {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(status)) if status.is_already_exists() => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
 }
 
-impl KubeStore {
-    /// A merge patch of the PersistentVolume that the API server takes only while the object
-    /// is the one read: a patch that names another uid than the object's is a conflict (409).
-    async fn patch_persistent_volume(
-        &self,
-        volume: &PersistentVolume,
-        mut patch: serde_json::Value,
-    ) -> Result<(), StoreError> {
-        let name = volume.metadata.name.as_deref().ok_or(StoreError::Unnamed)?;
-        patch["metadata"]["uid"] = json!(volume.metadata.uid);
-        let api: Api<PersistentVolume> = Api::all(self.client.clone());
-        api.patch(name, &PatchParams::default(), &Patch::Merge(patch)).await?;
-        Ok(())
+impl Placement for KubeStore {
+    async fn cluster_nodes(&self) -> Result<Vec<ClusterNode>, StoreError> {
+        let prefix = crate::placement_prefix();
+        let seen = |node: &Arc<Node>| {
+            let labels = node.metadata.labels.iter().flatten();
+            let ours = labels.filter_map(|(key, value)| Some((key.strip_prefix(prefix)?.to_string(), value)));
+            let (volumes, mislabelled): (Vec<_>, Vec<_>) =
+                ours.partition(|(_, value)| *value == crate::PLACEMENT_VALUE);
+            ClusterNode {
+                name: node.metadata.name.clone().unwrap_or_default(),
+                closed: node.spec.as_ref().and_then(|spec| spec.unschedulable).unwrap_or(false),
+                volumes: volumes.into_iter().map(|(volume, _)| volume).collect(),
+                mislabelled: mislabelled.into_iter().map(|(volume, _)| volume).collect(),
+            }
+        };
+        Ok(self.caches.cluster_nodes.state().iter().map(seen).collect())
+    }
+
+    async fn label_node(&self, node: &str, add: &[String], remove: &[String]) -> Result<(), StoreError> {
+        let mut labels = serde_json::Map::new();
+        // In a merge patch `null` takes a key away.
+        for volume in remove {
+            labels.insert(crate::placement_label(volume), serde_json::Value::Null);
+        }
+        for volume in add {
+            labels.insert(crate::placement_label(volume), json!(crate::PLACEMENT_VALUE));
+        }
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let nodes: Api<Node> = Api::all(self.client.clone());
+        let patch = json!({"metadata": {"labels": labels}});
+        match nodes.patch(node, &PatchParams::default(), &Patch::Merge(&patch)).await {
+            Ok(_) => Ok(()),
+            Err(e) if not_found(&e) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn attachments(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let wanted = |a: &Arc<VolumeAttachment>| {
+            let live = a.metadata.deletion_timestamp.is_none() && a.spec.attacher == crate::driver_name();
+            let volume = a.spec.source.persistent_volume_name.clone().filter(|_| live)?;
+            Some((volume, a.spec.node_name.clone()))
+        };
+        Ok(self.caches.attachments.state().iter().filter_map(wanted).collect())
+    }
+
+    async fn stuck_pods(&self) -> Result<Vec<StuckPod>, StoreError> {
+        let pod = |event: &Arc<PodEvent>| {
+            let object = &event.involved_object;
+            Some(StuckPod {
+                namespace: object.namespace.clone()?,
+                name: object.name.clone()?,
+                uid: object.uid.clone()?,
+            })
+        };
+        let pods: BTreeSet<StuckPod> = self.caches.stuck.state().iter().filter_map(pod).collect();
+        Ok(pods.into_iter().collect())
+    }
+
+    async fn volume_exists(&self, name: &str) -> Result<bool, StoreError> {
+        Ok(self.volumes.get_opt(name).await?.is_some())
+    }
+
+    async fn placement_changed(&self) {
+        self.caches.changed.notified().await;
     }
 }
 
@@ -918,6 +1021,51 @@ mod tests {
         let leaving = pod(json!({"metadata": {"name": "app-0", "deletionTimestamp": "2026-11-23T20:00:00Z"}}));
         assert!(!pod_waits_for(&leaving, "data"), "a pod that is being deleted waits for nothing");
     }
+
+    #[test]
+    fn node_is_kept_as_its_name_its_volume_labels_and_whether_it_is_closed() {
+        let label = crate::placement_label("pvc-1");
+        let mut node: k8s_openapi::api::core::v1::Node = serde_json::from_value(json!({
+            "metadata": {
+                "name": "a", "uid": "uid-a", "resourceVersion": "7",
+                "labels": {"kubernetes.io/hostname": "a", label.as_str(): "true"},
+                "annotations": {"node.alpha.kubernetes.io/ttl": "0"},
+            },
+            "spec": {"unschedulable": true, "podCIDR": "10.0.0.0/24", "taints": [{"key": "k", "effect": "NoSchedule"}]},
+            "status": {"images": [{"names": ["busybox:1.37"], "sizeBytes": 1}]},
+        }))
+        .unwrap();
+        super::trimmed(&mut node);
+        // What the object is always goes with it when it is written.
+        let kept = json!({
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": "a", "uid": "uid-a", "resourceVersion": "7", "labels": {label.as_str(): "true"}},
+            "spec": {"unschedulable": true},
+        });
+        assert_eq!(serde_json::to_value(&node).unwrap(), kept);
+    }
+
+    #[test]
+    fn event_tells_of_a_pod_only_when_a_persistent_volume_kept_it_off_a_node() {
+        let event = |kind: &str, reason: &str, message: &str| -> k8s_openapi::api::core::v1::Event {
+            serde_json::from_value(json!({
+                "metadata": {"name": "db-0.17f", "namespace": "shop"},
+                "involvedObject": {"kind": kind, "namespace": "shop", "name": "db-0", "uid": "7c1e"},
+                "reason": reason,
+                "message": message,
+            }))
+            .unwrap()
+        };
+        let today =
+            "0/4 nodes are available: 1 Insufficient cpu, 3 node(s) didn't match PersistentVolume's node affinity.";
+        let before = "0/4 nodes are available: 1 Insufficient cpu, 3 node(s) had volume node affinity conflict.";
+        let other = "0/4 nodes are available: 4 Insufficient cpu.";
+        assert!(super::tells_of_a_stuck_pod(&event("Pod", "FailedScheduling", today)));
+        assert!(super::tells_of_a_stuck_pod(&event("Pod", "FailedScheduling", before)));
+        assert!(!super::tells_of_a_stuck_pod(&event("Pod", "FailedScheduling", other)), "no volume is in its way");
+        assert!(!super::tells_of_a_stuck_pod(&event("Pod", "FailedMount", today)), "not what the scheduler says");
+        assert!(!super::tells_of_a_stuck_pod(&event("Node", "FailedScheduling", today)), "not about a pod");
+    }
 }
 
 /// A store in memory. With `agent` it also plays the agents of all nodes: a created volume
@@ -970,10 +1118,12 @@ pub mod memory {
         pub unwatched: Mutex<BTreeSet<String>>,
         /// PersistentVolumes by name.
         pub persistent_volumes: Mutex<BTreeMap<String, PersistentVolume>>,
-        /// Whether the node affinity of a PersistentVolume can be changed (KEP-5381).
-        pub mutable_node_affinity: std::sync::atomic::AtomicBool,
-        /// What was done to PersistentVolumes, in order: `<what> <name>`.
-        pub persistent_volume_writes: Mutex<Vec<String>>,
+        /// The volumes whose label a node carries, by node.
+        pub labels: Mutex<BTreeMap<String, BTreeSet<String>>>,
+        /// Attachments the cluster wants, as (volume, node).
+        pub attachments: Mutex<BTreeSet<(String, String)>>,
+        /// Pods the scheduler has reported as kept off nodes by a PersistentVolume.
+        pub stuck: Mutex<Vec<StuckPod>>,
     }
 
     pub type Interference = Box<dyn FnOnce(&MemoryStore) + Send>;
@@ -1346,30 +1496,10 @@ pub mod memory {
             self.persistent_volumes.lock().unwrap().get(name).cloned()
         }
 
-        /// Runs `change` on the PersistentVolume while it is the one read, and notes `what` was
-        /// done to it.
-        fn change_persistent_volume(
-            &self,
-            volume: &PersistentVolume,
-            what: &str,
-            change: impl FnOnce(&mut PersistentVolume),
-        ) -> Result<(), StoreError> {
-            let name = volume.metadata.name.clone().unwrap_or_default();
-            let mut volumes = self.persistent_volumes.lock().unwrap();
-            let Some(current) = volumes.get_mut(&name) else {
-                return Err(refusal(StatusCode::NOT_FOUND, "NotFound", name));
-            };
-            if current.metadata.uid != volume.metadata.uid {
-                return Err(refusal(StatusCode::CONFLICT, "Conflict", name));
-            }
-            change(current);
-            let gone = current.metadata.deletion_timestamp.is_some()
-                && current.metadata.finalizers.as_ref().is_none_or(Vec::is_empty);
-            if gone {
-                volumes.remove(&name);
-            }
-            self.persistent_volume_writes.lock().unwrap().push(format!("{what} {name}"));
-            Ok(())
+        /// The nodes that carry the label of the volume.
+        pub fn labelled(&self, volume: &str) -> BTreeSet<String> {
+            let labels = self.labels.lock().unwrap();
+            labels.iter().filter(|(_, volumes)| volumes.contains(volume)).map(|(node, _)| node.clone()).collect()
         }
 
         fn next_version(&self) -> String {
@@ -1452,61 +1582,51 @@ pub mod memory {
             round_trip().await;
             Ok(self.persistent_volume_named(name))
         }
+    }
 
-        async fn set_node_affinity(
-            &self,
-            volume: &PersistentVolume,
-            affinity: &VolumeNodeAffinity,
-        ) -> Result<bool, StoreError> {
+    impl Placement for MemoryStore {
+        async fn cluster_nodes(&self) -> Result<Vec<ClusterNode>, StoreError> {
             round_trip().await;
-            if !self.mutable_node_affinity.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(false);
-            }
-            self.change_persistent_volume(volume, "patch", |current| {
-                current.spec.get_or_insert_with(Default::default).node_affinity = Some(affinity.clone());
-            })?;
-            Ok(true)
+            let (labels, cordoned) = (self.labels.lock().unwrap(), self.cordoned.lock().unwrap());
+            let seen = |name: &String| ClusterNode {
+                name: name.clone(),
+                closed: cordoned.contains(name),
+                volumes: labels.get(name).cloned().unwrap_or_default(),
+                mislabelled: BTreeSet::new(),
+            };
+            Ok(self.cluster_nodes.lock().unwrap().iter().map(seen).collect())
         }
 
-        async fn retain_persistent_volume(&self, volume: &PersistentVolume, migration: &str) -> Result<(), StoreError> {
+        async fn label_node(&self, node: &str, add: &[String], remove: &[String]) -> Result<(), StoreError> {
             round_trip().await;
-            self.change_persistent_volume(volume, "retain", |current| {
-                current.spec.get_or_insert_with(Default::default).persistent_volume_reclaim_policy =
-                    Some("Retain".into());
-                let annotations = current.metadata.annotations.get_or_insert_with(Default::default);
-                annotations.insert(crate::migration_annotation().into(), migration.into());
-            })
-        }
-
-        async fn delete_persistent_volume(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
-            round_trip().await;
-            let result = self.change_persistent_volume(volume, "delete", |current| {
-                let epoch = k8s_openapi::jiff::Timestamp::UNIX_EPOCH;
-                current.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(epoch));
-            });
-            match result {
-                Err(StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. }) => Ok(()),
-                other => other,
-            }
-        }
-
-        async fn drop_persistent_volume_finalizers(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
-            round_trip().await;
-            match self.change_persistent_volume(volume, "release", |current| current.metadata.finalizers = None) {
-                Err(StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. }) => Ok(()),
-                other => other,
-            }
-        }
-
-        async fn create_persistent_volume(&self, volume: &PersistentVolume) -> Result<(), StoreError> {
-            round_trip().await;
-            let name = volume.metadata.name.clone().unwrap_or_default();
-            if self.persistent_volumes.lock().unwrap().contains_key(&name) {
+            if !self.cluster_nodes.lock().unwrap().contains(node) {
                 return Ok(());
             }
-            self.persistent_volume_writes.lock().unwrap().push(format!("create {name}"));
-            self.add_persistent_volume(volume.clone());
+            let mut labels = self.labels.lock().unwrap();
+            let carried = labels.entry(node.to_string()).or_default();
+            carried.retain(|volume| !remove.contains(volume));
+            carried.extend(add.iter().cloned());
             Ok(())
+        }
+
+        async fn attachments(&self) -> Result<Vec<(String, String)>, StoreError> {
+            round_trip().await;
+            Ok(self.attachments.lock().unwrap().iter().cloned().collect())
+        }
+
+        async fn stuck_pods(&self) -> Result<Vec<StuckPod>, StoreError> {
+            round_trip().await;
+            Ok(self.stuck.lock().unwrap().clone())
+        }
+
+        async fn volume_exists(&self, name: &str) -> Result<bool, StoreError> {
+            round_trip().await;
+            Ok(self.volumes.lock().unwrap().contains_key(name))
+        }
+
+        /// Nothing tells: whoever waits looks again in its own time.
+        async fn placement_changed(&self) {
+            std::future::pending().await
         }
     }
 

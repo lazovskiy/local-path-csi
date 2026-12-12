@@ -99,6 +99,12 @@ impl<S: store::Store> ControllerService<S> {
             spec.storage_class = self.store.claim_storage_class(&claim.namespace, &claim.name).await?;
         }
         let name = request.name;
+        // The name is a part of the label the nodes of the volume carry.
+        if !crate::placement_name(&name) {
+            return Err(Status::invalid_argument(format!(
+                "volume name {name:?} cannot be a part of a node label: at most 63 letters, digits, '-', '_' and '.', a letter or a digit first and last"
+            )));
+        }
 
         match self.store.volume(&name).await? {
             Some(existing) => {
@@ -129,6 +135,13 @@ impl<S: store::Store> ControllerService<S> {
         let current = self.store.volume(&name).await?;
         if let Some(current) = current.filter(|v| v.status.as_ref().and_then(|s| s.node.as_ref()).is_none()) {
             self.store.set_data_node(&name, &current.spec.node).await?;
+        }
+
+        // Before the answer: the scheduler binds the pod only to a node that the new
+        // PersistentVolume lets it go to, and that is a node with the label.
+        let node = self.store.volume(&name).await?.map(|volume| volume.data_node().to_string());
+        if let Some(node) = node {
+            self.admit_to(&name, &node).await?;
         }
 
         let volume = self.wait_for(&name, "create the directory", when_ready).await?;

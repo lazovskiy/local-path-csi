@@ -162,11 +162,11 @@ pub(super) fn parse_spec(
     Ok(spec)
 }
 
+/// The volume as its PersistentVolume is to be. Whatever its mobility, its pods go to a node
+/// that carries its label: which nodes do is decided as the volume lives, the PersistentVolume
+/// never changes.
 pub(super) fn csi_volume(name: &str, volume: &api::LocalPathVolume) -> csi::Volume {
-    let segments = match volume.spec.mobility {
-        api::Mobility::Pinned => HashMap::from([(crate::topology_node().to_string(), volume.data_node().to_string())]),
-        api::Mobility::Floating => HashMap::from([(crate::topology_storage().to_string(), "true".to_string())]),
-    };
+    let segments = HashMap::from([(crate::placement_label(name), crate::PLACEMENT_VALUE.to_string())]);
     csi::Volume {
         volume_id: name.to_string(),
         capacity_bytes: volume.spec.size_bytes as i64,

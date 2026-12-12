@@ -59,9 +59,15 @@ rules:
     resources: [namespaces]
     verbs: [get]
   {{- end }}
+  # The labels of the volumes on the nodes: a pod of a volume is scheduled to a node that carries
+  # the label of the volume. The admission policy keeps the controller to these labels.
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [patch]
   # csi-provisioner, csi-attacher and csi-resizer: the rules of their upstream manifests. The
-  # controller itself points the PersistentVolume of a migrated Pinned volume to its new node,
-  # patching or replacing it, and watches the PersistentVolumes for that.
+  # controller itself watches the PersistentVolumes, the Nodes and, among the events, the ones
+  # the scheduler writes about pods it cannot place, and creates the PersistentVolume of a
+  # volume that was brought back from its directory.
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]

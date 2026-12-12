@@ -9,10 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{
-    CSIPersistentVolumeSource, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, ObjectReference,
-    PersistentVolume, PersistentVolumeSpec, VolumeNodeAffinity,
-};
+use k8s_openapi::api::core::v1::{CSIPersistentVolumeSource, ObjectReference, PersistentVolume, PersistentVolumeSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
 use serde_json::json;
@@ -26,11 +23,6 @@ const INTERVAL: Duration = Duration::from_secs(10);
 pub fn persistent_volume(volume: &api::LocalPathVolume) -> Option<PersistentVolume> {
     let name = volume.metadata.name.clone()?;
     let spec = &volume.spec;
-    let (key, value) = match spec.mobility {
-        api::Mobility::Pinned => (crate::topology_node(), volume.data_node().to_string()),
-        api::Mobility::Floating => (crate::topology_storage(), "true".to_string()),
-    };
-    let node = NodeSelectorRequirement { key: key.into(), operator: "In".into(), values: Some(vec![value]) };
     let access_mode = match spec.access_mode {
         api::AccessMode::ReadWriteOnce => "ReadWriteOnce",
         api::AccessMode::ReadWriteOncePod => "ReadWriteOncePod",
@@ -54,15 +46,13 @@ pub fn persistent_volume(volume: &api::LocalPathVolume) -> Option<PersistentVolu
         }),
         csi: Some(CSIPersistentVolumeSource {
             driver: crate::driver_name().into(),
-            volume_handle: name,
+            volume_handle: name.clone(),
             volume_attributes: Some(BTreeMap::from([(controller::CONTEXT_POOL.to_string(), spec.pool.clone())])),
             ..Default::default()
         }),
-        node_affinity: Some(VolumeNodeAffinity {
-            required: Some(NodeSelector {
-                node_selector_terms: vec![NodeSelectorTerm { match_expressions: Some(vec![node]), match_fields: None }],
-            }),
-        }),
+        // As a volume that is created has it: the label of the volume is on the node with its
+        // data, wherever the directory was found.
+        node_affinity: Some(controller::node_affinity(&name)),
         ..Default::default()
     });
     Some(persistent_volume)
@@ -231,11 +221,12 @@ mod tests {
     }
 
     #[test]
-    fn restored_volume_is_reachable_from_where_its_mobility_says() {
+    fn restored_volume_is_reachable_from_the_nodes_with_its_label() {
+        let label = (crate::placement_label("pvc-1"), vec!["true".to_string()]);
         let pinned = persistent_volume(&volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce)).unwrap();
-        assert_eq!(affinity(pinned), (crate::topology_node().to_string(), vec!["a".to_string()]));
+        assert_eq!(affinity(pinned), label);
         let floating = persistent_volume(&volume(api::Mobility::Floating, api::AccessMode::ReadWriteOnce)).unwrap();
-        assert_eq!(affinity(floating), (crate::topology_storage().to_string(), vec!["true".to_string()]));
+        assert_eq!(affinity(floating), label);
     }
 
     #[test]
