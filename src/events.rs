@@ -15,15 +15,23 @@ pub struct Notice {
     pub kind: EventType,
     pub reason: &'static str,
     pub note: String,
+    /// What tells this event from others of its reason about the same object. Events that
+    /// differ in nothing else are counted as one, and keep the text of the first.
+    pub action: Option<&'static str>,
 }
 
 impl Notice {
     pub fn normal(reason: &'static str, note: impl Into<String>) -> Self {
-        Self { kind: EventType::Normal, reason, note: note.into() }
+        Self { kind: EventType::Normal, reason, note: note.into(), action: None }
     }
 
     pub fn warning(reason: &'static str, note: impl Into<String>) -> Self {
-        Self { kind: EventType::Warning, reason, note: note.into() }
+        Self { kind: EventType::Warning, reason, note: note.into(), action: None }
+    }
+
+    /// The same, told apart from the events of its reason that were written for another `action`.
+    pub fn acting(self, action: &'static str) -> Self {
+        Self { action: Some(action), ..self }
     }
 
     pub fn is_warning(&self) -> bool {
@@ -49,7 +57,7 @@ impl Events {
             type_: notice.kind,
             reason: notice.reason.into(),
             note: Some(notice.note.chars().take(1000).collect()),
-            action: notice.reason.into(),
+            action: notice.action.unwrap_or(notice.reason).into(),
             secondary: None,
         };
         // An event is a courtesy: failing to write one must not fail what it describes.

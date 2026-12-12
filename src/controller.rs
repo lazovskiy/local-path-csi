@@ -17,6 +17,7 @@ use crate::{csi, events, store};
 
 mod capacity;
 mod migration;
+mod placement;
 mod provision;
 mod publish;
 mod relocation;
@@ -24,6 +25,7 @@ mod request;
 
 pub use self::capacity::{Closed, allocated_in_pool, copied_to, free_in_pool, room_in_pool, taken_in_pool};
 pub use self::migration::DEFAULT_CUTOVER_TIMEOUT;
+pub use self::placement::{Cause, Change, Picture, Wanted, changes, follows_label, node_affinity, wanted};
 // The in-memory store plays the agents, and asks for copies as the controller does.
 #[cfg(test)]
 pub(crate) use self::relocation::sync_operation;
@@ -321,7 +323,7 @@ mod tests {
     use crate::csi::volume_capability;
     use crate::csi::volume_capability::access_mode;
     use crate::store::{Inventory as _, Volumes as _};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
 
     #[test]
     fn volume_that_was_brought_back_is_in_place_as_soon_as_it_has_a_persistent_volume() {
@@ -555,19 +557,21 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_volume_is_reachable_from_its_node_only() {
-        let (service, _) = service();
+        let (service, store) = service();
         let volume = service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap().into_inner().volume.unwrap();
-        assert_eq!(volume.accessible_topology, vec![topology(crate::topology_node(), "a")]);
+        assert_eq!(volume.accessible_topology, vec![topology(&crate::placement_label("pv-1"), "true")]);
+        assert_eq!(store.labelled("pv-1"), BTreeSet::from(["a".to_string()]), "the node that carries its label");
         assert_eq!(volume.capacity_bytes as u64, GIB);
         assert_eq!(volume.volume_context.get(CONTEXT_POOL).map(String::as_str), Some("default"));
     }
 
     #[tokio::test]
-    async fn floating_volume_is_reachable_from_every_storage_node() {
-        let (service, _) = service();
+    async fn floating_volume_is_reachable_from_the_node_with_its_data() {
+        let (service, store) = service();
         let request = create("pv-1", "a", GIB, &[("mobility", "Floating")]);
         let volume = service.create_volume(request).await.unwrap().into_inner().volume.unwrap();
-        assert_eq!(volume.accessible_topology, vec![topology(crate::topology_storage(), "true")]);
+        assert_eq!(volume.accessible_topology, vec![topology(&crate::placement_label("pv-1"), "true")]);
+        assert_eq!(store.labelled("pv-1"), BTreeSet::from(["a".to_string()]), "the node that carries its label");
     }
 
     #[tokio::test]
@@ -576,7 +580,9 @@ mod tests {
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
         // The retry may come after the scheduler has moved on to another node: the volume stays where it is.
         let again = service.create_volume(create("pv-1", "b", GIB, &[])).await.unwrap().into_inner().volume.unwrap();
-        assert_eq!(again.accessible_topology, vec![topology(crate::topology_node(), "a")]);
+        assert_eq!(again.accessible_topology, vec![topology(&crate::placement_label("pv-1"), "true")]);
+        assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
+        assert_eq!(store.labelled("pv-1"), BTreeSet::from(["a".to_string()]));
         assert_eq!(store.volumes.lock().unwrap().len(), 1);
         let error = service.create_volume(create("pv-1", "a", 2 * GIB, &[])).await.unwrap_err();
         assert_eq!(error.code(), Code::AlreadyExists);
@@ -1655,5 +1661,53 @@ mod tests {
             .insert("pv-1-cancel".into(), testing::reported(cancel, api::TransferState::Completed, None));
         until(&store, "the move nobody waits for is called back", |v| v.spec.node == "a").await;
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
+    }
+
+    #[tokio::test]
+    async fn volume_whose_name_cannot_be_a_part_of_a_node_label_is_refused() {
+        let (service, store) = service();
+        for name in ["pv".repeat(32), "pv-1-".to_string(), "pv 1".to_string()] {
+            let error = service.create_volume(create(&name, "a", GIB, &[])).await.unwrap_err();
+            assert_eq!(error.code(), Code::InvalidArgument, "{name}");
+            assert!(error.message().contains("cannot be a part of a node label"), "{}", error.message());
+        }
+        assert!(store.volumes.lock().unwrap().is_empty());
+        // The longest name a label takes.
+        let longest = format!("p{}", "v".repeat(62));
+        service.create_volume(create(&longest, "a", GIB, &[])).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn labels_of_the_nodes_follow_the_volumes() {
+        let (service, store) = service();
+        service.create_volume(create("pv-f", "a", GIB, &[("mobility", "Floating")])).await.unwrap();
+        service.create_volume(create("pv-p", "a", GIB, &[])).await.unwrap();
+        let nodes = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+
+        // The node is closed for scheduling: the volume that follows its pods may leave.
+        store.cordoned.lock().unwrap().insert("a".into());
+        service.place_once().await.unwrap();
+        assert_eq!(store.labelled("pv-f"), nodes(&["a", "b"]));
+        assert_eq!(store.labelled("pv-p"), nodes(&["a"]));
+
+        // And opened again before any pod left.
+        store.cordoned.lock().unwrap().clear();
+        service.place_once().await.unwrap();
+        assert_eq!(store.labelled("pv-f"), nodes(&["a"]));
+
+        // A label somebody took off is put back, one of a volume that is gone is taken off.
+        store.labels.lock().unwrap().clear();
+        store.labels.lock().unwrap().entry("b".into()).or_default().insert("pv-gone".into());
+        service.place_once().await.unwrap();
+        assert_eq!(store.labelled("pv-f"), nodes(&["a"]));
+        assert_eq!(store.labelled("pv-p"), nodes(&["a"]));
+        assert_eq!(store.labelled("pv-gone"), nodes(&[]));
+
+        service
+            .delete_volume(Request::new(csi::DeleteVolumeRequest { volume_id: "pv-f".into(), ..Default::default() }))
+            .await
+            .unwrap();
+        service.place_once().await.unwrap();
+        assert_eq!(store.labelled("pv-f"), nodes(&[]), "the label goes with the volume");
     }
 }

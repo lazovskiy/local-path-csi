@@ -207,6 +207,7 @@ async fn run(command: Command) -> Result<(), Error> {
                 .with_stopping(stopping.clone());
             let service = Arc::new(service);
             tokio::spawn(service.clone().relocate(leading.clone()));
+            tokio::spawn(service.clone().place(leading.clone()));
             tokio::spawn(service.clone().migrate(leading));
             let render: http::Render = Arc::new({
                 let service = service.clone();

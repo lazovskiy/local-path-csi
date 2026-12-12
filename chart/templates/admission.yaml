@@ -1,4 +1,5 @@
 {{- if .Values.admissionPolicy.enabled }}
+{{- $controller := printf "system:serviceaccount:%s:local-path-csi-controller" (include "local-path-csi.namespace" .) }}
 {{- $agent := printf "system:serviceaccount:%s:local-path-csi-agent" (include "local-path-csi.namespace" .) }}
 {{- /* The mark of a volume an agent has brought back from a directory, and the annotation an
        administrator approves such a volume with. */ -}}
@@ -151,5 +152,53 @@ metadata:
   labels: {{- include "local-path-csi.labels" . | nindent 4 }}
 spec:
   policyName: local-path-csi-agent-localcsiagentoperations
+  validationActions: [Deny]
+---
+# The controller says where the pods of a volume may be scheduled with labels of the nodes, and
+# RBAC cannot give it the labels without the rest of a Node. This policy can: of a Node the
+# controller changes the labels of volumes, and nothing else.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: local-path-csi-controller-nodes
+  labels: {{- include "local-path-csi.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [nodes]
+  matchConditions:
+    - name: controller
+      expression: request.userInfo.username == {{ $controller | squote }}
+  variables:
+    - name: prefix
+      expression: {{ printf "'volume.%s/'" .Values.apiGroup | quote }}
+    - name: labels
+      expression: "object.metadata.?labels.orValue({})"
+    - name: oldLabels
+      expression: "oldObject.metadata.?labels.orValue({})"
+  validations:
+    - expression: >-
+        variables.labels.all(key, key.startsWith(variables.prefix)
+        || (key in variables.oldLabels && variables.oldLabels[key] == variables.labels[key]))
+        && variables.oldLabels.all(key, key.startsWith(variables.prefix) || key in variables.labels)
+      message: the controller changes no labels of a node but the ones of volumes
+    - expression: >-
+        object.spec == oldObject.spec
+        && object.metadata.?annotations == oldObject.metadata.?annotations
+        && object.metadata.?finalizers == oldObject.metadata.?finalizers
+        && object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences
+      message: the controller changes nothing of a node but the labels of volumes
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: local-path-csi-controller-nodes
+  labels: {{- include "local-path-csi.labels" . | nindent 4 }}
+spec:
+  policyName: local-path-csi-controller-nodes
   validationActions: [Deny]
 {{- end }}
