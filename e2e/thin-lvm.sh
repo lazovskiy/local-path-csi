@@ -47,8 +47,16 @@ docker run --rm --privileged -v "$binary:/thin_lvm:ro" "$IMAGE" bash -Eeuo pipef
   # there is no udev in this container either.
   mkdir -p /etc/lvm
   printf "activation {\n udev_sync = 0\n udev_rules = 0\n monitoring = 0\n}\nbackup {\n backup = 0\n archive = 0\n}\n" > /etc/lvm/lvmlocal.conf
-  lvm vgcreate -qq --metadatasize 16m "$group" "$loop"
-  lvm lvcreate -qq --type thin-pool --zero y -L 6G -n pool "$group"
+  # explain: what LVM and the kernel have of the group, when its preparation failed.
+  explain() {
+    echo "the preparation of group $group failed" >&2
+    lvm lvs -a -o lv_name,lv_attr,lv_size,devices "$group" >&2 || true
+    dmsetup info -c -o name,open,attr,major,minor >&2 || true
+    dmesg 2>/dev/null | tail -30 >&2 || true
+  }
+  lvm vgcreate -qq --metadatasize 16m "$group" "$loop" || { explain; exit 1; }
+  lvm lvcreate -vvv --type thin-pool --zero y -L 6G -n pool "$group" >/tmp/lvcreate.log 2>&1 \
+    || { grep -Ei "busy|fail|error|unable|remov|deactivat|spare" /tmp/lvcreate.log | tail -80 >&2; explain; exit 1; }
   echo "kernel $(uname -r), $(lvm version | head -1 | xargs), group $group on $loop"
   LOCAL_PATH_CSI_TEST_GROUP="$group" /thin_lvm --ignored --test-threads=1
 '
