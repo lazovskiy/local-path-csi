@@ -54,9 +54,22 @@ docker run --rm --privileged -v "$binary:/thin_lvm:ro" "$IMAGE" bash -Eeuo pipef
     dmsetup info -c -o name,open,attr,major,minor >&2 || true
     dmesg 2>/dev/null | tail -30 >&2 || true
   }
-  lvm vgcreate -qq --metadatasize 16m "$group" "$loop" || { explain; exit 1; }
-  lvm lvcreate -vvv --type thin-pool --zero y -L 6G -n pool "$group" >/tmp/lvcreate.log 2>&1 \
-    || { grep -Ei "busy|fail|error|unable|remov|deactivat|spare" /tmp/lvcreate.log | tail -80 >&2; explain; exit 1; }
+  # Up to three times. In CI lvcreate once failed with "Unable to deactivate pool metadata spare LV",
+  # and passed in the six runs after it: why is not known yet, so a failure says what it left.
+  prepared=
+  for _ in 1 2 3; do
+    if lvm vgcreate -qq --metadatasize 16m "$group" "$loop" \
+      && lvm lvcreate -vvv --type thin-pool --zero y -L 6G -n pool "$group" >/tmp/lvcreate.log 2>&1; then
+      prepared=1
+      break
+    fi
+    grep -Ei "busy|fail|error|unable|remov|deactivat|spare" /tmp/lvcreate.log | tail -80 >&2 || true
+    explain
+    lvm vgchange -an "$group" >/dev/null 2>&1 || true
+    lvm vgremove -ff "$group" >/dev/null 2>&1 || true
+    lvm pvremove -ff "$loop" >/dev/null 2>&1 || true
+  done
+  [ -n "$prepared" ] || exit 1
   echo "kernel $(uname -r), $(lvm version | head -1 | xargs), group $group on $loop"
   LOCAL_PATH_CSI_TEST_GROUP="$group" /thin_lvm --ignored --test-threads=1
 '

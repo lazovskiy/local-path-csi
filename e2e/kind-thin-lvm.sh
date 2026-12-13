@@ -137,8 +137,20 @@ LOOP="$(docker run --rm --privileged -v "$WORK/disks:/disks" "$HELPER" sh -ec '
   losetup "$loop" /disks/thin.img
   echo "$loop"')"
 # The administrator makes the group and the thin pool: here with LVM of the image, a node of kind has none.
-lvm_of_image vgcreate -qq "$GROUP" "$LOOP"
-lvm_of_image lvcreate -qq --type thin-pool --zero y -L 3G -n pool "$GROUP"
+# Up to three times: in CI the same lvcreate of e2e/thin-lvm.sh once failed with "Unable to
+# deactivate pool metadata spare LV" and passed in the runs after it. lvm_of_image shows what
+# LVM said of a failure.
+PREPARED=
+for _ in 1 2 3; do
+  if lvm_of_image vgcreate -qq "$GROUP" "$LOOP" && lvm_of_image lvcreate -qq --type thin-pool --zero y -L 3G -n pool "$GROUP"; then
+    PREPARED=1
+    break
+  fi
+  lvm_of_image vgchange -an "$GROUP" >/dev/null 2>&1 || true
+  lvm_of_image vgremove -ff "$GROUP" >/dev/null 2>&1 || true
+  lvm_of_image pvremove -ff "$LOOP" >/dev/null 2>&1 || true
+done
+[ -n "$PREPARED" ] || { echo "volume group $GROUP could not be prepared" >&2; exit 1; }
 # A logical volume that is not of the driver: it is not to be touched.
 lvm_of_image lvcreate -qq -V 8M -T "$GROUP/pool" -n keep-me
 echo "group $GROUP on $LOOP, $(lvm_of_image version 2>/dev/null | head -1 | xargs)"
