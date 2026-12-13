@@ -427,9 +427,7 @@ BEFORE="$(fingerprint roam)"
 kubectl delete pod roam --wait=true >/dev/null
 
 claim_and_pod roam local-floating
-check "the webhook makes a new pod prefer the node that holds the data" \
-  is = "In/$A" jp '{.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchFields[0].operator}/{.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchFields[0].values[0]}' pod roam
-check "so the pod comes back to that node" sh -c "kubectl wait pod/roam --for=condition=Ready --timeout=120s && test \"\$(kubectl get pod roam -o jsonpath='{.spec.nodeName}')\" = $A"
+check "a new pod comes back to the node that holds the data" sh -c "kubectl wait pod/roam --for=condition=Ready --timeout=120s && test \"\$(kubectl get pod roam -o jsonpath='{.spec.nodeName}')\" = $A"
 check "the only one its PersistentVolume lets it go to" is = "$A" labelled "$PV"
 check "and nothing travels" is = "$A" lv '{.status.node}' "$PV"
 check "and no copy is asked for" is = "" copy_of "$PV" '{.metadata.name}'
@@ -584,11 +582,7 @@ kubectl cordon "$A" >/dev/null
 sleep 10
 check "a volume is not let go to a node it does not fit on" is = "$A" labelled "$PV"
 kubectl uncordon "$A" >/dev/null
-claim_and_pod roam local-floating
-NOT_IN='{.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchFields[0]'
-check "the webhook keeps a new pod off the node its volume does not fit on" is = "NotIn/$B" jp "$NOT_IN.operator}/$NOT_IN.values[0]}" pod roam
-kubectl delete pod roam --wait=true >/dev/null
-# A pod that names its node passes by the scheduler and the webhook.
+# A pod that names its node passes by the scheduler.
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
@@ -712,7 +706,6 @@ kubectl cordon "$A" >/dev/null
 claim_and_pod stay local
 # The wording of the scheduler differs between Kubernetes versions; it always names the node affinity of the volume.
 check "a pod of a pinned volume waits for the node of the volume" eventually 90 sh -c "kubectl get pod stay -o jsonpath='{.status.conditions[?(@.type==\"PodScheduled\")].reason} {.status.conditions[?(@.type==\"PodScheduled\")].message}' | grep -q 'Unschedulable .*node affinity'"
-check "the webhook has nothing to add to it" is = "" jp '{.spec.affinity}' pod stay
 check "and nothing is copied anywhere" is = "$A/$A" lv '{.spec.node}/{.status.node}' "$STAY_PV"
 check "nor asked to be" is = "" copy_of "$STAY_PV" '{.metadata.name}'
 kubectl uncordon "$A" >/dev/null
@@ -890,7 +883,6 @@ check "it succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' there
 check "the volume is on node B" is = "$B/$B/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$MOVER_PV"
 check "and so is its label" eventually 30 is = "$B" labelled "$MOVER_PV"
 check "and so is the pod" eventually 120 mover_ready_on "$B"
-check "which the webhook bound there for the migration" is = "$MIG_UID" sh -c "kubectl get pods -l app=mover -o jsonpath='{.items[0].metadata.annotations.${API_GROUP//./\\.}/migration}'"
 lines() { kubectl exec deploy/mover -- sh -c 'wc -l < /data/log'; }
 check "it finds what the pod on node A wrote" is = first kubectl exec deploy/mover -- head -1 /data/log
 LINES="$(lines)"

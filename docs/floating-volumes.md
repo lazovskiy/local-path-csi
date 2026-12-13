@@ -1,16 +1,93 @@
 # Floating volumes
 
 A StorageClass sets whether its volumes stay on their node or follow their pod. This page
-explains how a `Floating` volume moves between nodes and how the move is secured. For the values
-mentioned here, see the [chart README](../chart/README.md#values).
+explains when a `Floating` volume leaves its node, how it moves and how the move is secured. For
+the values mentioned here, see the [chart README](../chart/README.md#values).
 
 ## Pinned and Floating
 
 | | `mobility: Pinned` (default) | `mobility: Floating` |
 |---|---|---|
-| The PersistentVolume is reachable from | its node, as with local-path-provisioner | every storage node |
-| The pod is scheduled to another node | cannot happen: the pod waits for its node | the volume is copied there, then the pod starts |
+| A new pod is scheduled to | the node with the data | the node with the data, while a pod can be scheduled there |
+| The node with the data is cordoned, or the pod cannot be scheduled there | the pod waits for the node | the pod goes to another storage node with room; the volume is copied there, then the pod starts |
 | `kubectl drain` | copies nothing | moves the data together with the pods |
+
+## Where a pod is scheduled
+
+The PersistentVolume of a volume, `Pinned` or `Floating`, asks for a node that carries the label
+of the volume, `volume.local-path-csi.domik.fi/<pv>=true`. The controller decides which nodes
+carry it: see [Node labels of volumes](architecture.md#node-labels-of-volumes). As a rule only
+the node with the data does. A pod that is created again returns there, and nothing is copied.
+
+The controller lets a `Floating` volume go to other nodes in two cases:
+
+- **The node with the data is cordoned**, by `kubectl cordon` or `kubectl drain`. The volume is
+  let go at once, while its pod still runs.
+- **A pod cannot be scheduled to the node with the data**: the node has no CPU or memory left for
+  the pod, has a taint the pod does not tolerate, or is excluded by an affinity rule of the pod.
+  The controller learns it from the `FailedScheduling` event of the pod, so the volume is let go
+  a moment after the pod is created. The volume must not be attached to a node.
+
+A volume that is let go gets its label on the other nodes that can take it. The scheduler picks
+one of them for the pod, the volume moves there as described [below](#how-a-move-works), and the
+label stays on the new node alone. If the node is uncordoned, or the event of the pod is gone,
+before a pod took the volume elsewhere, the label is taken off the other nodes again.
+
+The event `VolumeReleased` on the `LocalPathVolume` and its claim names the reason and the nodes.
+
+A volume is not let go while it is `Pinned`, not `Ready`, being deleted, on its way to another
+node, copied by a [migration](migration.md), waiting for approval after it was restored, or while
+the agent of its node does not report.
+
+### Which nodes a volume may go to
+
+A node gets the label of a volume that is let go when:
+
+- the node is open for scheduling;
+- its agent reports and can be asked for copies;
+- the pool of the volume on the node has room for the volume.
+
+No node is offered to more volumes than it has room for. The volumes take their turn: first the
+ones that were offered nodes before, then the rest by name. Each takes its size off the room of
+every node it is offered. A volume that finds no node with room keeps its label on its own node
+alone, and its pod waits in `Pending`. It is offered a node when room appears there. So when you
+drain a node whose volumes do not all fit on the other nodes, the volumes leave it a few at a time.
+
+The volumes that were last mounted by one pod go together: they are offered only the nodes with
+room for all of them.
+
+### How the controller tells which volume a pod waits for
+
+The controller does not read pods. It goes by two things:
+
+- The kubelet tells the agent the name and the uid of the pod it mounts a volume for. The agent
+  records the last 4 such pods in `status.lastPods` of the `LocalPathVolume`.
+- The scheduler writes a `FailedScheduling` event about a pod it cannot place. The controller
+  takes the events that say that the node affinity of a PersistentVolume kept the pod off a node.
+
+The name of the pod in the event is compared with the pods that the volumes of its namespace
+were mounted for:
+
+1. A volume was mounted for a pod of the same name: the pod of a StatefulSet.
+2. The names are the same without their last part: pods of one ReplicaSet.
+3. The names are the same without their last two parts: pods of one Deployment.
+4. No volume of the namespace matches: the pod may wait for any of them.
+
+The first rule that finds a volume decides, and the `Floating` volumes it finds are let go. A
+pod that is found to wait for a `Pinned` volume lets nothing go.
+
+An event is kept for about an hour. Once the pod of an event has had a volume mounted, its uid is
+in `status.lastPods`, and the event counts no more.
+
+What follows from this:
+
+- It works when it can. If the event is lost, the pod waits for its node as with a `Pinned`
+  volume. Cordon the node to move the volume for certain.
+- Under rule 4, idle `Floating` volumes of the namespace are offered other nodes as well. They
+  stay so until the pod starts or its event is gone.
+- If you delete a pod that waits, the volumes let go for it stay so until its event is gone. A
+  pod of such a volume that is created meanwhile may be scheduled to another node, and the volume
+  follows it.
 
 ## What you see during a move
 
@@ -32,7 +109,8 @@ mentioned here, see the [chart README](../chart/README.md#values).
 A move happens during the attach of the volume, the same way as for network disks:
 
 1. The old pod is gone, and its node has released the volume.
-2. The scheduler picks a new node for the pod.
+2. The scheduler picks a new node for the pod, among the nodes that carry the label of the
+   volume.
 3. The controller sends the volume to the new node: it sets `spec.node` of the `LocalPathVolume`,
    and asks the agent there for the copy with a `LocalCSIAgentOperation` of type `Sync`. An agent
    of an older version is not asked: the volume waits until it is upgraded.
@@ -52,6 +130,10 @@ It refuses when the data of the volume is on another node or the volume is being
 the API server cannot be reached; the kubelet then tries again. A pod on a node the volume is
 leaving does not get the volume until the move is cancelled, whatever placed the pod there. The
 pool of the volume is taken from the same record.
+
+A pod that names its node (`nodeName`) passes by the scheduler and the labels. If that node cannot
+take the volume, the attach is refused with the `VolumeMoveFailed` event. The same happens when a
+new volume has taken the room on a node after it was offered to the volume that moves.
 
 The agent reads the generation of the `LocalPathVolume` before the first pass of an attempt. After
 the flush it reads the volume again. If the generation has changed, for example because the move
@@ -110,7 +192,7 @@ The agents talk to each other directly, over TLS between two agent pods:
   only while the volume is neither attached nor mounted.
 
 So the agents trust the `LocalPathNode` and `LocalPathVolume` objects. All agents share one
-service account, so RBAC alone would let any agent write the objects of every node. Two
+service account, so RBAC alone would let any agent write the objects of every node.
 ValidatingAdmissionPolicies (`admissionPolicy.enabled`) limit each agent to its own node. They
 identify the node by the node name that the API server puts into the token of the pod. With the
 policies, an agent:
@@ -125,41 +207,10 @@ other nodes sent to itself. It also cannot approve a volume it restored from a d
 restore a volume without the mark that makes it wait for approval. See
 [Volumes that come back](volume-lifecycle.md#volumes-that-come-back).
 
-## Scheduling webhook
+The controller patches Nodes to give them the labels of volumes. Another policy keeps it to
+that: of a Node, the controller changes only the labels with the prefix
+`volume.local-path-csi.domik.fi/`.
 
-The scheduler does not know where the data of a `Floating` volume is. So the chart installs a
-mutating webhook for new pods. It adds to the affinity of the pod:
-
-- a preference for the node that holds the data of its volumes, so a restarted pod returns there
-  and nothing is copied;
-- an exclusion of the storage nodes that cannot take a volume: it does not fit, the pool is not
-  ready, or the agent does not report.
-
-This is only a hint, computed when the pod is created. If the webhook is down, pods are created as
-usual. If the node of the pod cannot take a volume, the attach is refused with the
-`VolumeMoveFailed` event.
-
-The webhook serves the certificate kept in the Secret `local-path-csi-webhook`. The controller
-reads it once, when it starts:
-
-- If there is no Secret, the controller issues a certificate and stores it in a new Secret with
-  the label `app.kubernetes.io/managed-by: local-path-csi-controller`.
-- If the Secret has this label and its certificate cannot be used, the controller issues a new
-  certificate and replaces the Secret.
-- A Secret without this label is yours, for example one made by cert-manager. The controller
-  serves its certificate and never writes to it. If the certificate cannot be used, the controller
-  does not start.
-
-A certificate can be used when the Secret has `ca.crt`, `tls.crt` and `tls.key`, the chain in
-`tls.crt` leads to `ca.crt`, every certificate of the chain is within its validity period,
-`tls.crt` names `local-path-csi-webhook.<namespace>.svc`, and `tls.key` is the key of `tls.crt`.
-The first certificate of `tls.crt` must not be the certificate of an authority (`CA:TRUE`): a
-self-signed certificate made by `openssl req -x509` with its defaults is refused.
-
-Then the controller applies `ca.crt` as the `caBundle` of the webhook configuration. If this
-fails, the controller does not start either.
-
-To replace the certificate, delete the Secret, or replace your own, and restart all replicas of
-the controller. A replica that has not been restarted keeps serving the old certificate. The API
-server no longer trusts it, so calls to that replica fail, and with `webhook.failurePolicy: Ignore`
-the pods are created without the hint.
+Whoever may create events in a namespace can have the idle `Floating` volumes of that namespace
+let go, with an event that looks like one of the scheduler. This changes the labels only. A volume
+still moves only to the node of a pod of its claim, and is mounted only where its data is.

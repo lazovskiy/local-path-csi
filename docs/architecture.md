@@ -90,6 +90,62 @@ report. See [Known issues](known-issues.md).
 
 A `LocalPathNode` is owned by its Node and is deleted together with it.
 
+## Node labels of volumes
+
+The PersistentVolume of a volume asks for a node that carries the label of the volume:
+
+```yaml
+nodeAffinity:
+  required:
+    nodeSelectorTerms:
+      - matchExpressions:
+          - {key: volume.local-path-csi.domik.fi/<pv>, operator: In, values: ["true"]}
+```
+
+This is set when the volume is created and never changes: Kubernetes does not let the node
+affinity of a PersistentVolume be changed. Where the pods of the volume may be scheduled is
+decided by which nodes carry the label, and the controller keeps the labels in line with the
+`LocalPathVolume` objects:
+
+| The volume | Nodes that carry its label |
+|---|---|
+| Any volume | The node with its data (`status.node`). |
+| Is sent to another node (`spec.node`) | That node as well. |
+| Is attached to a node (`status.attachedNode`) | That node as well: the kubelet checks the label whenever it mounts the volume. |
+| Is `Floating`, and a pod on another node asks for it (a VolumeAttachment) | That node as well. |
+| Is `Floating` and let go of its node | The nodes offered to it as well. See [Floating volumes](floating-volumes.md#where-a-pod-is-scheduled). |
+| Is taken to a target by a [migration](migration.md) | The target alone, from the cutover on. |
+| Is deleted | None. |
+
+To see where the pods of a volume may go:
+
+```sh
+kubectl get nodes -l volume.local-path-csi.domik.fi/<pv>=true
+```
+
+How the labels are written:
+
+- `CreateVolume` gives the node its label before it answers: the scheduler checks the new
+  PersistentVolume against the labels of the node it picked.
+- Any controller replica adds a label. Only the leader takes labels off. It looks at the labels
+  whenever something it watches changes, and every 10 seconds.
+- A label of a volume that the leader does not know is taken off only after the API server has
+  confirmed that there is no such `LocalPathVolume`.
+- If a Node object is created again without its labels, the leader gives them back.
+
+The labels say nothing that the `LocalPathVolume` objects do not. A label that is missing or out
+of place makes a pod wait. It never makes a node mount a volume whose data is elsewhere: that
+is refused when the volume is attached and when it is mounted. See
+[How a move works](floating-volumes.md#how-a-move-works).
+
+A node carries one label for every volume whose pods may be scheduled to it. The name of a volume
+is a part of the label key, so `CreateVolume` refuses a name that cannot be one: longer than 63
+characters, or with characters a label name cannot have. The names csi-provisioner gives,
+`pvc-<uid>`, are fine.
+
+A PersistentVolume created by a version of the driver that had the pod webhook asks for the node
+by its name, or for any storage node. To convert it, see [`hack/`](../hack/README.md).
+
 ## Volumes on disk
 
 Each pool has this layout on the node:

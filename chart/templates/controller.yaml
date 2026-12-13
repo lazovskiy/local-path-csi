@@ -56,20 +56,12 @@ spec:
             - --metrics-address=0.0.0.0:{{ .Values.metrics.port }}
             - --api-group={{ .Values.apiGroup }}
             - --driver-name={{ .Values.driverName }}
-            {{- if .Values.webhook.enabled }}
-            - --webhook-address=0.0.0.0:{{ .Values.webhook.port }}
-            {{- end }}
           env:
             - name: POD_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
           ports:
             - name: metrics
               containerPort: {{ .Values.metrics.port }}
-            {{- if .Values.webhook.enabled }}
-            - name: webhook
-              containerPort: {{ .Values.webhook.port }}
-            {{- end }}
-          # The webhook is called through a Service: only a replica that is up gets the calls.
           readinessProbe:
             httpGet: {path: /healthz, port: metrics}
             periodSeconds: 5

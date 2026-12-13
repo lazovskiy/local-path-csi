@@ -69,6 +69,21 @@ Earlier versions used other default names:
 Nothing moves the objects of a cluster installed with the old names to the new ones. Dashboards
 and rules that you keep outside the chart need the new metric names.
 
+## Upgrade from a version with the pod webhook
+
+Earlier versions placed pods with a mutating webhook (the values `webhook.*`). This version has
+none: a pod goes to a node that carries the label of its volume. See
+[Node labels of volumes](https://github.com/lazovskiy/local-path-csi/blob/main/docs/architecture.md#node-labels-of-volumes).
+
+1. Upgrade the release. Helm removes the webhook configuration and its Service. The values
+   `webhook.*` are not read any more: remove them from your values.
+2. Create the PersistentVolumes of the earlier version again with
+   [`hack/convert-pv.sh`](https://github.com/lazovskiy/local-path-csi/blob/main/hack/README.md).
+   Until then such a volume works, with two exceptions: a `Floating` volume does not prefer the
+   node with its data, and a migration refuses the volume.
+3. Delete the Secret `local-path-csi-webhook` in the namespace of the release, if the controller
+   made it. Nothing reads it any more.
+
 ## Values
 
 ### Image
@@ -148,16 +163,11 @@ Each item of `storageClasses` creates one StorageClass. The chart declares `loca
 | `transfer.compressionLevel` | `1` | zstd level. Up to `19` compresses more and runs slower. `-1` to `-7` run faster and compress less. |
 | `transfer.keepSource` | `24h` | How long the node that a volume has left keeps its copy in the trash. `0` removes the copy at once. |
 
-### Webhook and admission policies
+### Admission policies
 
 | Value | Default | Description |
 |---|---|---|
-| `webhook.enabled` | `true` | Mutating webhook for new pods. A pod prefers the node that holds its `Floating` volumes and avoids nodes where they do not fit. See [Floating volumes](https://github.com/lazovskiy/local-path-csi/blob/main/docs/floating-volumes.md#scheduling-webhook). A [migration](https://github.com/lazovskiy/local-path-csi/blob/main/docs/migration.md) of a `Floating` volume needs it: the webhook binds the new pods to the target. |
-| `webhook.port` | `9443` | Port of the webhook server in the controller. |
-| `webhook.failurePolicy` | `Ignore` | With `Ignore`, pods are created even when the webhook is down. |
-| `webhook.timeoutSeconds` | `5` | Timeout of a webhook call. |
-| `webhook.excludeNamespaces` | `[kube-system]` | Namespaces whose pods the webhook never sees. The namespace of the driver is always excluded. `Floating` volumes of these namespaces cannot be migrated. |
-| `admissionPolicy.enabled` | `true` | ValidatingAdmissionPolicies that limit each agent to its own `LocalPathNode` and to the volumes of its node, and stop it from approving a volume it has restored from a directory. Requires Kubernetes 1.32 or newer. See [Floating volumes](https://github.com/lazovskiy/local-path-csi/blob/main/docs/floating-volumes.md#security). |
+| `admissionPolicy.enabled` | `true` | ValidatingAdmissionPolicies that limit each agent to its own `LocalPathNode` and to the volumes of its node, stop it from approving a volume it has restored from a directory, and keep the controller, of all it could change in a Node, to the labels of volumes. Requires Kubernetes 1.32 or newer. See [Floating volumes](https://github.com/lazovskiy/local-path-csi/blob/main/docs/floating-volumes.md#security). |
 
 ### Metrics
 

@@ -9,7 +9,7 @@
 //! What the leader does it does with writes that carry a condition, so two replicas that both
 //! take themselves for the leader for a moment undo nothing of each other. That is why a leader
 //! that has lost the Lease stands for it again instead of ending the process, which serves CSI
-//! calls and the pod webhook as well.
+//! calls as well.
 
 use std::future::Future;
 use std::time::{Duration, Instant};

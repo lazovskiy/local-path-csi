@@ -80,6 +80,7 @@ Events are written on the `LocalPathVolume` and its claim, on the `LocalPathNode
 | `DeletedWithoutNode` | A volume of a node that left the cluster was deleted. Its data stays on the disk. |
 | `VolumeMoving`, `VolumeMoved` | A volume moves to the node of its pod: the start, progress every 30 seconds, the arrival. |
 | `VolumeMoveFailed` | A copy failed and will be retried, or the target node cannot take the volume: it does not fit, the pool is not ready, or the agent does not report. |
+| `VolumeReleased` | A `Floating` volume was let go of its node, which is cordoned or cannot take a pod of the volume. The event names the nodes the volume may move to. |
 | `VolumeMoveCancelled` | The pod is gone or was scheduled elsewhere. The volume stays where it was. |
 | `MigrationStarted`, `MigrationCutover`, `PodEvicted`, `VolumesHandedOver`, `MigrationSucceeded` | The steps of a [migration](migration.md), on the `LocalVolumeMigration`. |
 | `MigrationRefused` | A migration cannot be done. The event says why. |

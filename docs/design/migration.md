@@ -21,7 +21,7 @@ snapshots and clones, an expiry of finished migrations.
 | Resource | Scope | Written by | Read by |
 |---|---|---|---|
 | `LocalVolumeMigration` | namespaced | the user (`spec`), the controller (`status`) | the controller |
-| `LocalCSIAgentOperation` | cluster | the controller (whole object), the executing agent (`status`) | the controller, the agents, the webhook |
+| `LocalCSIAgentOperation` | cluster | the controller (whole object), the executing agent (`status`) | the controller, the agents |
 | `LocalPathVolume` | cluster | as before | as before |
 
 ### LocalVolumeMigration
@@ -68,8 +68,8 @@ Selection:
 Admission refuses:
 
 - a pod without a controller, a Job, a pod of a DaemonSet;
-- a `Floating` volume when the webhook is off or its namespace is excluded from it: the webhook
-  is what keeps a new pod away from the old node;
+- a volume whose PersistentVolume does not ask for the label of the volume: one created by a
+  version that had the pod webhook. The label is what takes a new pod to the target;
 - a volume that is not `Ready`, or is waiting for approval after it was brought back;
 - a target node whose agent has not declared the `operations` capability, or whose pool of the
   volume is not `Ready` or is of another backend;
@@ -147,9 +147,6 @@ A chain is open until:
   (`spec.node`) and, once handed over, as its own; or
 - its `Cancel` is `Completed`.
 
-What is left after the handover - the PersistentVolume of a `Pinned` volume - the migration
-keeps track of in its own status.
-
 While a chain is open, the size of its volume is taken of the pool of the executing node (see
 [Room](#room)). Between `Copy` and `Sync` no operation runs, and the room is still taken: that is
 why it goes by the chain and not by the running operations. One function computes whether a chain
@@ -202,19 +199,19 @@ step decides something, the decision is written before it is carried out.
 | Admit | Resolves the claims or the selector and fixes the list of volumes. Checks what is listed under [admission](#localvolumemigration). Under the placement lock, checks the room on the target and creates a `Copy` per volume. |
 | Precopy | Waits until every `Copy` is `Completed`. |
 | Precheck | The target is schedulable, its agent reports, and a dry-run eviction of the pods passes. |
-| Fence | Sets `spec.node` of every volume to the target: the source mounts the volumes no more. |
+| Fence | Sets `spec.node` of every volume to the target: the source mounts the volumes no more. Then puts the labels of the volumes on the target alone, and goes on when they are there. |
 | Evict | Evicts, through the Eviction API, the pods of the volumes on the source that were created before `cutoverStartedAt`, are bound to the node and are not terminating. Pods created later cannot mount the volumes and are left alone. |
 | Final | When the evicted pods are gone, creates a `Sync` per volume, `verify: Checksum`. The source answers "busy" while the volume is bind-mounted; then the last pass runs. |
 | Commit | Hands every volume over (`status.node`). This is the point of no return. |
-| Finish | For a `Pinned` volume, points its PersistentVolume to the target. Evicts pods of the volumes that are not on the target, at most 5 times; after that the migration succeeds with a message that names them. |
+| Finish | Evicts pods of the volumes that are on another node than the target, at most 5 times; after that the migration succeeds with a message that names them. |
 | Complete | All volumes are on the target and `Ready`: `Succeeded`. The operations stay as history. |
 
-Rollback, before Commit: create a `Cancel`, set `spec.node` back to the source, evict the pods the
-webhook pinned to the target for this migration. The PersistentVolume has not been touched yet.
+Rollback, before Commit: create a `Cancel`, set `spec.node` back to the source, put the labels of
+the volumes back on the source, evict the pods of the claims that are on the target.
 
 A migration rolls back by itself when the pods have not let the volumes go within
 `cutoverTimeout`, when the agent of the target stops reporting before Commit, and when a claim or
-a PersistentVolume of the migration is deleted.
+a volume of the migration is deleted.
 
 ### When the migration is deleted
 
@@ -222,8 +219,7 @@ The controller looks for open chains whose `clientRef` no longer exists:
 
 - before Commit, it rolls the chain back as above;
 - when at least one volume of the group is on the target already, it completes the group
-  instead: a group is never split between two nodes;
-- after Commit, it finishes what is left (the PersistentVolume) and closes the chain.
+  instead: a group is never split between two nodes.
 
 While the controller is down nobody rolls back. The volumes stay fenced and the pods on the source
 do not start until the controller returns. An agent that finished a `Copy` removes its copy after
@@ -256,7 +252,7 @@ mount, or the give-out comes first and the publish sees that the volume is sent 
 
 Consequences:
 
-- a pod that comes back to the source does not start, with or without the webhook;
+- a pod that is put on the source after the fence, by `nodeName` for one, does not start;
 - the last pass starts when the volume has no bind mounts; `status.attachedNode` is not a
   condition of the give-out any more, so the pass does not wait for the detach;
 - a node never mounts a directory just because it finds one.
@@ -275,35 +271,29 @@ it.
 The block stream of the thin-LVM backend verifies each pass by reading it back and compares the
 hashes of all used blocks once during the warm phase.
 
-## Pinned volumes: the PersistentVolume
+## Where the pods go: the labels of the nodes
 
-The node affinity of the PersistentVolume of a `Pinned` volume names its node. It is pointed to
-the target after the handover, at Finish, when no pod has the volume mounted:
+The PersistentVolume of a volume, `Pinned` or `Floating`, asks for a node that carries the label
+of the volume, and is never changed: its node affinity cannot be. The controller keeps the
+labels where the `LocalPathVolume` objects say, as the
+[architecture](../architecture.md#node-labels-of-volumes) describes. A migration needs no object
+of its own for it:
 
-1. The manifest of the PersistentVolume is saved with the `Sync` when it is created, as JSON in
-   the annotation `<group>/persistent-volume`, with its uid. An annotation and not a field of the
-   spec: the agents have no use for it, and the schema of operations stays as it is.
-2. A JSON patch of `spec.nodeAffinity` (mutable node affinity, KEP-5381). When the API server
-   accepts it, that is all.
-3. When it refuses with `Invalid`, the object is replaced: one patch sets `Retain` and an
-   annotation with the uid of the migration; delete with a uid precondition; remove the
-   finalizers; create an object of the same name with the `claimRef` and its uid, the original
-   `reclaimPolicy`, the annotation `pv.kubernetes.io/provisioned-by`, and the capacity of the
-   volume. The finalizer of the attacher is left out: the attacher puts it on when it attaches.
-   The claim shows `Lost` for seconds and then `Bound` again.
-4. When the PersistentVolume is gone and the manifest is saved, it is created from the manifest.
-   Without a manifest it is built from the volume, as for a volume brought back from the disk.
-   It is not created when the claim is gone or bound to another volume.
+- While a volume is being migrated (see [Chains](#chains)), its label is on the target alone.
+  That begins with the fence. Before it, during the warm copy, the label is where the data is,
+  and the pods run there whatever happens to that node: a `Floating` volume that a migration
+  copies is not let go to other nodes.
+- The step that fences the volumes puts their labels in place and waits for the writes before
+  it evicts a pod. A pod created from then on is scheduled to the target, and waits there
+  until the volumes are handed over.
+- A rollback ends the chain with a `Cancel` and sets `spec.node` back, and the label follows to
+  the source. Pods of the claims that had gone to the target are evicted, found by their claim
+  and their node.
+- After the handover the label is on the target as on the node with the data.
 
-Each step reads the PersistentVolume from the watch of the controller and is seen done on the
-next pass; any of them can be taken twice without harm, so a restart of the controller between
-two of them only repeats one. The steps are taken in `Finishing`, before pods that came up on
-another node are evicted. For a migration deleted after the handover, the controller takes them
-for every `Pinned` volume that a `Sync` of that migration handed over.
-
-While the chain is open, the webhook requires the target node for the pods of the volume and
-marks them with the migration. A pod of a `Pinned` volume stays `Pending` until the
-PersistentVolume names the target, and does not take an attachment on the source.
+A PersistentVolume made by a version that had the pod webhook names a node, or any storage node.
+Its pods would not follow the label, so admission refuses the volume until
+[`hack/convert-pv.sh`](../../hack/README.md) has created the PersistentVolume again.
 
 ## Room
 
@@ -319,8 +309,9 @@ The reservation is the size of the volume, not what the copy holds. The agent of
 counts a copy a `Copy` keeps when it decides how much of the trash to empty.
 The check of the room and the creation of the `Copy` run under the same lock as `CreateVolume`
 and expansion, and the write waits until the cache of the controller shows the operation. An
-expansion during a migration checks the room on the target too. `GetCapacity`, the webhook and
-the metric of free bytes go through the same accounting.
+expansion during a migration checks the room on the target too. `GetCapacity`, the nodes offered
+to a `Floating` volume that is let go, and the metric of free bytes go through the same
+accounting.
 
 The reservation is released when the chain closes. The agent removing an expired copy does not
 release it.
@@ -347,43 +338,38 @@ would have set `spec.node` of a `Pinned` volume back, because no pod waits for t
 target. The writer is a StatefulSet pod running Python. Every second it writes a counter
 100 times through `mmap` into a 1 MiB file on a `Pinned` volume.
 
-1. **Replacing the PersistentVolume works while the source still has a VolumeAttachment and nothing
-   mounts the volume.**
-   - Without the feature gate, the patch of `spec.nodeAffinity` fails with `Invalid` ("field is
-     immutable").
-   - Once the policy is `Retain`, csi-provisioner removes its finalizer. The delete leaves
-     `kubernetes.io/pv-protection` and `external-attacher/<driver>`, and the controller removes
-     both.
-   - The claim is `Lost` from the delete until the PersistentVolume controller syncs it again:
-     about 10 s, at most its sync period of 15 s. Then it is `Bound` to the new object.
-   - The attacher detached the old attachment on the source through the new object, without
-     errors.
-   - `DeleteVolume` was not called until the claim was deleted. Then csi-provisioner waited for
-     the detach from the target and deleted the volume.
-2. **The patch works with the feature gate.** With the alpha gate `MutablePVNodeAffinity` on the
-   API server alone, the patch is accepted: the uid stays and the claim stays `Bound`. The evicted
-   pod started on the target. The gate is alpha and off by default, so most clusters take the
-   replacement.
-3. **A pod that comes back to the source does not get the volume.** After the fence, the pod
-   that replaced the evicted one went to the source, because the PersistentVolume still names
-   it. It reused the attachment there (`attached: true`). `NodePublishVolume` refused it ("is
-   being moved to node …"), and the pod stayed in `ContainerCreating`. The last pass ran only
-   with the changes to the agent listed below.
-4. **A writer through `mmap` makes the copy differ unless the last pass compares contents.** The
+1. **A pod on the source does not get the volume after the fence.** The PersistentVolume named
+   its node when this was tried, so the pod that replaced the evicted one went to the source. It
+   reused the attachment there (`attached: true`). `NodePublishVolume` refused it ("is being
+   moved to node …"), and the pod stayed in `ContainerCreating`. The last pass ran only with the
+   changes to the agent listed below.
+2. **A pod goes where the label of its volume is.** Tried with the labels in place, in
+   `e2e/kind.sh`:
+   - csi-provisioner writes the topology that `CreateVolume` returns into the node affinity of
+     the PersistentVolume as it is. The first pod starts when the node carries the label before
+     `CreateVolume` answers.
+   - A pod that waits is scheduled once a node gets the label, and the scheduler names the
+     reason in its `FailedScheduling` event until then ("didn't match PersistentVolume's node
+     affinity").
+   - The kubelet refuses to mount the volume on a node without the label
+     (`MountVolume.NodeAffinity check failed`), before `NodePublishVolume` is called. This is
+     what a pod put on the source by `nodeName` meets when it finds the old attachment there.
+   - The uid of the PersistentVolume of a `Pinned` volume is the same after a migration.
+3. **A writer through `mmap` makes the copy differ unless the last pass compares contents.** The
    file changes all the time, while its modification time moved once in about 31 s: when
    writeback cleaned the page (`dirty_expire_centisecs` is 3000).
    - The test: a warm `Copy`, then right away the fence, the eviction and a `Sync`.
    - With `verify: QuickCheck`, the source held counter 4355 and the copy 4103, at the same
      modification time.
    - With `verify: Checksum`, both had the same md5.
-5. **Evicting a pod in `ContainerCreating` adds about 7 s to the downtime.** The Eviction API
+4. **Evicting a pod in `ContainerCreating` adds about 7 s to the downtime.** The Eviction API
    evicts such a pod. The attach-detach controller started the detach on the source 6.2 to 6.5 s
    after the eviction (termination grace 1 s). The detach and the attach on the target took
    about 1 s. Until then the new pod shows a `Multi-Attach error`, which is expected.
 
 ### What the checks changed
 
-The checks found what the agents did not do for a `Pinned` volume; steps 3 and 4 ran on a build
+The checks found what the agents did not do for a `Pinned` volume; steps 1 and 3 ran on a build
 with the first two changes made by hand. The code now does all of it, as
 [Chains](#chains) describes:
 
@@ -410,9 +396,9 @@ The migration loop (`src/controller/migration.rs`) does every step above, for `P
 `Floating` volumes. The room is checked at admission for all volumes together, and again under the
 placement lock when the `Copy` operations are created.
 
-The webhook binds pods to the target only for the chains of a `LocalVolumeMigration`: a migration
-that is called back evicts the pods it had bound. Chains of other clients, such as the ones the
-e2e test makes by hand, leave pods alone.
+The label of a volume goes to the target for the chain of any client other than the volume
+itself. Pods are evicted only for the chains of a `LocalVolumeMigration`. Chains of other
+clients, such as the ones the e2e test makes by hand, leave pods alone.
 
-A pod that is pending without a node is not evicted in `Finishing`: it goes where the
-PersistentVolume and the webhook say.
+A pod that is pending without a node is not evicted in `Finishing`: it goes where the label of
+its volume is.
