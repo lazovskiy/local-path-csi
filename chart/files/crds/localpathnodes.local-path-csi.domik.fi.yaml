@@ -77,6 +77,15 @@
                           "minimum": 0.0,
                           "type": "integer"
                         },
+                        "backend": {
+                          "description": "How the pool keeps its volumes; not written for a pool of directories.",
+                          "enum": [
+                            "Directory",
+                            "ThinLvm",
+                            "Unknown"
+                          ],
+                          "type": "string"
+                        },
                         "capacityBytes": {
                           "description": "Size of the filesystem.",
                           "format": "uint64",
@@ -84,6 +93,11 @@
                           "type": "integer"
                         },
                         "fsType": {
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "message": {
+                          "description": "Why the pool is not `Ready`, when the state does not say it all.",
                           "nullable": true,
                           "type": "string"
                         },
@@ -102,7 +116,9 @@
                             "Ready",
                             "Missing",
                             "NotMountpoint",
-                            "NoQuota"
+                            "NoQuota",
+                            "Unusable",
+                            "Unknown"
                           ],
                           "type": "string"
                         }

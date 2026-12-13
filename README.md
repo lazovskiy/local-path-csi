@@ -21,6 +21,9 @@ features that local-path-provisioner lacks:
   cannot take it starts on another storage node. The driver copies the volume there first.
   `kubectl drain` moves the data together with the pods. See
   [Floating volumes](docs/floating-volumes.md).
+- **Volumes on thin LVM.** A pool can be a thin pool of LVM instead of a directory. A volume is
+  then a logical volume with a filesystem of its own, ext4 or XFS, and its size is a boundary
+  that no process in the volume can cross. See [Pools on thin LVM](docs/thin-lvm.md).
 - **Data is kept when in doubt.** A deleted volume can wait in a trash for a while. A volume
   directory that has lost its Kubernetes objects comes back as a volume instead of being removed.
   See [Volume lifecycle](docs/volume-lifecycle.md).
@@ -30,7 +33,9 @@ features that local-path-provisioner lacks:
 - **Kubernetes:** tested on 1.35. The target is the three latest minor versions.
 - **Linux kernel:** 5.14 or newer on the storage nodes (the driver uses `quotactl_fd`).
 - **A pool on every storage node.** A pool is a filesystem that you format and mount yourself.
-  It must be mounted at the same path on every storage node.
+  It must be mounted at the same path on every storage node. A pool can also be a thin pool of
+  LVM, which has requirements of its own: see [Pools on thin LVM](docs/thin-lvm.md). The rest of
+  this list is about a pool that is a filesystem.
   - For size limits, the filesystem must be XFS mounted with the `prjquota` option. You cannot add
     this option with a remount: unmount the filesystem first.
   - ext4 is not supported. Its quota does not limit a process with `CAP_SYS_RESOURCE`, such as
@@ -45,7 +50,8 @@ features that local-path-provisioner lacks:
 - **Pod network access for Floating volumes.** The agent pods must reach each other on
   `transfer.port` (default `9754`).
 
-The driver never formats a disk or mounts a pool. It checks each pool and refuses one that:
+The driver never formats a disk or mounts a pool. It checks each pool that is a filesystem and
+refuses one that:
 
 - is not the root of a mounted filesystem, or
 - is mounted without project quota.
@@ -99,6 +105,8 @@ values, the CRDs and the names you must choose at install, see the [chart README
   `LocalVolumeMigration`, with the pods stopped only for the last pass of the copy.
 - [Volume lifecycle](docs/volume-lifecycle.md): deletion, the trash, and volumes that come back
   from a directory.
+- [Pools on thin LVM](docs/thin-lvm.md): a pool whose volumes are logical volumes, how to prepare
+  it, and what differs from a directory pool.
 - [Monitoring](docs/monitoring.md): metrics, alerts and events.
 - [Known issues](docs/known-issues.md)
 - [Development](docs/development.md): tests, CI and releases.

@@ -1,4 +1,5 @@
-//! Bind mounts of volume directories into the paths the kubelet gives to pods.
+//! Mounts of volumes at the paths the kubelet gives to pods: bind mounts of volume directories,
+//! and mounts of the filesystems of volumes that are block devices.
 
 use std::io;
 use std::path::Path;
@@ -42,6 +43,88 @@ pub fn set_read_only(target: &Path, read_only: bool) -> io::Result<()> {
     let protection = if read_only { MountFlags::RDONLY } else { MountFlags::empty() };
     // A remount of a bind mount takes no options of the filesystem.
     Ok(rustix::mount::mount_remount(target, MountFlags::BIND | protection, "")?)
+}
+
+/// Mount options as the kernel takes them: the ones of a mount point as flags, the ones of the
+/// filesystem as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// What holds for one mount point of a filesystem: `noatime`, `nodev` and the like.
+    pub flags: MountFlags,
+    /// What the filesystem is told, separated by commas. It holds for every mount point, and is
+    /// decided by the first mount.
+    pub data: String,
+    /// `ro` was among the options.
+    pub read_only: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { flags: MountFlags::empty(), data: String::new(), read_only: false }
+    }
+}
+
+/// Sorts mount options the way `mount(8)` does: the kernel takes the ones of a mount point as
+/// flags and knows nothing of their names.
+pub fn options<S: AsRef<str>>(options: &[S]) -> Options {
+    let mut sorted = Options::default();
+    let mut data: Vec<&str> = Vec::new();
+    // One entry of a list may carry several options: `mountOptions: ["noatime,nodiratime"]`.
+    for option in options.iter().flat_map(|entry| entry.as_ref().split(',')).filter(|option| !option.is_empty()) {
+        let (flag, set) = match option {
+            "ro" => {
+                sorted.read_only = true;
+                continue;
+            }
+            "rw" => {
+                sorted.read_only = false;
+                continue;
+            }
+            "defaults" => continue,
+            "noatime" => (MountFlags::NOATIME, true),
+            "atime" => (MountFlags::NOATIME, false),
+            "nodiratime" => (MountFlags::NODIRATIME, true),
+            "diratime" => (MountFlags::NODIRATIME, false),
+            "relatime" => (MountFlags::RELATIME, true),
+            "norelatime" => (MountFlags::RELATIME, false),
+            "strictatime" => (MountFlags::STRICTATIME, true),
+            "nostrictatime" => (MountFlags::STRICTATIME, false),
+            "lazytime" => (MountFlags::LAZYTIME, true),
+            "nolazytime" => (MountFlags::LAZYTIME, false),
+            "nodev" => (MountFlags::NODEV, true),
+            "dev" => (MountFlags::NODEV, false),
+            "nosuid" => (MountFlags::NOSUID, true),
+            "suid" => (MountFlags::NOSUID, false),
+            "noexec" => (MountFlags::NOEXEC, true),
+            "exec" => (MountFlags::NOEXEC, false),
+            "sync" => (MountFlags::SYNCHRONOUS, true),
+            "async" => (MountFlags::SYNCHRONOUS, false),
+            "dirsync" => (MountFlags::DIRSYNC, true),
+            other => {
+                data.push(other);
+                continue;
+            }
+        };
+        sorted.flags.set(flag, set);
+    }
+    sorted.data = data.join(",");
+    sorted
+}
+
+/// Mounts the filesystem of `device` at directory `target`, writable. The filesystem may be
+/// mounted elsewhere already: the mount then shows the same one, and `options.data` is not
+/// looked at by the kernel.
+pub fn filesystem(device: &Path, target: &Path, fs_type: &str, options: &Options) -> io::Result<()> {
+    let data = std::ffi::CString::new(options.data.as_str())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a mount option has a zero byte in it"))?;
+    Ok(rustix::mount::mount(device, target, fs_type, options.flags, data.as_c_str())?)
+}
+
+/// Makes the mount at `target` read-only, or writable again, with `flags` for its other
+/// options: a remount sets them all anew. The filesystem stays as it is for its other mounts.
+pub fn protect(target: &Path, flags: MountFlags, read_only: bool) -> io::Result<()> {
+    let protection = if read_only { MountFlags::RDONLY } else { MountFlags::empty() };
+    Ok(rustix::mount::mount_remount(target, MountFlags::BIND | flags | protection, "")?)
 }
 
 /// Unmounts `target`. A path that is not mounted, or does not exist, is already unmounted.
@@ -92,6 +175,20 @@ mod tests {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("could not be removed"), "{error}");
         assert_eq!(taken, ["bind", "protect", "undo"]);
+    }
+
+    #[test]
+    fn options_of_a_mount_point_become_flags_and_the_rest_goes_to_the_filesystem() {
+        let sorted = options(&["noatime", "discard", "nodev,nosuid", "commit=30", "defaults", ""]);
+        assert_eq!(sorted.flags, MountFlags::NOATIME | MountFlags::NODEV | MountFlags::NOSUID);
+        assert_eq!(sorted.data, "discard,commit=30");
+        assert!(!sorted.read_only);
+
+        // The later of two that contradict each other wins, as with mount(8).
+        assert_eq!(options(&["noatime", "atime"]).flags, MountFlags::empty());
+        assert!(options(&["rw", "ro"]).read_only);
+        assert!(!options(&["ro", "rw"]).read_only);
+        assert_eq!(options::<&str>(&[]), Options::default());
     }
 
     #[test]

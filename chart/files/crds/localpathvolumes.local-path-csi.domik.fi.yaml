@@ -103,6 +103,11 @@
                     "description": "Permissions of the volume directory, octal, for example `0770`.",
                     "type": "string"
                   },
+                  "fsType": {
+                    "description": "Filesystem of the volume, in a pool that makes one for every volume.",
+                    "nullable": true,
+                    "type": "string"
+                  },
                   "inodesPerGiB": {
                     "default": 0,
                     "description": "Files and directories allowed per GiB of size; zero means unlimited.",
@@ -118,6 +123,13 @@
                       "Floating"
                     ],
                     "type": "string"
+                  },
+                  "mountOptions": {
+                    "description": "Mount options of the PersistentVolume, in a pool that mounts a filesystem for every\nvolume.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
                   },
                   "node": {
                     "description": "Node the volume has to be on.",
@@ -136,6 +148,15 @@
                   "storageClass": {
                     "description": "StorageClass of the claim.",
                     "nullable": true,
+                    "type": "string"
+                  },
+                  "volumeMode": {
+                    "description": "What a pod is given: a filesystem or a block device.",
+                    "enum": [
+                      "Filesystem",
+                      "Block",
+                      "Unknown"
+                    ],
                     "type": "string"
                   }
                 },

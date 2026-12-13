@@ -148,7 +148,7 @@ by its name, or for any storage node. To convert it, see [`hack/`](../hack/READM
 
 ## Volumes on disk
 
-Each pool has this layout on the node:
+Each pool that is a directory has this layout on the node:
 
 | Path | Content |
 |---|---|
@@ -157,16 +157,24 @@ Each pool has this layout on the node:
 | `<pool>/trash/<pv>.<expiry>/` | A deleted volume, or the copy of a volume that moved to another node. It is kept until `<expiry>`, in Unix seconds. |
 | `<pool>/incoming/<pv>/` | The copy of a volume that is moving to this node. |
 
+A pool that is a thin pool of LVM keeps each volume as a logical volume, and the description of
+the volume in its tags. See [Pools on thin LVM](thin-lvm.md#the-trash).
+
 ## Supported claims and StorageClasses
 
 - Only `ReadWriteOnce` and `ReadWriteOncePod` access modes are accepted.
 - The StorageClass must use `volumeBindingMode: WaitForFirstConsumer`. The volume is created on
   the node that the scheduler picked for its first pod.
-- A volume is a directory, so `volumeMode: Block` is refused.
-- A claim of a StorageClass with `mountOptions` is refused. You mount the filesystem of the pool
-  yourself, with your own options.
+- `volumeMode: Block` is refused.
+- In a directory pool, a claim of a StorageClass with `mountOptions` is refused. You mount the
+  filesystem of the pool yourself, with your own options. In a thin pool of LVM every volume has
+  a filesystem of its own, and the StorageClass names its type and its mount options. See
+  [Pools on thin LVM](thin-lvm.md#what-differs-from-a-directory-pool).
 
 ## Limits of the quota
+
+This section is about directory pools. In a thin pool of LVM a volume is a block device, and
+nothing in the volume can write past its size.
 
 The size of a volume is the limit of a project quota. The data directory of a volume is a project
 of its own, and a file created in it joins the project. The kernel counts the blocks of the

@@ -41,6 +41,44 @@ impl Pool {
     }
 }
 
+/// What stands for the name of the node in the volume group of a thin pool.
+const NODE: &str = "{node}";
+
+/// A pool whose volumes are thin logical volumes of LVM: see [`crate::backend::thin_lvm`].
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThinPool {
+    pub name: String,
+    /// The volume group of the pool. `{node}` in it stands for the name of the node: a group
+    /// may be named after its node, and the configuration is one for the cluster.
+    pub volume_group: String,
+    /// The thin pool of the group the volumes are made in.
+    pub thin_pool: String,
+    /// Volume sizes may add up to the size of the thin pool times this ratio.
+    #[serde(default = "one")]
+    pub overcommit: f64,
+}
+
+impl ThinPool {
+    /// The pool as the agent sees every pool: one whose volumes cannot grow past their sizes,
+    /// at the "path" `<group>/<thin pool>`.
+    pub fn as_pool(&self) -> Pool {
+        Pool {
+            name: self.name.clone(),
+            path: PathBuf::from(format!("{}/{}", self.volume_group, self.thin_pool)),
+            quota: true,
+            require_mountpoint: false,
+            overcommit: self.overcommit,
+        }
+    }
+}
+
+/// Whether LVM takes `name` for a volume group or a logical volume.
+pub fn lvm_name(name: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '_' | '.' | '-');
+    !name.is_empty() && name != "." && name != ".." && !name.starts_with('-') && name.chars().all(allowed)
+}
+
 fn default_port() -> u16 {
     9754
 }
@@ -108,17 +146,33 @@ impl Default for Transfer {
     }
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    /// The pools whose volumes are directories.
     pub pools: Vec<Pool>,
-    #[serde(default)]
     pub transfer: Transfer,
     /// Project ids of volumes are allocated from this number up: other users of project quota on
     /// the same filesystem keep the ids below it.
-    #[serde(default = "default_project_id_base")]
     pub project_id_base: u32,
+    /// The pools whose volumes are thin logical volumes: `backend: thinLvm` in the file.
+    pub thin_pools: Vec<ThinPool>,
 }
+
+/// The configuration as the file has it: one list of pools, each of the backend it names.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct File {
+    pools: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    transfer: Transfer,
+    #[serde(default = "default_project_id_base")]
+    project_id_base: u32,
+}
+
+/// Key of a pool that says how the pool keeps its volumes.
+const BACKEND: &str = "backend";
+const BACKEND_DIRECTORY: &str = "directory";
+const BACKEND_THIN_LVM: &str = "thinLvm";
 
 /// Why a configuration of the agent is not one.
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +185,10 @@ pub enum ConfigError {
     Overcommit(String),
     #[error("pool {0}: the name is used twice")]
     PoolNamedTwice(String),
+    #[error("pool {pool}: unknown backend {backend}, expected directory or thinLvm")]
+    Backend { pool: String, backend: String },
+    #[error("pool {0}: a name, a volumeGroup and a thinPool that LVM takes for names are required")]
+    ThinPoolWithoutNames(String),
     #[error("transfer: concurrency must be at least 1")]
     NoConcurrency,
     #[error("transfer: compressionLevel must be from {lowest} to {highest} and not 0")]
@@ -139,17 +197,47 @@ pub enum ConfigError {
 
 impl Config {
     pub fn parse(json: &str) -> Result<Self, ConfigError> {
-        let config: Config = serde_json::from_str(json)?;
-        for (i, pool) in config.pools.iter().enumerate() {
-            if pool.name.is_empty() || !pool.path.is_absolute() {
-                return Err(ConfigError::PoolWithoutNameOrPath(pool.name.clone()));
+        let file: File = serde_json::from_str(json)?;
+        let mut config = Config {
+            pools: Vec::new(),
+            transfer: file.transfer,
+            project_id_base: file.project_id_base,
+            thin_pools: Vec::new(),
+        };
+        let mut names: Vec<String> = Vec::new();
+        for mut pool in file.pools {
+            let backend = pool.remove(BACKEND).unwrap_or_else(|| BACKEND_DIRECTORY.into());
+            let pool = serde_json::Value::Object(pool);
+            let (name, overcommit) = match backend.as_str() {
+                Some(BACKEND_DIRECTORY) => {
+                    let pool: Pool = serde_json::from_value(pool)?;
+                    if pool.name.is_empty() || !pool.path.is_absolute() {
+                        return Err(ConfigError::PoolWithoutNameOrPath(pool.name.clone()));
+                    }
+                    config.pools.push(pool.clone());
+                    (pool.name, pool.overcommit)
+                }
+                Some(BACKEND_THIN_LVM) => {
+                    let pool: ThinPool = serde_json::from_value(pool)?;
+                    let group = pool.volume_group.replace(NODE, "node");
+                    if pool.name.is_empty() || !lvm_name(&group) || !lvm_name(&pool.thin_pool) {
+                        return Err(ConfigError::ThinPoolWithoutNames(pool.name.clone()));
+                    }
+                    config.thin_pools.push(pool.clone());
+                    (pool.name, pool.overcommit)
+                }
+                _ => {
+                    let name = pool.get("name").and_then(|name| name.as_str()).unwrap_or_default().to_string();
+                    return Err(ConfigError::Backend { pool: name, backend: backend.to_string() });
+                }
+            };
+            if !(overcommit.is_finite() && overcommit > 0.0) {
+                return Err(ConfigError::Overcommit(name));
             }
-            if !(pool.overcommit.is_finite() && pool.overcommit > 0.0) {
-                return Err(ConfigError::Overcommit(pool.name.clone()));
+            if names.contains(&name) {
+                return Err(ConfigError::PoolNamedTwice(name));
             }
-            if config.pools[..i].iter().any(|p| p.name == pool.name) {
-                return Err(ConfigError::PoolNamedTwice(pool.name.clone()));
-            }
+            names.push(name);
         }
         if config.transfer.concurrency == 0 {
             return Err(ConfigError::NoConcurrency);
@@ -166,6 +254,15 @@ impl Config {
 
     pub fn pool(&self, name: &str) -> Option<&Pool> {
         self.pools.iter().find(|p| p.name == name)
+    }
+
+    /// The configuration of the cluster as it reads on `node`: with the name of the node in the
+    /// volume groups that are named after it.
+    pub fn on_node(mut self, node: &str) -> Self {
+        for pool in &mut self.thin_pools {
+            pool.volume_group = pool.volume_group.replace(NODE, node);
+        }
+        self
     }
 }
 
@@ -271,5 +368,57 @@ mod tests {
         // A misspelt field is refused where the text is read.
         let misspelt = refusal(r#"{"pools":[{"name":"a","path":"/p","qouta":false}]}"#);
         assert!(matches!(&misspelt, ConfigError::Json(_)) && misspelt.to_string().contains("qouta"), "{misspelt}");
+    }
+
+    #[test]
+    fn pool_is_of_the_backend_it_names_and_a_directory_when_it_names_none() {
+        let json = r#"{"pools":[
+            {"name":"default","path":"/mnt/pool"},
+            {"name":"plain","backend":"directory","path":"/mnt/plain","quota":false},
+            {"name":"fast","backend":"thinLvm","volumeGroup":"lpcsi-{node}","thinPool":"pool","overcommit":2}
+        ]}"#;
+        let config = Config::parse(json).unwrap();
+        let names: Vec<&str> = config.pools.iter().map(|pool| pool.name.as_str()).collect();
+        assert_eq!(names, ["default", "plain"]);
+        let thin = ThinPool {
+            name: "fast".into(),
+            volume_group: "lpcsi-{node}".into(),
+            thin_pool: "pool".into(),
+            overcommit: 2.0,
+        };
+        assert_eq!(config.thin_pools, [thin]);
+
+        // The group is named after the node only on the node.
+        let config = config.on_node("worker-1.example");
+        assert_eq!(config.thin_pools[0].volume_group, "lpcsi-worker-1.example");
+        let seen = config.thin_pools[0].as_pool();
+        assert_eq!((seen.name.as_str(), seen.path.to_str()), ("fast", Some("lpcsi-worker-1.example/pool")));
+        assert!(seen.quota && seen.overcommit == 2.0);
+    }
+
+    #[test]
+    fn broken_thin_pools_are_rejected() {
+        let refusal = |json: &str| Config::parse(json).unwrap_err();
+        let unknown = refusal(r#"{"pools":[{"name":"a","backend":"zfs","path":"/p"}]}"#);
+        assert!(matches!(&unknown, ConfigError::Backend { pool, .. } if pool == "a"), "{unknown:?}");
+        assert!(unknown.to_string().contains("zfs"), "{unknown}");
+        for json in [
+            r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg"}]}"#,
+            r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"","thinPool":"pool"}]}"#,
+            r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"po ol"}]}"#,
+            r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg/x","thinPool":"pool"}]}"#,
+            r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"-vg","thinPool":"pool"}]}"#,
+            r#"{"pools":[{"name":"","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool"}]}"#,
+            r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool","overcommit":0}]}"#,
+            // What belongs to a pool of directories.
+            r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool","path":"/p"}]}"#,
+            r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool","quota":true}]}"#,
+            // And the other way round.
+            r#"{"pools":[{"name":"a","path":"/p","volumeGroup":"vg"}]}"#,
+            // One name for two pools, whatever they are.
+            r#"{"pools":[{"name":"a","path":"/p"},{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool"}]}"#,
+        ] {
+            assert!(Config::parse(json).is_err(), "{json}");
+        }
     }
 }

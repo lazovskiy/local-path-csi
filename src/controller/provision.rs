@@ -86,7 +86,7 @@ impl<S: store::Store> ControllerService<S> {
         if !volumes::valid_name(&request.name) {
             return Err(Status::invalid_argument(format!("volume name {:?} cannot be a directory name", request.name)));
         }
-        request::check_capabilities(&request.volume_capabilities)?;
+        request::check_access(&request.volume_capabilities)?;
         let size_bytes = request::requested_size(request.capacity_range.as_ref())?;
         let node = request::selected_node(request.accessibility_requirements.as_ref())?;
         let mut spec = request::parse_spec(
@@ -95,6 +95,12 @@ impl<S: store::Store> ControllerService<S> {
             size_bytes,
             request::access_mode(&request.volume_capabilities),
         )?;
+        // What else a volume may be asked for depends on how its pool keeps volumes, and that
+        // is what the agent of the node reports.
+        let reported = self.store.node(&spec.node).await?;
+        let pools = reported.as_ref().and_then(|node| node.status.as_ref()).map(|status| status.pools.as_slice());
+        let pool = pools.unwrap_or_default().iter().find(|pool| pool.name == spec.pool);
+        request::fit(&mut spec, &request.name, pool, &request.volume_capabilities)?;
         if let Some(claim) = &spec.claim {
             spec.storage_class = self.store.claim_storage_class(&claim.namespace, &claim.name).await?;
         }

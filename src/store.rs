@@ -1245,7 +1245,21 @@ pub mod memory {
                 capacity_bytes: allocatable_bytes,
                 allocatable_bytes,
                 available_bytes: allocatable_bytes,
+                backend: Default::default(),
+                message: None,
             });
+        }
+
+        /// Adds a node with one ready pool of `allocatable_bytes` that is thin pool `lvm`,
+        /// `<volume group>/<thin pool>`, of the node.
+        pub fn add_thin_pool(&self, node: &str, pool: &str, lvm: &str, allocatable_bytes: u64) {
+            self.add_pool(node, pool, allocatable_bytes);
+            let mut nodes = self.nodes.lock().unwrap();
+            let status = nodes.get_mut(node).and_then(|n| n.status.as_mut()).expect("the node that was added");
+            let added = status.pools.last_mut().expect("the pool that was added");
+            added.backend = api::PoolBackend::ThinLvm;
+            added.path = lvm.to_string();
+            added.fs_type = None;
         }
 
         /// Makes the last report of the agent of `node` this old; `None` erases it.

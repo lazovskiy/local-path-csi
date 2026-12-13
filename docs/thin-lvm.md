@@ -1,0 +1,135 @@
+# Pools on thin LVM
+
+A pool can be a thin pool of LVM instead of a directory. Every volume of such a pool is a thin
+logical volume with a filesystem of its own, ext4 or XFS. This page explains when to use such a
+pool, how to prepare it, and what differs from a directory pool. For how it is built, see the
+[design](design/thin-lvm.md).
+
+## When to use it
+
+In a directory pool, the size of a volume is the limit of a project quota, which a process that
+wants to can get around: see [Limits of the quota](architecture.md#limits-of-the-quota). In a
+thin pool a volume is a block device. A workload cannot write past the size of its volume or into
+another volume, whatever its privileges are inside the volume.
+
+What a thin pool does not have:
+
+- **`mobility: Floating`.** A claim of such a StorageClass is refused.
+- **`LocalVolumeMigration`.** A migration that names a volume of a thin pool fails at admission.
+- **`volumeMode: Block`.** Such a claim is refused.
+- **`inodesPerGiB`.** A filesystem has its own number of inodes. A StorageClass with this
+  parameter is refused.
+
+## Requirements
+
+- **The kernel module `dm_thin_pool`** is loaded on the storage node. The agent cannot load a
+  module.
+- **A volume group with a thin pool** on every storage node. You create both; the driver creates
+  only the volumes:
+
+  ```sh
+  vgcreate --metadatasize 16m vg-data /dev/nvme1n1
+  lvcreate --type thin-pool --zero y -l 90%FREE -n pool vg-data
+  ```
+
+  - `--zero y` is required. Without it a new volume could read what a removed volume left on the
+    disk, and the agent refuses the pool.
+  - The thin pool must not ignore discards (`--discards ignore`): what a volume frees would never
+    come back to the pool. The agent refuses such a pool too.
+  - `--metadatasize` bounds how many volumes the group holds. Every volume and every entry of the
+    trash is a logical volume, and its description is kept in the metadata of the group. The
+    default of 1 MiB holds about a thousand.
+- **The node needs no LVM tools.** The image of the driver carries LVM and `mkfs`. If the node has
+  LVM, the agent and the commands you run on the node wait for each other on the locks in
+  `/run/lock/lvm`.
+- **The thin pool is for the driver alone.** The agent leaves a logical volume alone when the
+  driver did not name it. But the controller does not know what such a volume occupies, and can
+  place more volumes than the pool has room for.
+
+The agent activates the thin pool if it is not active. It does not create, extend or repair it.
+A thin pool that is full fails the writes of every volume in it, and the driver does not extend
+it: keep `overcommit` at `1.0` unless you watch the pool yourself.
+
+## Configure
+
+```yaml
+pools:
+  - name: thin
+    backend: thinLvm
+    volumeGroup: vg-data
+    thinPool: pool
+storageClasses:
+  - name: local-thin
+    pool: thin
+    fsType: xfs              # ext4 when not given
+    mountOptions: [noatime]
+```
+
+The group has the same name on every storage node, or a name with the name of the node in it:
+`volumeGroup: vg-{node}`. A pool of this backend has no `path`, `quota` or `requireMountpoint`.
+For all values, see the [chart README](../chart/README.md#pools).
+
+With a thin pool in the values, the agent gets `/dev` and `/run/lock/lvm` of the node.
+
+The agent checks the pool and reports it in the `LocalPathNode`:
+
+```sh
+kubectl get localpathnodes -o yaml
+```
+
+| `state` | Meaning |
+|---|---|
+| `Ready` | The pool holds volumes. |
+| `Missing` | The node has no such volume group, or the group has no such logical volume. |
+| `Unusable` | The thin pool is there and cannot hold volumes. `message` says why: it is not a thin pool, it cannot be activated, it does not zero new blocks, or it ignores discards. |
+
+A pool that is not `Ready` also gets the `PoolNotReady` event.
+
+## What differs from a directory pool
+
+| | Directory pool | Thin pool |
+|---|---|---|
+| Filesystem | The one of the pool, which you mount. | One per volume, made by the driver: ext4, or XFS with `fsType: xfs` in the StorageClass. A volume with XFS is at least 300 MiB large: a smaller claim is refused. |
+| Mount options | Yours, of the pool. A StorageClass with `mountOptions` is refused. | `mountOptions` of the StorageClass. `discard` is always added. `nodiscard` and `ro` are refused. |
+| Size that the pod sees | The size of the claim. | The size of the filesystem, a little under the size of the claim. |
+| Usage | What the quota counts. | The blocks that the thin pool holds for the volume. It goes down when files are removed, because of `discard`. |
+| `dirMode` | Permissions of the volume directory. | Permissions of the root of the filesystem. On ext4 the root also has `lost+found`. |
+| Name of a volume | Any name that can be a directory. | The name of the PersistentVolume is a part of the names of logical volumes. With the names that csi-provisioner gives, the name of the group can be up to 64 characters long, each `-` counted twice. |
+
+**Expansion.** When you grow a claim, the driver extends the logical volume at once, whether a
+pod uses the volume or not, and the claim shows the new size. The filesystem follows: under a
+running pod right away, otherwise at the next mount.
+
+**Several pods.** Every pod of a volume gets a mount of its own. A pod gets the volume read-only
+with `readOnly: true` of its volume, not with the mount option `ro`.
+
+## The trash
+
+A deleted volume of a StorageClass with `deleteGracePeriod` stays in the volume group as a
+logical volume that is not active. The names in the group:
+
+| Logical volume | What it is |
+|---|---|
+| `vol.<pv>` | A volume. |
+| `new.<pv>` | A volume that is being created. |
+| `trash.<pv>.<expiry>` | A deleted volume. It is kept until `<expiry>`, in Unix seconds. |
+
+To get a volume back, rename the entry:
+
+```sh
+lvrename <volume group> trash.<pv>.<expiry> vol.<pv>
+```
+
+The agent then brings it back as described in
+[Volumes that come back](volume-lifecycle.md#volumes-that-come-back). The PersistentVolume that
+it gets after the approval has the filesystem and the mount options that the volume had: they
+are kept in the tags of the logical volume.
+
+If the node has no LVM, run the command in the container of the agent. The container has no
+udev to wait for and no place to write backups of the metadata to, and LVM has to be told so:
+
+```sh
+kubectl -n local-path-csi exec <agent pod> -c local-path-csi -- lvm lvrename \
+  --config 'activation{udev_sync=0 udev_rules=0 monitoring=0} backup{backup=0 archive=0}' \
+  <volume group> trash.<pv>.<expiry> vol.<pv>
+```

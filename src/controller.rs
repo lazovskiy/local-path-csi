@@ -201,10 +201,10 @@ impl<S: store::Store> controller_server::Controller for ControllerService<S> {
         request: Request<csi::ValidateVolumeCapabilitiesRequest>,
     ) -> Result<Response<csi::ValidateVolumeCapabilitiesResponse>, Status> {
         let request = request.into_inner();
-        if self.store.volume(&request.volume_id).await?.is_none() {
+        let Some(volume) = self.store.volume(&request.volume_id).await? else {
             return Err(Status::not_found(format!("volume {} does not exist", request.volume_id)));
-        }
-        let (confirmed, message) = match request::check_capabilities(&request.volume_capabilities) {
+        };
+        let (confirmed, message) = match request::check_capabilities_of(&volume, &request.volume_capabilities) {
             Ok(()) => {
                 let volume_capabilities = request.volume_capabilities;
                 let confirmed =
@@ -354,6 +354,9 @@ mod tests {
             access_mode: crate::api::AccessMode::ReadWriteOnce,
             storage_class: Some("local".into()),
             claim: None,
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         }
     }
     use crate::store::memory;
@@ -472,6 +475,138 @@ mod tests {
         service.create_volume(Request::new(request)).await.unwrap();
     }
 
+    /// Node a with a ready 100 GiB pool `thin` that is thin pool `vg/pool` of LVM, next to the
+    /// pools of [`service`].
+    fn service_with_a_thin_pool() -> (ControllerService<memory::MemoryStore>, Arc<memory::MemoryStore>) {
+        let (service, store) = service();
+        store.add_thin_pool("a", "thin", "vg/pool", 100 * GIB);
+        (service, store)
+    }
+
+    /// A capability of a volume that is mounted with a filesystem of `fs_type`.
+    fn filesystem(fs_type: &str, mount_flags: &[&str]) -> csi::VolumeCapability {
+        typed(volume_capability::AccessType::Mount(volume_capability::MountVolume {
+            fs_type: fs_type.into(),
+            mount_flags: mount_flags.iter().map(|flag| flag.to_string()).collect(),
+            ..Default::default()
+        }))
+    }
+
+    fn create_thin(
+        name: &str,
+        capability: csi::VolumeCapability,
+        parameters: &[(&str, &str)],
+    ) -> csi::CreateVolumeRequest {
+        let mut all = vec![("pool", "thin")];
+        all.extend_from_slice(parameters);
+        let mut request = create(name, "a", GIB, &all).into_inner();
+        request.volume_capabilities = vec![capability];
+        request
+    }
+
+    #[tokio::test]
+    async fn volume_of_a_thin_pool_is_recorded_with_its_filesystem_and_mount_options() {
+        let (service, store) = service_with_a_thin_pool();
+        // Nothing asked: ext4, and no options but the ones the driver adds itself at the mount.
+        service.create_volume(Request::new(create_thin("pv-1", mounted(&[]), &[]))).await.unwrap();
+        let spec = store.get("pv-1").unwrap().spec;
+        assert_eq!((spec.fs_type.as_deref(), spec.mount_options.len()), (Some("ext4"), 0));
+        assert_eq!(spec.volume_mode, api::VolumeMode::Filesystem);
+        assert!(spec.is_device());
+
+        // What the StorageClass asks for is kept with the volume: the PersistentVolume of a
+        // volume that is brought back is made of it.
+        let asked = filesystem("xfs", &["noatime", "inode64"]);
+        service.create_volume(Request::new(create_thin("pv-2", asked, &[("dirMode", "0750")]))).await.unwrap();
+        let spec = store.get("pv-2").unwrap().spec;
+        assert_eq!(spec.fs_type.as_deref(), Some("xfs"));
+        assert_eq!(spec.mount_options, ["noatime", "inode64"]);
+        assert_eq!(spec.dir_mode, "0750");
+
+        // A volume of the pool of directories next to it has none of that.
+        service.create_volume(create("pv-3", "a", GIB, &[])).await.unwrap();
+        let spec = store.get("pv-3").unwrap().spec;
+        assert_eq!((spec.fs_type.as_deref(), spec.mount_options.len()), (None, 0));
+        assert!(!spec.is_device());
+    }
+
+    #[tokio::test]
+    async fn what_a_thin_pool_cannot_give_is_refused_with_a_reason() {
+        let (service, store) = service_with_a_thin_pool();
+        let long_option = format!("context={}", "x".repeat(1024));
+        let long_name = format!("pvc-{}", "x".repeat(120));
+        let refused: Vec<(csi::CreateVolumeRequest, &str)> = vec![
+            // Blocks that files free are given back to the thin pool: that is not switched off.
+            (create_thin("pv-1", mounted(&["nodiscard"]), &[]), "nodiscard"),
+            // Read-only is of the mount of one pod, not of the filesystem.
+            (create_thin("pv-1", mounted(&["noatime", "ro"]), &[]), "ro"),
+            (create_thin("pv-1", mounted(&[&long_option]), &[]), "too long"),
+            (create_thin("pv-1", filesystem("btrfs", &[]), &[]), "btrfs"),
+            // A filesystem of its own has inodes of its own.
+            (create_thin("pv-1", mounted(&[]), &[("inodesPerGiB", "1000")]), "inodesPerGiB"),
+            (create_thin("pv-1", mounted(&[]), &[("mobility", "Floating")]), "mobility"),
+            (create_thin("pv-1", block(), &[]), "Block"),
+            // The name of the device of the entry in the trash would be longer than the kernel takes.
+            (create_thin(&long_name, mounted(&[]), &[]), "volume group vg"),
+        ];
+        for (request, word) in refused {
+            let name = request.name.clone();
+            let error = service.create_volume(Request::new(request)).await.unwrap_err();
+            assert_eq!(error.code(), Code::InvalidArgument, "{word}: {}", error.message());
+            assert!(error.message().contains(word), "{word}: {}", error.message());
+            assert!(store.get(&name).is_none(), "{word}: nothing is recorded");
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_too_small_for_its_filesystem_is_refused() {
+        // mkfs.xfs makes nothing on less than 300 MiB; ext4 has no such limit.
+        let (service, store) = service_with_a_thin_pool();
+        let sized = |name: &str, fs_type: &str, bytes: i64| {
+            let mut request = create_thin(name, filesystem(fs_type, &[]), &[]);
+            request.capacity_range = Some(csi::CapacityRange { required_bytes: bytes, limit_bytes: 0 });
+            Request::new(request)
+        };
+        let error = service.create_volume(sized("pv-1", "xfs", (300 << 20) - 1)).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument, "{}", error.message());
+        assert!(error.message().contains("300 MiB"), "{}", error.message());
+        assert!(store.get("pv-1").is_none());
+        service.create_volume(sized("pv-1", "xfs", 300 << 20)).await.unwrap();
+        service.create_volume(sized("pv-2", "ext4", 16 << 20)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn volume_is_not_made_in_a_pool_of_a_kind_the_controller_does_not_know() {
+        // An agent newer than the controller reports a pool of a backend that came after.
+        let (service, store) = service_with_a_thin_pool();
+        store.nodes.lock().unwrap().get_mut("a").unwrap().status.as_mut().unwrap().pools[1].backend =
+            api::PoolBackend::Unknown;
+        let error = service.create_volume(Request::new(create_thin("pv-1", mounted(&[]), &[]))).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{}", error.message());
+        assert!(store.get("pv-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn mount_options_of_a_thin_volume_are_confirmed_and_the_ones_it_refuses_are_not() {
+        let (service, _) = service_with_a_thin_pool();
+        service.create_volume(Request::new(create_thin("pv-1", mounted(&[]), &[]))).await.unwrap();
+        let validate = |volume_capabilities: Vec<csi::VolumeCapability>| {
+            let request = csi::ValidateVolumeCapabilitiesRequest {
+                volume_id: "pv-1".into(),
+                volume_capabilities,
+                ..Default::default()
+            };
+            service.validate_volume_capabilities(Request::new(request))
+        };
+        let confirmed = validate(vec![mounted(&["noatime"])]).await.unwrap().into_inner();
+        assert_eq!(confirmed.confirmed.map(|c| c.volume_capabilities), Some(vec![mounted(&["noatime"])]));
+        let refused = validate(vec![mounted(&["nodiscard"])]).await.unwrap().into_inner();
+        assert_eq!(refused.confirmed, None);
+        assert!(refused.message.contains("nodiscard"), "{}", refused.message);
+        let shared = validate(vec![capability(access_mode::Mode::MultiNodeMultiWriter)]).await.unwrap().into_inner();
+        assert_eq!(shared.confirmed, None);
+    }
+
     #[tokio::test]
     async fn only_what_a_volume_can_do_is_confirmed() {
         let (service, _) = service();
@@ -548,6 +683,9 @@ mod tests {
                 access_mode: api::AccessMode::ReadWriteOnce,
                 storage_class: Some("local-kept".into()),
                 claim: Some(api::Claim { namespace: "infra".into(), name: "storage-postgres-0".into() }),
+                fs_type: None,
+                volume_mode: Default::default(),
+                mount_options: Vec::new(),
             }
         );
         assert_eq!(volume.spec.inode_limit(), 10_000);
@@ -880,6 +1018,9 @@ mod tests {
             access_mode: api::AccessMode::ReadWriteOnce,
             storage_class: None,
             claim: None,
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         }
     }
 

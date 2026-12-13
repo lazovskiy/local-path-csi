@@ -451,6 +451,12 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             if volume.data_node() == target {
                 continue;
             }
+            if volume.spec.is_device() {
+                return refuse(&format!(
+                    "is a thin logical volume of pool {}: such a volume does not move between nodes",
+                    volume.spec.pool
+                ));
+            }
             let source = volume.data_node().to_string();
             if let Some(why) = self.unable(&source).await? {
                 return Ok(Err(why));
@@ -1458,6 +1464,21 @@ mod tests {
         service.place_once().await.unwrap();
         assert_eq!(store.labelled("pv-data"), nodes(&["b"]));
         assert!(store.pod("default", "app-1").is_some(), "the pod waiting for the volume is not evicted");
+    }
+
+    #[tokio::test]
+    async fn volume_that_is_a_thin_logical_volume_is_refused() {
+        // Nothing carries a logical volume to another node.
+        let (service, store) = cluster(&["data"]).await;
+        store.change("pv-data", |volume| volume.spec.fs_type = Some("ext4".into()));
+        store.add_migration(migration(&["data"], None));
+        service.migrate_once(NOW).await;
+        let status = status(&store);
+        assert_eq!(status.phase, Some(api::MigrationPhase::Failed), "{status:?}");
+        let message = status.message.unwrap_or_default();
+        assert!(message.contains("thin logical volume"), "{message}");
+        assert!(store.operations.lock().unwrap().is_empty());
+        assert_eq!(store.get("pv-data").unwrap().spec.node, "a");
     }
 
     #[tokio::test]

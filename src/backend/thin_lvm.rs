@@ -1,0 +1,822 @@
+//! A pool whose volumes are thin logical volumes of LVM, each with a filesystem of its own.
+//!
+//! The administrator makes the volume group and the thin pool; the driver makes nothing in the
+//! group but its volumes, and touches no logical volume it did not name. What a logical volume
+//! is, its name says: `vol.<pv>` is a volume, `new.<pv>` one that is being made, and
+//! `trash.<pv>.<expiry>` one that is put away. The passport of a volume is in the tags of its
+//! logical volume. The contract is in `docs/design/thin-lvm.md`.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, PoisonError};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+
+use super::{Access, Backend, Params, Trashed};
+use crate::tools::{self, LogicalVolume};
+use crate::{api, config, mount, pool, quota};
+
+/// Where the agent mounts a volume for itself: to set the mode of its root when the volume is
+/// made, and to grow its filesystem. Nothing there counts as a use of the volume.
+pub const PRIVATE_MOUNTS: &str = "/run/local-path-csi/mounts";
+
+/// The filesystem of a volume whose StorageClass names none.
+pub const DEFAULT_FILESYSTEM: &str = "ext4";
+
+const VOLUME: &str = "vol.";
+const NEW: &str = "new.";
+const TRASH: &str = "trash.";
+
+/// The longest name device-mapper gives a device.
+const DEVICE_NAME: usize = 127;
+
+/// The longest tag the driver writes: LVM documents 1024 characters for a tag, and every one
+/// of them is taken of the metadata of the group.
+pub const TAG: usize = 1024;
+
+/// What LVM names its own hidden volumes with: a name with one of these inside is refused.
+const RESERVED: [&str; 15] = [
+    "_cdata", "_cmeta", "_corig", "_cpool", "_cvol", "_imeta", "_iorig", "_mimage", "_mlog", "_pmspare", "_rimage",
+    "_rmeta", "_tdata", "_tmeta", "_vdata",
+];
+
+const TAG_CLAIM: &str = "claim=";
+const TAG_CLASS: &str = "class=";
+const TAG_MOBILITY: &str = "mobility=";
+const TAG_ACCESS: &str = "access=";
+const TAG_MODE: &str = "mode=";
+const TAG_GRACE: &str = "grace=";
+const TAG_SIZE: &str = "size=";
+const TAG_FILESYSTEM: &str = "fs=";
+const TAG_BLOCK: &str = "block";
+const TAG_OPTIONS: &str = "options=";
+const TAG_MOVES: &str = "moves=";
+/// On an entry of the trash: the bytes it occupied when it was put away.
+const TAG_USED: &str = "used=";
+
+/// The tags that make up a passport. The size comes last: it is what tells a volume whose
+/// expansion was completed.
+const PASSPORT_TAGS: [&str; 11] = [
+    TAG_CLAIM,
+    TAG_CLASS,
+    TAG_MOBILITY,
+    TAG_ACCESS,
+    TAG_MODE,
+    TAG_GRACE,
+    TAG_FILESYSTEM,
+    TAG_BLOCK,
+    TAG_OPTIONS,
+    TAG_MOVES,
+    TAG_SIZE,
+];
+
+/// The name device-mapper gives the device of a logical volume: the group and the volume with
+/// a `-` between them, and every `-` of their own doubled.
+fn device_name(group: &str, volume: &str) -> String {
+    format!("{}-{}", group.replace('-', "--"), volume.replace('-', "--"))
+}
+
+/// Whether a volume of this name can be kept in `group`: LVM takes the name, and the longest
+/// name the driver makes of it - an entry of the trash, with the ten digits of its expiry -
+/// is one device-mapper takes.
+pub fn valid_name(group: &str, volume: &str) -> bool {
+    let longest = format!("{TRASH}{volume}.{}", "9".repeat(10));
+    config::lvm_name(volume)
+        && !RESERVED.iter().any(|reserved| volume.contains(reserved))
+        && device_name(group, &longest).len() <= DEVICE_NAME
+}
+
+/// The word a value of the API is written with, `Floating` or `ReadWriteOncePod`.
+fn word<T: serde::Serialize>(value: &T) -> Option<String> {
+    serde_json::to_value(value).ok()?.as_str().map(str::to_string)
+}
+
+fn from_word<T: serde::de::DeserializeOwned>(word: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(word.to_string())).ok()
+}
+
+/// The tag that keeps the mount options of a volume: LVM takes no comma, space or quote in a
+/// tag, and an option may have any of them.
+pub fn options_tag(options: &[String]) -> String {
+    let json = serde_json::to_string(options).expect("a list of strings serializes");
+    format!("{TAG_OPTIONS}{}", BASE64.encode(json))
+}
+
+/// The tags that keep `passport` with its logical volume: one field in one tag, and nothing
+/// that the logical volume says by itself - its name, its pool, its node.
+pub fn passport_tags(passport: &api::Passport) -> Vec<String> {
+    let spec = &passport.spec;
+    let mut tags = Vec::new();
+    if let Some(claim) = &spec.claim {
+        tags.push(format!("{TAG_CLAIM}{}/{}", claim.namespace, claim.name));
+    }
+    if let Some(class) = &spec.storage_class {
+        tags.push(format!("{TAG_CLASS}{class}"));
+    }
+    tags.extend(word(&spec.mobility).map(|mobility| format!("{TAG_MOBILITY}{mobility}")));
+    tags.extend(word(&spec.access_mode).map(|access| format!("{TAG_ACCESS}{access}")));
+    tags.push(format!("{TAG_MODE}{}", spec.dir_mode));
+    tags.push(format!("{TAG_GRACE}{}", spec.delete_grace_seconds));
+    match spec.volume_mode {
+        api::VolumeMode::Block => tags.push(TAG_BLOCK.to_string()),
+        _ => tags.push(format!("{TAG_FILESYSTEM}{}", spec.fs_type.as_deref().unwrap_or(DEFAULT_FILESYSTEM))),
+    }
+    if !spec.mount_options.is_empty() {
+        tags.push(options_tag(&spec.mount_options));
+    }
+    tags.push(format!("{TAG_MOVES}{}", passport.moves));
+    tags.push(format!("{TAG_SIZE}{}", spec.size_bytes));
+    tags
+}
+
+/// The value of the tag that starts with `prefix`.
+fn tagged<'a>(tags: &'a [String], prefix: &str) -> Option<&'a str> {
+    tags.iter().find_map(|tag| tag.strip_prefix(prefix))
+}
+
+/// The passport the tags of a logical volume keep, for volume `name` of pool `pool`. `None`
+/// when the tags are not a passport: the logical volume was not made by the driver, or its
+/// tags were changed by hand. The node is not in it: the volume is where it is found.
+pub fn read_passport(pool: &str, name: &str, volume: &LogicalVolume) -> Option<api::Passport> {
+    let tags = &volume.tags;
+    let block = tags.iter().any(|tag| tag == TAG_BLOCK);
+    let fs_type = tagged(tags, TAG_FILESYSTEM).map(str::to_string);
+    if block == fs_type.is_some() {
+        return None;
+    }
+    let mount_options = match tagged(tags, TAG_OPTIONS) {
+        Some(encoded) => serde_json::from_slice(&BASE64.decode(encoded).ok()?).ok()?,
+        None => Vec::new(),
+    };
+    let claim = match tagged(tags, TAG_CLAIM) {
+        Some(claim) => {
+            let (namespace, name) = claim.split_once('/')?;
+            Some(api::Claim { namespace: namespace.to_string(), name: name.to_string() })
+        }
+        None => None,
+    };
+    let spec = api::LocalPathVolumeSpec {
+        pool: pool.to_string(),
+        size_bytes: tagged(tags, TAG_SIZE)?.parse().ok()?,
+        mobility: from_word(tagged(tags, TAG_MOBILITY)?)?,
+        node: String::new(),
+        inodes_per_gib: 0,
+        dir_mode: tagged(tags, TAG_MODE)?.to_string(),
+        delete_grace_seconds: tagged(tags, TAG_GRACE)?.parse().ok()?,
+        access_mode: from_word(tagged(tags, TAG_ACCESS)?)?,
+        storage_class: tagged(tags, TAG_CLASS).map(str::to_string),
+        claim,
+        fs_type,
+        volume_mode: if block { api::VolumeMode::Block } else { api::VolumeMode::Filesystem },
+        mount_options,
+    };
+    Some(api::Passport { name: name.to_string(), spec, moves: tagged(tags, TAG_MOVES)?.parse().ok()? })
+}
+
+/// What it takes to make the tags `has` the tags `wanted` of a passport: the ones to add and
+/// the ones to remove. Tags that are not of a passport stay.
+fn tag_changes(has: &[String], wanted: &[String]) -> (Vec<String>, Vec<String>) {
+    let of_passport = |tag: &&String| PASSPORT_TAGS.iter().any(|prefix| tag.starts_with(prefix));
+    let add = wanted.iter().filter(|tag| !has.contains(tag)).cloned().collect();
+    let remove = has.iter().filter(of_passport).filter(|tag| !wanted.contains(tag)).cloned().collect();
+    (add, remove)
+}
+
+/// The mount options a filesystem of a thin pool is mounted with: the ones of its
+/// PersistentVolume and `discard`, without which nothing a volume frees comes back to the pool.
+pub fn mount_options(asked: &[String]) -> io::Result<mount::Options> {
+    let mut options = mount::options(asked);
+    let mut data: Vec<&str> = options.data.split(',').filter(|option| !option.is_empty()).collect();
+    if data.contains(&"nodiscard") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mount option nodiscard is not taken: what a volume of a thin pool frees has to come back to the pool",
+        ));
+    }
+    if !data.contains(&"discard") {
+        data.insert(0, "discard");
+    }
+    options.data = data.join(",");
+    Ok(options)
+}
+
+/// The volumes somebody works on now. The agent, a call of the kubelet and a pass that grows a
+/// filesystem must not meet on one volume: one would mount what the other is unmounting.
+static HELD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static RELEASED: Condvar = Condvar::new();
+
+struct Held(String);
+
+/// Waits until nobody else works on the volume, and keeps it until the result is dropped.
+fn hold(group: &str, volume: &str) -> Held {
+    let key = format!("{group}/{volume}");
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    while held.contains(&key) {
+        held = RELEASED.wait(held).unwrap_or_else(PoisonError::into_inner);
+    }
+    held.insert(key.clone());
+    Held(key)
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+        RELEASED.notify_all();
+    }
+}
+
+fn not_found(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, what)
+}
+
+pub struct ThinLvm {
+    settings: config::ThinPool,
+    /// The pool as the agent sees every pool.
+    pool: config::Pool,
+    mounts: PathBuf,
+}
+
+impl ThinLvm {
+    pub fn new(settings: config::ThinPool) -> Self {
+        Self { pool: settings.as_pool(), settings, mounts: PathBuf::from(PRIVATE_MOUNTS) }
+    }
+
+    fn group(&self) -> &str {
+        &self.settings.volume_group
+    }
+
+    /// `<group>/<volume>`, as the commands of LVM name a logical volume.
+    fn path(&self, logical_volume: &str) -> String {
+        format!("{}/{logical_volume}", self.group())
+    }
+
+    fn change(&self, command: &str, args: &[&str]) -> io::Result<()> {
+        tools::change(self.group(), command, args)
+    }
+
+    /// The logical volume `name` of this thin pool, as LVM reports it now.
+    fn fresh(&self, name: &str) -> io::Result<Option<LogicalVolume>> {
+        let report = tools::report(self.group(), true)?;
+        Ok(report.volume(name).filter(|volume| volume.pool == self.settings.thin_pool).cloned())
+    }
+
+    /// The logical volume `name` of this thin pool, as a report of the last moments has it.
+    fn recent(&self, name: &str) -> io::Result<Option<LogicalVolume>> {
+        let report = tools::report(self.group(), false)?;
+        Ok(report.volume(name).filter(|volume| volume.pool == self.settings.thin_pool).cloned())
+    }
+
+    /// The logical volume `name`, active.
+    fn active(&self, name: &str) -> io::Result<LogicalVolume> {
+        let gone = || not_found(format!("logical volume {} does not exist", self.path(name)));
+        let volume = self.fresh(name)?.ok_or_else(gone)?;
+        if volume.active {
+            return Ok(volume);
+        }
+        self.change("lvchange", &["-ay", "-K", &self.path(name)])?;
+        self.fresh(name)?.ok_or_else(gone)
+    }
+
+    /// The node of the device of an active logical volume, after it is checked to be that
+    /// device: the node may have udev, and then the nodes in `/dev` have two makers.
+    fn device(&self, volume: &LogicalVolume) -> io::Result<PathBuf> {
+        let numbers = volume
+            .device
+            .ok_or_else(|| io::Error::other(format!("logical volume {} is not active", self.path(&volume.name))))?;
+        let is_the_device = |path: &Path| -> io::Result<bool> {
+            let metadata = std::fs::metadata(path)?;
+            let found = (rustix::fs::major(metadata.rdev()), rustix::fs::minor(metadata.rdev()));
+            Ok(metadata.file_type().is_block_device() && found == numbers)
+        };
+        match is_the_device(&volume.path) {
+            Ok(true) => return Ok(volume.path.clone()),
+            // Nobody has made the node, or it is the node of a device that is gone.
+            Ok(false) | Err(_) => self.change("vgmknodes", &[self.group()])?,
+        }
+        if is_the_device(&volume.path)? {
+            return Ok(volume.path.clone());
+        }
+        Err(io::Error::other(format!(
+            "{} is not the device {}:{} of logical volume {}",
+            volume.path.display(),
+            numbers.0,
+            numbers.1,
+            self.path(&volume.name)
+        )))
+    }
+
+    /// Runs `work` with the filesystem of `device` mounted writable in a directory of the
+    /// agent, and unmounts it.
+    fn privately<T>(
+        &self,
+        volume: &str,
+        device: &Path,
+        filesystem: &str,
+        work: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let at = self.mounts.join(volume);
+        std::fs::create_dir_all(&at)?;
+        // What an earlier attempt left there.
+        mount::unmount(&at)?;
+        mount::filesystem(device, &at, filesystem, &mount_options(&[])?)
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot mount {} as {filesystem}: {e}", device.display())))?;
+        let done = work(&at);
+        let unmounted = mount::unmount(&at);
+        let _ = std::fs::remove_dir(&at);
+        let done = done?;
+        unmounted?;
+        Ok(done)
+    }
+
+    /// Removes the logical volume an unfinished creation of `volume` left.
+    fn drop_unfinished(&self, volume: &str) -> io::Result<()> {
+        let unfinished = format!("{NEW}{volume}");
+        if self.fresh(&unfinished)?.is_some() {
+            self.change("lvremove", &["-f", &self.path(&unfinished)])?;
+        }
+        Ok(())
+    }
+
+    /// Makes the volume: nothing is under its name until it has its filesystem, with the mode
+    /// of its root, and its passport.
+    fn create(&self, volume: &str, filesystem: &str, size_bytes: u64, mode: u32, tags: &[String]) -> io::Result<()> {
+        self.drop_unfinished(volume)?;
+        let (unfinished, size) = (format!("{NEW}{volume}"), format!("{size_bytes}b"));
+        let mut args = vec!["--yes", "--type", "thin", "-V", &size, "--thinpool", &self.settings.thin_pool];
+        args.extend(["-n", &unfinished]);
+        args.extend(tags.iter().flat_map(|tag| ["--addtag", tag.as_str()]));
+        args.push(self.group());
+        self.change("lvcreate", &args)?;
+        let created = self.active(&unfinished)?;
+        let device = self.device(&created)?;
+        tools::make_filesystem(filesystem, &device)?;
+        // Also the proof that the kernel of this node mounts what was just made, before the
+        // volume has any data.
+        self.privately(volume, &device, filesystem, |root| {
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))
+        })?;
+        self.change("lvrename", &[self.group(), &unfinished, &format!("{VOLUME}{volume}")])
+    }
+
+    /// Brings a volume that is there in line with its record: active, of its size, with its
+    /// passport.
+    fn maintain(&self, volume: &str, found: &LogicalVolume, size_bytes: u64, tags: &[String]) -> io::Result<()> {
+        let name = &found.name;
+        let mut current = found.clone();
+        if !current.active {
+            current = self.active(name)?;
+        }
+        let recorded = tagged(&current.tags, TAG_SIZE).and_then(|size| size.parse::<u64>().ok());
+        let wanted = tagged(tags, TAG_SIZE).and_then(|size| size.parse::<u64>().ok());
+        // The size of the record is written with the last step of an expansion: one that
+        // differs tells an expansion that has to be done, or was not completed.
+        if current.size_bytes < size_bytes || recorded != wanted {
+            if current.size_bytes < size_bytes {
+                self.change("lvextend", &["-L", &format!("{size_bytes}b"), &self.path(name)])?;
+                current = self.active(name)?;
+            }
+            // The filesystem of a volume nothing has mounted grows when a pod is given it.
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+            let in_use = current.device.is_some_and(|device| !self.mounts_of(&mountinfo, device).is_empty());
+            if let Some(filesystem) = tagged(&current.tags, TAG_FILESYSTEM).filter(|_| in_use) {
+                let (device, size) = (self.device(&current)?, current.size_bytes);
+                self.privately(volume, &device, filesystem, |at| {
+                    tools::grow_filesystem(filesystem, &device, at, size)
+                })?;
+            }
+        }
+        let (add, remove) = tag_changes(&current.tags, tags);
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let path = self.path(name);
+        let mut args: Vec<&str> = remove.iter().flat_map(|tag| ["--deltag", tag.as_str()]).collect();
+        args.extend(add.iter().flat_map(|tag| ["--addtag", tag.as_str()]));
+        args.push(&path);
+        self.change("lvchange", &args)
+    }
+
+    /// Where the device with these numbers is mounted for pods.
+    fn mounts_of(&self, mountinfo: &str, device: (u32, u32)) -> Vec<PathBuf> {
+        let mounts = pool::mounts_of_device(mountinfo, device);
+        mounts.into_iter().filter(|at| !at.starts_with(&self.mounts)).collect()
+    }
+
+    /// The thin pool, when it is there. `Err` with the reason when it is there and cannot hold
+    /// volumes.
+    fn thin_pool(&self) -> Result<Option<LogicalVolume>, String> {
+        let (group, name) = (self.group(), &self.settings.thin_pool);
+        let report = match tools::report(group, false) {
+            Ok(report) => report,
+            Err(error) => {
+                return match tools::group_exists(group) {
+                    Ok(false) => Ok(None),
+                    _ => Err(format!("LVM cannot be asked about volume group {group}: {error}")),
+                };
+            }
+        };
+        let Some(mut thin_pool) = report.volume(name).cloned() else { return Ok(None) };
+        if !thin_pool.is_thin_pool() {
+            return Err(format!("{} is not a thin pool", self.path(name)));
+        }
+        if !thin_pool.active {
+            let activated = self.change("lvchange", &["-ay", &self.path(name)]);
+            activated.map_err(|error| format!("thin pool {} cannot be activated: {error}", self.path(name)))?;
+            let again = tools::report(group, true).map_err(|error| error.to_string())?;
+            thin_pool = again.volume(name).cloned().ok_or_else(|| format!("{} is gone", self.path(name)))?;
+        }
+        if !thin_pool.zero {
+            return Err(format!(
+                "thin pool {0} does not zero the blocks it hands out, and a volume could read what a removed one left there: run lvchange --zero y {0}",
+                self.path(name)
+            ));
+        }
+        if thin_pool.discards == "ignore" {
+            return Err(format!(
+                "thin pool {0} ignores discards, and what a volume frees would never come back to it: run lvchange --discards passdown {0}",
+                self.path(name)
+            ));
+        }
+        Ok(Some(thin_pool))
+    }
+
+    fn not_yet(&self, what: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("pool {}: a thin pool cannot {what} a copy of a volume", self.pool.name),
+        )
+    }
+}
+
+impl Backend for ThinLvm {
+    fn pool(&self) -> &config::Pool {
+        &self.pool
+    }
+
+    fn examine(&self, _mountinfo: &str) -> api::PoolStatus {
+        let mut status = api::PoolStatus {
+            name: self.pool.name.clone(),
+            path: self.path(&self.settings.thin_pool),
+            state: api::PoolState::Missing,
+            // A volume cannot grow past its size.
+            quota: true,
+            fs_type: None,
+            capacity_bytes: 0,
+            allocatable_bytes: 0,
+            available_bytes: 0,
+            backend: api::PoolBackend::ThinLvm,
+            message: None,
+        };
+        match self.thin_pool() {
+            Ok(None) => {}
+            Ok(Some(thin_pool)) => {
+                let free = (100.0 - thin_pool.data_percent.unwrap_or(100.0)).clamp(0.0, 100.0) / 100.0;
+                status.state = api::PoolState::Ready;
+                status.capacity_bytes = thin_pool.size_bytes;
+                status.available_bytes = (thin_pool.size_bytes as f64 * free) as u64;
+                status.allocatable_bytes = (thin_pool.size_bytes as f64 * self.pool.overcommit) as u64;
+            }
+            Err(reason) => {
+                status.state = api::PoolState::Unusable;
+                status.message = Some(reason);
+            }
+        }
+        status
+    }
+
+    fn valid_name(&self, volume: &str) -> bool {
+        valid_name(self.group(), volume)
+    }
+
+    fn exists(&self, volume: &str) -> io::Result<bool> {
+        Ok(self.recent(&format!("{VOLUME}{volume}"))?.is_some())
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let report = tools::report(self.group(), false)?;
+        let mine = report.volumes.iter().filter(|volume| volume.pool == self.settings.thin_pool);
+        Ok(mine.filter_map(|volume| volume.name.strip_prefix(VOLUME)).map(str::to_string).collect())
+    }
+
+    fn passport(&self, volume: &str) -> io::Result<String> {
+        let name = format!("{VOLUME}{volume}");
+        let found = self.recent(&name)?.ok_or_else(|| not_found(format!("volume {volume} is not in the pool")))?;
+        let passport = read_passport(&self.pool.name, volume, &found).ok_or_else(|| {
+            let what = format!("the tags of logical volume {} are not a passport", self.path(&name));
+            io::Error::new(io::ErrorKind::InvalidData, what)
+        })?;
+        Ok(passport.to_json())
+    }
+
+    fn ensure(&self, volume: &str, params: &Params) -> io::Result<()> {
+        let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidInput, what);
+        let passport = api::Passport::parse(params.passport)
+            .ok_or_else(|| invalid(format!("volume {volume}: its passport is not one")))?;
+        if passport.spec.volume_mode != api::VolumeMode::Filesystem {
+            let what = format!("volume {volume}: volumeMode {:?} is not supported", passport.spec.volume_mode);
+            return Err(io::Error::new(io::ErrorKind::Unsupported, what));
+        }
+        let filesystem = passport.spec.fs_type.as_deref().unwrap_or(DEFAULT_FILESYSTEM);
+        if !tools::FILESYSTEMS.contains(&filesystem) {
+            return Err(invalid(format!("volume {volume}: no filesystem {filesystem} can be made")));
+        }
+        // LVM takes sizes in sectors, and rounds them up to the extents of the group itself.
+        let size_bytes = params.limits.bytes.div_ceil(512) * 512;
+        let tags = passport_tags(&passport);
+        let _held = hold(self.group(), volume);
+        match self.fresh(&format!("{VOLUME}{volume}"))? {
+            None => self.create(volume, filesystem, size_bytes, params.mode, &tags),
+            Some(found) => self.maintain(volume, &found, size_bytes, &tags),
+        }
+    }
+
+    fn remove(&self, volume: &str) -> io::Result<()> {
+        let _held = hold(self.group(), volume);
+        self.drop_unfinished(volume)?;
+        let name = format!("{VOLUME}{volume}");
+        match self.fresh(&name)? {
+            // Fails while something has the volume open: the next pass tries again.
+            Some(_) => self.change("lvremove", &["-f", &self.path(&name)]),
+            None => Ok(()),
+        }
+    }
+
+    fn trash(&self, volume: &str, expires: u64) -> io::Result<()> {
+        let _held = hold(self.group(), volume);
+        self.drop_unfinished(volume)?;
+        let name = format!("{VOLUME}{volume}");
+        let report = tools::report(self.group(), true)?;
+        let Some(found) = report.volume(&name).filter(|found| found.pool == self.settings.thin_pool) else {
+            return Ok(());
+        };
+        let path = self.path(&name);
+        // A volume that is not active reports nothing of what it occupies.
+        if let Some(used) = report.mapped_bytes(found) {
+            let used = format!("{TAG_USED}{used}");
+            let stale: Vec<&String> =
+                found.tags.iter().filter(|tag| tag.starts_with(TAG_USED) && **tag != used).collect();
+            let mut args: Vec<&str> = stale.iter().flat_map(|tag| ["--deltag", tag.as_str()]).collect();
+            if !found.tags.contains(&used) {
+                args.extend(["--addtag", &used]);
+            }
+            if !args.is_empty() {
+                args.push(&path);
+                self.change("lvchange", &args)?;
+            }
+        }
+        if found.active {
+            // Fails while something has the volume mounted.
+            self.change("lvchange", &["-an", &path])?;
+        }
+        self.change("lvchange", &["--setautoactivation", "n", &path])?;
+        self.change("lvrename", &[self.group(), &name, &format!("{TRASH}{volume}.{expires}")])
+    }
+
+    fn trashed(&self) -> io::Result<Vec<(Trashed, Option<u64>)>> {
+        let report = tools::report(self.group(), false)?;
+        let entry = |found: &LogicalVolume| {
+            let (volume, expires) = found.name.strip_prefix(TRASH)?.rsplit_once('.')?;
+            let entry = Trashed {
+                path: PathBuf::from(self.path(&found.name)),
+                volume: volume.to_string(),
+                expires: expires.parse().ok()?,
+            };
+            Some((entry, tagged(&found.tags, TAG_USED).and_then(|used| used.parse().ok())))
+        };
+        let mine = report.volumes.iter().filter(|found| found.pool == self.settings.thin_pool);
+        let mut trashed: Vec<(Trashed, Option<u64>)> = mine.filter_map(entry).collect();
+        trashed.sort_by_key(|(entry, _)| entry.expires);
+        Ok(trashed)
+    }
+
+    fn purge(&self, entry: &Trashed) -> io::Result<()> {
+        let name = format!("{TRASH}{}.{}", entry.volume, entry.expires);
+        match self.fresh(&name)? {
+            Some(_) => self.change("lvremove", &["-f", &self.path(&name)]),
+            None => Ok(()),
+        }
+    }
+
+    fn usage(&self, volume: &str) -> io::Result<Option<quota::Usage>> {
+        let report = tools::report(self.group(), false)?;
+        let found = report.volume(&format!("{VOLUME}{volume}")).filter(|found| found.pool == self.settings.thin_pool);
+        let found = found.ok_or_else(|| not_found(format!("volume {volume} is not in the pool")))?;
+        Ok(report.mapped_bytes(found).map(|used_bytes| quota::Usage {
+            limit_bytes: found.size_bytes,
+            used_bytes,
+            ..Default::default()
+        }))
+    }
+
+    fn source(&self, volume: &str) -> io::Result<Option<PathBuf>> {
+        Ok(self.recent(&format!("{VOLUME}{volume}"))?.map(|found| found.path))
+    }
+
+    fn mounted_at(&self, mountinfo: &str, volume: &str) -> Vec<PathBuf> {
+        match self.recent(&format!("{VOLUME}{volume}")) {
+            Ok(found) => found.and_then(|found| found.device).map(|device| self.mounts_of(mountinfo, device)),
+            Err(error) => {
+                tracing::warn!(volume, pool = %self.pool.name, %error, "cannot tell where the volume is mounted");
+                None
+            }
+        }
+        .unwrap_or_default()
+    }
+
+    fn read_only(&self, requested: bool, options: &[String]) -> bool {
+        requested || mount::options(options).read_only
+    }
+
+    fn mount(&self, volume: &str, _source: &Path, target: &Path, access: &Access) -> io::Result<()> {
+        let options = mount_options(access.options)?;
+        let _held = hold(self.group(), volume);
+        let name = format!("{VOLUME}{volume}");
+        let found = self.active(&name)?;
+        let filesystem = tagged(&found.tags, TAG_FILESYSTEM).ok_or_else(|| {
+            io::Error::other(format!("logical volume {} does not say what filesystem it has", self.path(&name)))
+        })?;
+        let device = self.device(&found)?;
+        mount::filesystem(&device, target, filesystem, &options)
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot mount {} as {filesystem}: {e}", device.display())))?;
+        // Before the mount is made read-only: a filesystem grows through a writable one. It is
+        // smaller than its device when the volume was expanded while nothing had it mounted.
+        let finish = || {
+            tools::grow_filesystem(filesystem, &device, target, found.size_bytes)?;
+            if access.read_only { mount::protect(target, options.flags, true) } else { Ok(()) }
+        };
+        let Err(error) = finish() else { return Ok(()) };
+        match mount::unmount(target) {
+            Ok(()) => Err(error),
+            Err(left) => Err(io::Error::other(format!("{error}; the mount could not be removed either: {left}"))),
+        }
+    }
+
+    fn remount(&self, target: &Path, access: &Access) -> io::Result<()> {
+        mount::protect(target, mount_options(access.options)?.flags, access.read_only)
+    }
+
+    fn prepare_incoming(&self, _volume: &str, _mode: u32) -> io::Result<PathBuf> {
+        Err(self.not_yet("receive"))
+    }
+
+    fn seal_incoming(&self, _volume: &str, _passport: &str) -> io::Result<()> {
+        Err(self.not_yet("receive"))
+    }
+
+    fn arrived(&self, _volume: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn accept(&self, _volume: &str) -> io::Result<()> {
+        Err(self.not_yet("take over"))
+    }
+
+    fn discard_incoming(&self, _volume: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn incoming(&self) -> io::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn received_bytes(&self, _volume: &str) -> io::Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn logical_volume(name: &str, tags: &[&str]) -> LogicalVolume {
+        LogicalVolume {
+            name: name.into(),
+            size_bytes: 10 << 30,
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            attr: "Vwi-a-tz--".into(),
+            pool: "pool".into(),
+            data_percent: Some(0.0),
+            active: true,
+            device: Some((252, 4)),
+            zero: true,
+            discards: "passdown".into(),
+            path: PathBuf::from(format!("/dev/mapper/{}", device_name("lpcsi", name))),
+        }
+    }
+
+    fn passport() -> api::Passport {
+        let spec = serde_json::json!({
+            "pool": "fast", "sizeBytes": 10u64 << 30, "node": "a", "dirMode": "0750", "mobility": "Pinned",
+            "accessMode": "ReadWriteOncePod", "deleteGraceSeconds": 3600, "storageClass": "local.fast",
+            "claim": {"namespace": "prod", "name": "data-db-0"}, "fsType": "xfs",
+            "mountOptions": ["noatime", "context=\"system_u:object_r:x:s0:c1,c2\""],
+        });
+        api::Passport { name: "pvc-1".into(), spec: serde_json::from_value(spec).unwrap(), moves: 3 }
+    }
+
+    #[test]
+    fn device_of_a_volume_is_named_with_its_hyphens_doubled() {
+        assert_eq!(device_name("lpcsi-node-1", "vol.pvc-0a1b"), "lpcsi--node--1-vol.pvc--0a1b");
+    }
+
+    #[test]
+    fn name_of_a_volume_has_to_fit_the_longest_name_made_of_it() {
+        let provisioned = "pvc-0a1b2c3d-1111-2222-3333-444455556666";
+        // What LVM 2.03.32 took and refused for `trash.<pv>.<expiry>`: a group of 63 characters
+        // with one hyphen, and one of 64.
+        let group = |length: usize| format!("lpcsi-{}", "x".repeat(length - 6));
+        assert!(valid_name(&group(63), provisioned));
+        assert!(!valid_name(&group(64), provisioned));
+        assert!(valid_name("lpcsi", "pv-1"));
+        for refused in ["", ".", "..", "-pv", "pv 1", "pv/1", "pv_tdata", "a_mimage_0", "пв"] {
+            assert!(!valid_name("lpcsi", refused), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn passport_is_kept_in_tags_and_read_back() {
+        let passport = passport();
+        let tags = passport_tags(&passport);
+        // What LVM takes in a tag.
+        let taken = |c: char| c.is_ascii_alphanumeric() || "_+.-/=!:#&".contains(c);
+        for tag in &tags {
+            assert!(tag.chars().all(taken) && tag.len() <= TAG, "{tag}");
+        }
+        assert!(tags.contains(&"claim=prod/data-db-0".to_string()), "{tags:?}");
+        assert_eq!(tags.last().map(String::as_str), Some("size=10737418240"), "the size is written last");
+
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let read = read_passport("fast", "pvc-1", &logical_volume("vol.pvc-1", &tags)).unwrap();
+        // The node is the one the volume is found on.
+        let expected = api::LocalPathVolumeSpec { node: String::new(), ..passport.spec.clone() };
+        assert_eq!(read, api::Passport { name: "pvc-1".into(), spec: expected, moves: 3 });
+    }
+
+    #[test]
+    fn passport_of_a_volume_without_claim_class_and_options_is_read_back_too() {
+        let spec = serde_json::json!({"pool": "fast", "sizeBytes": 4096, "node": "", "dirMode": "0770"});
+        let passport = api::Passport { name: "pv-1".into(), spec: serde_json::from_value(spec).unwrap(), moves: 0 };
+        let tags = passport_tags(&passport);
+        assert!(tags.contains(&"fs=ext4".to_string()), "the default filesystem is recorded: {tags:?}");
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let read = read_passport("fast", "pv-1", &logical_volume("vol.pv-1", &tags)).unwrap();
+        let expected = api::LocalPathVolumeSpec { fs_type: Some("ext4".into()), ..passport.spec };
+        assert_eq!(read.spec, expected);
+    }
+
+    #[test]
+    fn tags_that_are_no_passport_are_not_taken_for_one() {
+        let read = |tags: &[&str]| read_passport("fast", "pv-1", &logical_volume("vol.pv-1", tags));
+        let whole = ["mobility=Pinned", "access=ReadWriteOnce", "mode=0770", "grace=0", "fs=ext4", "moves=0", "size=1"];
+        assert!(read(&whole).is_some());
+        // A logical volume somebody made by hand, and tags that were changed by hand.
+        assert_eq!(read(&[]), None);
+        for missing in 0..whole.len() {
+            let mut tags = whole.to_vec();
+            tags.remove(missing);
+            assert_eq!(read(&tags), None, "without {}", whole[missing]);
+        }
+        let with = |extra: &'static str| [whole.as_slice(), &[extra]].concat();
+        assert_eq!(read(&with("block")), None, "a filesystem and a block device at once");
+        assert_eq!(read(&with("options=not-base64")), None);
+        assert_eq!(read(&with("claim=no-namespace")), None);
+        let odd = whole.map(|tag| if tag == "mobility=Pinned" { "mobility=Wandering" } else { tag });
+        assert_eq!(read(&odd), None);
+    }
+
+    #[test]
+    fn tags_are_changed_only_where_the_passport_differs() {
+        let has: Vec<String> = ["mode=0770", "moves=1", "size=1", "used=4096", "by-hand"].map(String::from).to_vec();
+        let wanted: Vec<String> = ["mode=0770", "moves=2", "size=1", "fs=ext4"].map(String::from).to_vec();
+        let (add, remove) = tag_changes(&has, &wanted);
+        assert_eq!(add, ["moves=2", "fs=ext4"]);
+        assert_eq!(remove, ["moves=1"], "what is not of a passport stays");
+        assert_eq!(tag_changes(&wanted, &wanted), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn filesystem_is_mounted_with_discard_whatever_is_asked() {
+        let asked =
+            |options: &[&str]| mount_options(&options.iter().map(|option| option.to_string()).collect::<Vec<_>>());
+        assert_eq!(asked(&[]).unwrap().data, "discard");
+        assert_eq!(asked(&["noatime", "commit=30"]).unwrap().data, "discard,commit=30");
+        assert_eq!(asked(&["commit=30,discard"]).unwrap().data, "commit=30,discard");
+        assert_eq!(asked(&["nodiscard"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(asked(&["noatime,nodiscard"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn volume_is_held_by_one_at_a_time() {
+        let first = hold("lpcsi", "pv-held");
+        let other = hold("lpcsi", "pv-other");
+        let waiting = std::thread::spawn(|| drop(hold("lpcsi", "pv-held")));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!waiting.is_finished(), "the second waits for the first");
+        drop(first);
+        waiting.join().unwrap();
+        drop(other);
+    }
+}

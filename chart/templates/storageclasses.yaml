@@ -26,4 +26,10 @@ parameters:
   {{- with .deleteGracePeriod }}
   deleteGracePeriod: {{ . | quote }}
   {{- end }}
+  {{- with .fsType }}
+  csi.storage.k8s.io/fstype: {{ . | quote }}
+  {{- end }}
+{{- with .mountOptions }}
+mountOptions: {{- toYaml . | nindent 2 }}
+{{- end }}
 {{- end }}

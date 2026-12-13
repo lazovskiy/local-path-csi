@@ -42,6 +42,9 @@ jobs:
           set -- --set 'pools[0].name=default' --set 'pools[0].path=/mnt/local-path-csi'
           helm lint chart "$@"
           helm template local-path-csi chart --namespace local-path-csi "$@" >/dev/null
+          # A pool that is a thin pool of LVM has no path.
+          helm template local-path-csi chart --namespace local-path-csi --set 'pools[0].name=thin' \
+            --set 'pools[0].backend=thinLvm' --set 'pools[0].volumeGroup=vg-{node}' --set 'pools[0].thinPool=pool' >/dev/null
           # With namespaceOverride nothing stays in the namespace of the release.
           helm template local-path-csi chart --namespace release --set namespaceOverride=other "$@" >"$RUNNER_TEMP/rendered.yaml"
           if grep -nw release "$RUNNER_TEMP/rendered.yaml"; then exit 1; fi
@@ -69,3 +72,5 @@ jobs:
         run: cargo test --locked
       - name: quota on XFS
         run: e2e/xfs-quota.sh
+      - name: thin pool of LVM
+        run: e2e/thin-lvm.sh

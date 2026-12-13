@@ -56,6 +56,8 @@ socket2 = { version = "0.6", features = ["all"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 http = "1"
+# The mount options of a volume as a tag of its logical volume.
+base64 = "0.22"
 
 [features]
 # Debug builds only (docs/development.md): the figures of jemalloc on /metrics and the heap profile

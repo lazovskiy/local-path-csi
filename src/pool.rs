@@ -121,6 +121,19 @@ pub fn binds_of(mountinfo: &str, directory: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Where the block device with these numbers is mounted: every mount point that shows its
+/// filesystem, or a part of it. The device is told by its numbers and not by its name: the name
+/// in `mountinfo` is the one the device had when it was mounted.
+pub fn mounts_of_device(mountinfo: &str, (major, minor): (u32, u32)) -> Vec<PathBuf> {
+    let numbers = format!("{major}:{minor}");
+    let mount_point = |line: &str| {
+        let mut fields = line.split_once(" - ")?.0.split(' ');
+        (fields.nth(2)? == numbers).then_some(())?;
+        Some(PathBuf::from(unescape(fields.nth(1)?)))
+    };
+    mountinfo.lines().filter_map(mount_point).collect()
+}
+
 /// Decides whether the pool at `path` may hold volumes.
 pub fn check(mountinfo: &str, path: &Path, requirements: Requirements) -> Result<Option<Mount>, Unusable> {
     let mount = find_mount(mountinfo, path);
@@ -174,6 +187,25 @@ mod tests {
 906 905 253:7 / /mnt/stacked rw - xfs /dev/new rw,prjquota";
 
     const ALL: Requirements = Requirements { mountpoint: true, quota: true };
+
+    #[test]
+    fn device_is_found_where_it_is_mounted_by_its_numbers() {
+        // The logical volume was renamed after it was mounted: the name is the old one.
+        let mountinfo = "\
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/mapper/main-root rw
+950 22 252:4 / /pods/uid-1/mount rw,relatime shared:7 - ext4 /dev/mapper/vg-new.pv--1 rw,discard
+951 22 252:4 / /pods/uid\\0402/mount ro,relatime shared:7 - ext4 /dev/mapper/vg-new.pv--1 rw,discard
+952 22 252:4 /sub /pods/uid-3/mount rw,relatime - ext4 /dev/mapper/vg-new.pv--1 rw,discard
+953 22 252:5 / /pods/uid-4/mount rw,relatime - xfs /dev/mapper/vg-vol.pv--2 rw,discard
+954 22 252:40 / /pods/uid-5/mount rw,relatime - xfs /dev/mapper/vg-vol.pv--3 rw,discard";
+        let at = |device| mounts_of_device(mountinfo, device);
+        let paths = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(at((252, 4)), paths(&["/pods/uid-1/mount", "/pods/uid 2/mount", "/pods/uid-3/mount"]));
+        assert_eq!(at((252, 5)), paths(&["/pods/uid-4/mount"]));
+        // Numbers are compared whole: 252:4 is not the start of 252:40.
+        assert_eq!(at((252, 40)), paths(&["/pods/uid-5/mount"]));
+        assert_eq!(at((252, 6)), paths(&[]));
+    }
 
     #[test]
     fn pool_on_its_own_filesystem_with_project_quota_is_usable() {

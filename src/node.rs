@@ -60,7 +60,8 @@ fn internal(what: &str, path: &str, error: std::io::Error) -> Status {
 /// What it takes for `target` to show a volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Publish {
-    /// Nothing is mounted there.
+    /// Nothing is mounted there: the volume is to be mounted, as a bind mount of its directory
+    /// or as a mount of its device.
     Bind,
     /// The volume is mounted there as asked.
     Nothing,
@@ -73,20 +74,34 @@ enum Publish {
 #[error("{} is mounted and does not show {}", .target.display(), .volume.display())]
 struct Occupied {
     target: PathBuf,
-    /// The directory of the volume.
+    /// The directory of the volume, or its device.
     volume: PathBuf,
 }
 
-/// Decides what to do about `target`, where the directory `source` of a volume has to appear.
-/// The kubelet repeats its call after a restart of the agent, and a mount made by an earlier
-/// call is still there; but a path that is mounted is not yet a path that shows the volume, the
-/// way it was asked for. `Err` when something else is mounted there: that is not touched.
-fn publish_plan(mountinfo: &str, source: &Path, target: &Path, read_only: bool) -> Result<Publish, Occupied> {
+/// Decides what to do about `target`, where the volume that a pod is given as `source` has to
+/// appear; `shown_at` is where the volume is mounted now. The kubelet repeats its call after a
+/// restart of the agent, and a mount made by an earlier call is still there; but a path that is
+/// mounted is not yet a path that shows the volume, the way it was asked for. `Err` when
+/// something else is mounted there: that is not touched.
+fn plan_for(
+    mountinfo: &str,
+    shown_at: &[PathBuf],
+    source: &Path,
+    target: &Path,
+    read_only: bool,
+) -> Result<Publish, Occupied> {
     let Some(mount) = pool::find_mount(mountinfo, target) else { return Ok(Publish::Bind) };
-    if !pool::binds_of(mountinfo, source).iter().any(|at| at == target) {
+    if !shown_at.iter().any(|at| at == target) {
         return Err(Occupied { target: target.to_path_buf(), volume: source.to_path_buf() });
     }
     Ok(if mount.read_only == read_only { Publish::Nothing } else { Publish::SetReadOnly(read_only) })
+}
+
+/// [`plan_for`] a volume that is the directory `source`: it is mounted where its directory is
+/// bound, which is what a pool of directories answers for its volumes.
+#[cfg(test)]
+fn publish_plan(mountinfo: &str, source: &Path, target: &Path, read_only: bool) -> Result<Publish, Occupied> {
+    plan_for(mountinfo, &pool::binds_of(mountinfo, source), source, target, read_only)
 }
 
 /// Whether `path` shows volume `volume` of this node: the volume of one of the pools is mounted
@@ -129,24 +144,36 @@ fn publish(
     request: &csi::NodePublishVolumeRequest,
 ) -> Result<(), Status> {
     let volume = &request.volume_id;
-    let pool = pools.get(pool_name).filter(|pool| pool.valid_name(volume));
-    let source = pool.map(|pool| pool.source(volume)).transpose().map_err(|e| internal("look for", volume, e))?;
-    let source = source.flatten().ok_or_else(|| {
-        Status::not_found(format!("volume {volume} has no directory in pool {pool_name:?} on node {node_name}"))
-    })?;
+    let absent =
+        || Status::not_found(format!("volume {volume} has no directory in pool {pool_name:?} on node {node_name}"));
+    let pool = pools.get(pool_name).filter(|pool| pool.valid_name(volume)).ok_or_else(absent)?;
+    let source = pool.source(volume).map_err(|e| internal("look for", volume, e))?.ok_or_else(absent)?;
+    // What the PersistentVolume asks of the mount. A pool of directories mounts nothing of its
+    // own, and does not look at it.
+    let options: &[String] = match request.volume_capability.as_ref().and_then(|c| c.access_type.as_ref()) {
+        Some(csi::volume_capability::AccessType::Mount(mount)) => &mount.mount_flags,
+        _ => &[],
+    };
+    let read_only = pool.read_only(request.readonly, options);
     let target = Path::new(&request.target_path);
     std::fs::create_dir_all(target).map_err(|e| internal("create", &request.target_path, e))?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| internal("read", "mountinfo", e))?;
-    let plan = publish_plan(&mountinfo, &source, target, request.readonly)
+    let plan = plan_for(&mountinfo, &pool.mounted_at(&mountinfo, volume), &source, target, read_only)
         .map_err(|occupied| Status::failed_precondition(occupied.to_string()))?;
+    let refused = |what: &str, error: std::io::Error| match error.kind() {
+        ErrorKind::InvalidInput => Status::invalid_argument(error.to_string()),
+        _ => internal(what, &request.target_path, error),
+    };
     match plan {
         Publish::Nothing => {}
         Publish::Bind => {
-            mount::bind(&source, target, request.readonly).map_err(|e| internal("mount", &request.target_path, e))?;
+            let access = backend::Access { read_only, options };
+            pool.mount(volume, &source, target, &access).map_err(|e| refused("mount", e))?;
             tracing::info!(volume = %request.volume_id, target = %request.target_path, "published");
         }
         Publish::SetReadOnly(read_only) => {
-            mount::set_read_only(target, read_only).map_err(|e| internal("remount", &request.target_path, e))?;
+            let access = backend::Access { read_only, options };
+            pool.remount(target, &access).map_err(|e| refused("remount", e))?;
             tracing::info!(volume = %request.volume_id, target = %request.target_path, read_only, "the mount is brought in line with the request");
         }
     }
@@ -293,7 +320,12 @@ mod tests {
     use crate::csi::volume_capability;
 
     fn service() -> NodeService {
-        let config = config::Config { pools: Vec::new(), project_id_base: 1000, transfer: Default::default() };
+        let config = config::Config {
+            pools: Vec::new(),
+            project_id_base: 1000,
+            transfer: Default::default(),
+            thin_pools: Vec::new(),
+        };
         NodeService::new("a".into(), Arc::new(config))
     }
 
@@ -322,6 +354,27 @@ mod tests {
             let refusal = plan(target, false).unwrap_err().to_string();
             assert!(refusal.contains("does not show /mnt/pool/volumes/pv-1/data"), "{refusal}");
         }
+    }
+
+    #[test]
+    fn path_that_shows_a_device_is_checked_as_one_that_shows_a_directory() {
+        // A volume that is a device is mounted with its filesystem at every path, and where it
+        // is shown is told by the numbers of the device.
+        let mountinfo = "\
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/mapper/main-root rw
+950 22 252:4 / /pods/uid-1/mount rw,relatime - ext4 /dev/mapper/vg-vol.pv--1 rw,discard
+951 22 252:4 / /pods/uid-2/mount ro,relatime - ext4 /dev/mapper/vg-vol.pv--1 rw,discard
+952 22 252:5 / /pods/uid-3/mount rw,relatime - ext4 /dev/mapper/vg-vol.pv--2 rw,discard";
+        let source = Path::new("/dev/mapper/vg-vol.pv--1");
+        let shown_at = pool::mounts_of_device(mountinfo, (252, 4));
+        let plan = |target: &str, read_only| plan_for(mountinfo, &shown_at, source, Path::new(target), read_only);
+        assert_eq!(plan("/pods/uid-9/mount", true), Ok(Publish::Bind));
+        assert_eq!(plan("/pods/uid-1/mount", false), Ok(Publish::Nothing));
+        assert_eq!(plan("/pods/uid-2/mount", true), Ok(Publish::Nothing));
+        assert_eq!(plan("/pods/uid-1/mount", true), Ok(Publish::SetReadOnly(true)));
+        // The device of another volume is there.
+        let refusal = plan("/pods/uid-3/mount", false).unwrap_err().to_string();
+        assert!(refusal.contains("does not show /dev/mapper/vg-vol.pv--1"), "{refusal}");
     }
 
     /// A path nothing is at, different for every test.
@@ -370,6 +423,7 @@ mod tests {
             pools: vec![pool("default", "/mnt/pool"), pool("fast", "/mnt/fast")],
             project_id_base: 1000,
             transfer: Default::default(),
+            thin_pools: Vec::new(),
         };
         let mountinfo = "\
 22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/mapper/main-root rw
