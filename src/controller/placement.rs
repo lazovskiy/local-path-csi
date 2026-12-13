@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use tonic::Status;
 
 use super::{ControllerService, capacity};
-use crate::store::{ClusterNode, StuckPod};
+use crate::store::{Claimant, ClusterNode};
 use crate::{api, events, store};
 
 /// How often the labels are looked at when nothing is seen to change: an agent that falls
@@ -63,7 +63,8 @@ pub struct Picture {
     pub nodes: Vec<ClusterNode>,
     /// The attachments the cluster wants, as `(volume, node)`.
     pub attachments: Vec<(String, String)>,
-    pub stuck: Vec<StuckPod>,
+    /// The pods that mount the volumes and have not finished, in the order of their names.
+    pub pods: Vec<Claimant>,
     pub unix_now: u64,
     pub agent_timeout_seconds: u64,
 }
@@ -73,7 +74,7 @@ pub struct Picture {
 pub enum Cause {
     /// The node is closed for scheduling.
     Closed,
-    /// A pod of this name cannot be scheduled to the node.
+    /// A pod of this name mounts the volume, and the scheduler finds no node for it.
     Stuck(String),
 }
 
@@ -89,16 +90,6 @@ pub struct Wanted {
 
 fn name_of(volume: &api::LocalPathVolume) -> &str {
     volume.metadata.name.as_deref().unwrap_or_default()
-}
-
-/// The name of a pod without its last `segments`, each after a `-`: what the pods of one
-/// ReplicaSet have in common, and without one more, the pods of one Deployment.
-fn stem(pod: &str, segments: usize) -> Option<&str> {
-    let mut stem = pod;
-    for _ in 0..segments {
-        stem = stem.rsplit_once('-')?.0;
-    }
-    Some(stem).filter(|stem| !stem.is_empty())
 }
 
 impl Picture {
@@ -130,6 +121,12 @@ impl Picture {
         })
     }
 
+    /// Whether a migration has work with the volume, done or not: where the pods of the volume
+    /// are is then its business, and a pod on the wrong node is one it evicts.
+    fn in_a_migration(&self, volume: &api::LocalPathVolume) -> bool {
+        self.operations.iter().any(|op| op.spec.volume == name_of(volume) && op.of_a_migration())
+    }
+
     /// Whether the volume may go to another node after a pod: it follows its pods, is in place
     /// and is not on its way already, and the agent of its node is there to send it.
     fn movable(&self, volume: &api::LocalPathVolume) -> bool {
@@ -142,44 +139,26 @@ impl Picture {
             && self.reporting(volume.data_node())
     }
 
-    /// The volumes a pod that cannot be scheduled may be waiting for. The pod is not read: it
-    /// is told by its name and the pods the volumes of its namespace were mounted for. The
-    /// closest likeness any volume shows decides: the same pod, then a pod of the same
-    /// ReplicaSet, then one of the same Deployment; with none at all, every volume of the
-    /// namespace may be the one.
-    fn waited_for(&self, pod: &StuckPod) -> Vec<&api::LocalPathVolume> {
-        let there = |volume: &&api::LocalPathVolume| {
-            volume.spec.claim.as_ref().is_some_and(|claim| claim.namespace == pod.namespace)
-        };
-        let there: Vec<&api::LocalPathVolume> = self.volumes.iter().filter(there).collect();
-        let alike = |segments: usize| {
-            let stuck = stem(&pod.name, segments);
-            let alike = move |volume: &&&api::LocalPathVolume| {
-                stuck.is_some() && volume.last_pods().iter().any(|known| stem(&known.name, segments) == stuck)
-            };
-            there.iter().filter(alike).copied().collect::<Vec<_>>()
-        };
-        (0..=2).map(alike).find(|volumes| !volumes.is_empty()).unwrap_or(there)
+    /// The pods that mount the volume.
+    fn pods_of<'a>(&'a self, volume: &'a api::LocalPathVolume) -> impl Iterator<Item = &'a Claimant> {
+        self.pods.iter().filter(|pod| pod.volumes.iter().any(|mounted| mounted == name_of(volume)))
     }
 
     /// The volumes let go of the node with their data, and why.
     fn released(&self) -> BTreeMap<String, Cause> {
         let mut released = BTreeMap::new();
         let closed = |node: &str| self.nodes.iter().any(|seen| seen.name == node && seen.closed);
-        for volume in self.volumes.iter().filter(|volume| self.movable(volume) && closed(volume.data_node())) {
-            released.insert(name_of(volume).to_string(), Cause::Closed);
-        }
-        // A pod that has had a volume mounted was scheduled since the event was written: the
-        // event is kept for an hour after that.
-        let started = |pod: &&StuckPod| {
-            self.volumes.iter().any(|volume| volume.last_pods().iter().any(|known| known.uid == pod.uid))
-        };
-        for pod in self.stuck.iter().filter(|pod| !started(pod)) {
-            for volume in self.waited_for(pod) {
-                if self.movable(volume) && !self.attached(volume) {
-                    released.entry(name_of(volume).to_string()).or_insert_with(|| Cause::Stuck(pod.name.clone()));
-                }
-            }
+        for volume in self.volumes.iter().filter(|volume| self.movable(volume)) {
+            // A volume in use stays for the pod that has it, whoever else waits.
+            let waiting = || self.pods_of(volume).find(|pod| pod.unschedulable).filter(|_| !self.attached(volume));
+            let cause = if closed(volume.data_node()) {
+                Cause::Closed
+            } else if let Some(pod) = waiting() {
+                Cause::Stuck(pod.name.clone())
+            } else {
+                continue;
+            };
+            released.insert(name_of(volume).to_string(), cause);
         }
         released
     }
@@ -188,10 +167,10 @@ impl Picture {
     /// room for, and the volumes of one pod are promised the same nodes: a pod is never sent
     /// where one of its volumes would not fit.
     fn promised(&self, released: &BTreeMap<String, Cause>) -> BTreeMap<String, BTreeSet<String>> {
-        // The volumes of one pod on one node go together; a volume no pod is known of, alone.
+        // The volumes of one pod on one node go together; a volume no pod mounts, alone.
         let mut groups: BTreeMap<(String, String), Vec<&api::LocalPathVolume>> = BTreeMap::new();
         for volume in self.volumes.iter().filter(|volume| released.contains_key(name_of(volume))) {
-            let pod = volume.last_pods().first().map(|pod| format!("pod {}", pod.uid));
+            let pod = self.pods_of(volume).next().map(|pod| format!("pod {}/{}", pod.namespace, pod.name));
             let key = pod.unwrap_or_else(|| format!("volume {}", name_of(volume)));
             groups.entry((volume.data_node().to_string(), key)).or_default().push(volume);
         }
@@ -246,10 +225,10 @@ impl Picture {
 /// Where the labels of the volumes have to be.
 ///
 /// The label of a volume is on the node with its data. A volume on its way has it on the node it
-/// is sent to as well, and one that follows its pods on the node the cluster wants it attached
-/// to: the pod that asked is there. A volume that follows its pods and is let go - its node is
-/// closed for scheduling, or a pod waits that cannot be scheduled there - has it on the nodes
-/// with room for it besides. A volume a migration is taking to its target has it on the target
+/// is sent to as well, and one that follows its pods on the nodes its pods are bound to and the
+/// cluster wants it attached to. A volume that follows its pods and is let go - its node is
+/// closed for scheduling, or the scheduler finds no node for a pod that mounts it - has it on
+/// the nodes with room for it besides. A volume a migration is taking to its target has it on the target
 /// alone: a pod created from then on goes there and waits for the volume.
 pub fn wanted(picture: &Picture) -> Wanted {
     let released = picture.released();
@@ -270,6 +249,11 @@ pub fn wanted(picture: &Picture) -> Wanted {
             // for the pods that run when it is restarted.
             on.extend(volume.status.as_ref().and_then(|status| status.attached_node.clone()));
             if volume.spec.mobility == api::Mobility::Floating {
+                // A pod that got its node while the volume was let go is there before the
+                // cluster asks for the volume: the label stays under it meanwhile.
+                if !picture.in_a_migration(volume) {
+                    on.extend(picture.pods_of(volume).filter_map(|pod| pod.node.clone()));
+                }
                 let asked = picture.attachments.iter().filter(|(attached, _)| attached == name);
                 on.extend(asked.map(|(_, node)| node.clone()));
             }
@@ -318,7 +302,7 @@ impl<S: store::Store> ControllerService<S> {
             operations: self.store.operations().await?,
             agents: self.store.nodes().await?,
             attachments: self.store.attachments().await?,
-            stuck: self.store.stuck_pods().await?,
+            pods: self.store.claimants().await?,
             unix_now: crate::unix_now(),
             agent_timeout_seconds: self.agent_timeout.as_secs(),
         })
@@ -464,13 +448,6 @@ mod tests {
         volume(name, node, api::Mobility::Pinned, GIB)
     }
 
-    /// The volume as it is once it was mounted for these pods, the latest first, as `(name, uid)`.
-    fn used_by(mut volume: api::LocalPathVolume, pods: &[(&str, &str)]) -> api::LocalPathVolume {
-        let pods = pods.iter().map(|(name, uid)| api::PodRef { name: name.to_string(), uid: uid.to_string() });
-        volume.status.as_mut().unwrap().last_pods = pods.collect();
-        volume
-    }
-
     fn attached(mut volume: api::LocalPathVolume, node: &str) -> api::LocalPathVolume {
         volume.status.as_mut().unwrap().attached_node = Some(node.to_string());
         volume
@@ -508,8 +485,20 @@ mod tests {
         ClusterNode { name: name.to_string(), ..Default::default() }
     }
 
-    fn stuck(name: &str, uid: &str) -> StuckPod {
-        StuckPod { namespace: "shop".into(), name: name.into(), uid: uid.into() }
+    /// A pod of namespace shop that mounts these volumes, bound to `node`.
+    fn pod(name: &str, node: &str, volumes: &[&str]) -> Claimant {
+        Claimant {
+            namespace: "shop".into(),
+            name: name.into(),
+            node: Some(node.into()),
+            unschedulable: false,
+            volumes: volumes.iter().map(|volume| volume.to_string()).collect(),
+        }
+    }
+
+    /// A pod of namespace shop that mounts these volumes, and that the scheduler finds no node for.
+    fn waiting(name: &str, volumes: &[&str]) -> Claimant {
+        Claimant { node: None, unschedulable: true, ..pod(name, "", volumes) }
     }
 
     /// An operation of a migration that copies the volume to `node`.
@@ -659,105 +648,85 @@ mod tests {
 
     #[test]
     fn volume_of_a_pod_that_cannot_be_scheduled_is_let_go() {
-        let mut picture = cluster(vec![
-            used_by(floating("pvc-db", "a"), &[("db-0", "uid-old")]),
-            used_by(floating("pvc-web", "a"), &[("web-7d9c8-p9zzm", "uid-web")]),
-        ]);
-        picture.stuck = vec![stuck("db-0", "uid-new")];
-        assert_eq!(on(&picture, "pvc-db"), ["a", "b", "c"], "the volume the pod of this name had");
+        let mut picture = cluster(vec![floating("pvc-db", "a"), floating("pvc-web", "a")]);
+        picture.pods = vec![waiting("db-0", &["pvc-db"])];
+        assert_eq!(on(&picture, "pvc-db"), ["a", "b", "c"], "the volume the pod mounts");
         assert_eq!(on(&picture, "pvc-web"), ["a"], "not the other one of the namespace");
         let released = wanted(&picture).released;
         assert_eq!(released, BTreeMap::from([("pvc-db".to_string(), Cause::Stuck("db-0".into()))]));
     }
 
     #[test]
-    fn pod_is_told_by_its_replica_set_then_by_its_deployment() {
-        let volumes = || {
-            vec![
-                used_by(floating("pvc-web", "a"), &[("web-7d9c8-p9zzm", "uid-web")]),
-                used_by(floating("pvc-db", "a"), &[("db-0", "uid-db")]),
-            ]
-        };
-        let mut picture = cluster(volumes());
-        picture.stuck = vec![stuck("web-7d9c8-x2k4q", "uid-new")];
-        assert_eq!(on(&picture, "pvc-web"), ["a", "b", "c"], "a pod of the same ReplicaSet had it");
+    fn pod_the_scheduler_has_not_refused_lets_nothing_go() {
+        let mut picture = cluster(vec![floating("pvc-db", "a")]);
+        // Created a moment ago, or held back by a scheduling gate.
+        picture.pods = vec![Claimant { unschedulable: false, ..waiting("db-0", &["pvc-db"]) }];
         assert_eq!(on(&picture, "pvc-db"), ["a"]);
+        assert!(wanted(&picture).released.is_empty());
 
-        let mut picture = cluster(volumes());
-        picture.stuck = vec![stuck("web-5f6b7-k1m2n", "uid-new")];
-        assert_eq!(on(&picture, "pvc-web"), ["a", "b", "c"], "a pod of the same Deployment had it");
-        assert_eq!(on(&picture, "pvc-db"), ["a"]);
-    }
-
-    #[test]
-    fn closest_likeness_decides_which_volume_a_pod_waits_for() {
-        // db-1 is a pod of the same StatefulSet as db-0, and db-0 itself had a volume.
-        let mut picture = cluster(vec![
-            used_by(floating("pvc-db-0", "a"), &[("db-0", "uid-0")]),
-            used_by(floating("pvc-db-1", "a"), &[("db-1", "uid-1")]),
-        ]);
-        picture.stuck = vec![stuck("db-0", "uid-new")];
-        assert_eq!(on(&picture, "pvc-db-0"), ["a", "b", "c"]);
-        assert_eq!(on(&picture, "pvc-db-1"), ["a"]);
-    }
-
-    #[test]
-    fn pod_nobody_knows_lets_every_idle_volume_of_its_namespace_go() {
-        let mut elsewhere = floating("pvc-other", "a");
-        elsewhere.spec.claim.as_mut().unwrap().namespace = "office".into();
-        let mut picture = cluster(vec![
-            used_by(floating("pvc-web", "a"), &[("web-7d9c8-p9zzm", "uid-web")]),
-            floating("pvc-idle", "c"),
-            attached(floating("pvc-used", "a"), "a"),
-            pinned("pvc-pinned", "a"),
-            elsewhere,
-        ]);
-        picture.stuck = vec![stuck("report-28391-abcde", "uid-new")];
-        assert_eq!(on(&picture, "pvc-web"), ["a", "b", "c"]);
-        assert_eq!(on(&picture, "pvc-idle"), ["a", "b", "c"]);
-        assert_eq!(on(&picture, "pvc-used"), ["a"], "a pod has it mounted");
-        assert_eq!(on(&picture, "pvc-pinned"), ["a"]);
-        assert_eq!(on(&picture, "pvc-other"), ["a"], "a volume of another namespace");
+        picture.pods = vec![pod("db-0", "a", &["pvc-db"])];
+        assert_eq!(on(&picture, "pvc-db"), ["a"], "the pod runs where the data is");
+        assert!(wanted(&picture).released.is_empty());
     }
 
     #[test]
     fn pod_that_waits_for_a_pinned_volume_lets_no_other_volume_go() {
-        let mut picture =
-            cluster(vec![used_by(pinned("pvc-db", "a"), &[("db-0", "uid-old")]), floating("pvc-idle", "a")]);
-        picture.stuck = vec![stuck("db-0", "uid-new")];
+        let mut picture = cluster(vec![pinned("pvc-db", "a"), floating("pvc-idle", "a")]);
+        picture.pods = vec![waiting("db-0", &["pvc-db"])];
         assert_eq!(on(&picture, "pvc-db"), ["a"]);
-        assert_eq!(on(&picture, "pvc-idle"), ["a"], "the pod is known, and its volume is another one");
+        assert_eq!(on(&picture, "pvc-idle"), ["a"], "the pod does not mount it");
+        assert!(wanted(&picture).released.is_empty());
     }
 
     #[test]
     fn volume_in_use_is_not_let_go_after_a_pod() {
-        let mut picture = cluster(vec![attached(used_by(floating("pvc-db", "a"), &[("db-0", "uid-old")]), "a")]);
-        picture.stuck = vec![stuck("db-0", "uid-new")];
+        let mut picture = cluster(vec![attached(floating("pvc-db", "a"), "a")]);
+        picture.pods = vec![pod("db-0", "a", &["pvc-db"]), waiting("db-1", &["pvc-db"])];
         assert_eq!(on(&picture, "pvc-db"), ["a"], "recorded as attached");
 
-        let mut picture = cluster(vec![used_by(floating("pvc-db", "a"), &[("db-0", "uid-old")])]);
-        picture.stuck = vec![stuck("db-0", "uid-new")];
+        let mut picture = cluster(vec![floating("pvc-db", "a")]);
+        picture.pods = vec![waiting("db-1", &["pvc-db"])];
         picture.attachments = vec![("pvc-db".into(), "a".into())];
         assert_eq!(on(&picture, "pvc-db"), ["a"], "the cluster wants it attached");
     }
 
     #[test]
-    fn event_of_a_pod_that_has_started_since_lets_nothing_go() {
-        // The pod could not be scheduled, the volume moved to b after it, the pod runs: its event
-        // is kept for an hour more.
-        let mut picture = cluster(vec![used_by(floating("pvc-db", "b"), &[("db-0", "uid-7c1e")])]);
-        picture.stuck = vec![stuck("db-0", "uid-7c1e")];
-        assert_eq!(on(&picture, "pvc-db"), ["b"]);
-        assert!(wanted(&picture).released.is_empty());
+    fn label_stays_under_a_pod_that_got_its_node_and_is_taken_off_the_others() {
+        // The pod could not be scheduled, the volume was let go, the scheduler bound the pod to
+        // b: the cluster has not asked for the volume there yet.
+        let mut picture = cluster(vec![floating("pvc-db", "a")]);
+        for node in &mut picture.nodes {
+            node.volumes.insert("pvc-db".into());
+        }
+        picture.pods = vec![pod("db-0", "b", &["pvc-db"])];
+        assert_eq!(on(&picture, "pvc-db"), ["a", "b"]);
+        assert!(wanted(&picture).released.is_empty(), "nobody waits any more");
+        let changes = changes(&wanted(&picture), &picture.nodes);
+        let taken = Change { add: vec![], remove: vec!["pvc-db".into()] };
+        assert_eq!(changes, BTreeMap::from([("c".to_string(), taken)]));
 
-        // The pod is created anew and cannot be scheduled either: that is another event.
-        picture.stuck.push(stuck("db-0", "uid-9f3b"));
-        assert_eq!(on(&picture, "pvc-db"), ["a", "b", "c"]);
+        // A pinned volume goes nowhere, wherever a pod that names its node is.
+        let mut picture = cluster(vec![pinned("pvc-p", "a")]);
+        picture.pods = vec![pod("stay", "b", &["pvc-p"])];
+        assert_eq!(on(&picture, "pvc-p"), ["a"]);
     }
 
     #[test]
-    fn volume_is_taken_back_when_the_event_of_its_pod_is_gone() {
-        let mut picture = cluster(vec![used_by(floating("pvc-db", "a"), &[("db-0", "uid-old")])]);
+    fn pod_on_the_target_of_a_migration_that_is_called_back_keeps_no_label_there() {
+        // The pod went to b after the label and waits for the volume, which does not come: the
+        // migration evicts it, and the pod created in its place has to go to a.
+        let mut picture = cluster(vec![floating("pvc-m", "a")]);
+        picture.operations = vec![
+            migration_operation("Copy", "pvc-m", "b", Some(api::TransferState::Copied)),
+            migration_operation("Cancel", "pvc-m", "b", Some(api::TransferState::Completed)),
+        ];
+        picture.pods = vec![pod("app-1", "b", &["pvc-m"])];
+        assert_eq!(on(&picture, "pvc-m"), ["a"]);
+    }
+
+    #[test]
+    fn volume_is_taken_back_when_the_pod_that_waited_is_gone() {
+        let mut picture = cluster(vec![floating("pvc-db", "a")]);
         for node in &mut picture.nodes {
             node.volumes.insert("pvc-db".into());
         }
@@ -768,10 +737,9 @@ mod tests {
 
     #[test]
     fn volumes_of_one_pod_are_let_go_to_the_nodes_that_take_them_all() {
-        let pod = [("db-0", "uid-db")];
-        let mut data = used_by(volume("pvc-data", "a", api::Mobility::Floating, 100 * GIB), &pod);
+        let mut data = volume("pvc-data", "a", api::Mobility::Floating, 100 * GIB);
         data.spec.pool = "hdd".into();
-        let mut wal = used_by(volume("pvc-wal", "a", api::Mobility::Floating, 10 * GIB), &pod);
+        let mut wal = volume("pvc-wal", "a", api::Mobility::Floating, 10 * GIB);
         wal.spec.pool = "ssd".into();
         let mut picture = cluster(vec![data, wal]);
         picture.agents = vec![
@@ -779,9 +747,25 @@ mod tests {
             agent("b", 1, &[("hdd", 500 * GIB), ("ssd", 50 * GIB)]),
             agent("c", 1, &[("hdd", 500 * GIB), ("ssd", 5 * GIB)]),
         ];
+        picture.pods = vec![pod("db-0", "a", &["pvc-data", "pvc-wal"])];
         close(&mut picture, "a");
         assert_eq!(on(&picture, "pvc-data"), ["a", "b"], "c has no room for the other volume of the pod");
         assert_eq!(on(&picture, "pvc-wal"), ["a", "b"]);
+
+        // The same for a pod the scheduler finds no node for.
+        let mut picture = Picture { nodes: ["a", "b", "c"].iter().map(|name| node(name)).collect(), ..picture };
+        picture.pods = vec![waiting("db-0", &["pvc-data", "pvc-wal"])];
+        assert_eq!(on(&picture, "pvc-data"), ["a", "b"]);
+        assert_eq!(on(&picture, "pvc-wal"), ["a", "b"]);
+    }
+
+    #[test]
+    fn volumes_of_one_pod_on_two_nodes_are_let_go_to_the_node_of_each_other() {
+        let mut picture = cluster(vec![floating("pvc-data", "a"), floating("pvc-wal", "b")]);
+        picture.nodes.pop();
+        picture.pods = vec![waiting("db-0", &["pvc-data", "pvc-wal"])];
+        assert_eq!(on(&picture, "pvc-data"), ["a", "b"]);
+        assert_eq!(on(&picture, "pvc-wal"), ["a", "b"], "the pod fits on either node now");
     }
 
     #[test]

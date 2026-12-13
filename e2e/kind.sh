@@ -180,7 +180,6 @@ PV="$(jp '{.spec.volumeName}' pvc data)"
 NODE="$(jp '{.spec.nodeName}' pod app)"
 check "PersistentVolume asks for a node with the label of the volume" asks_for_label "$PV"
 check "and the node of the volume is the one that carries it" is = "$NODE" labelled "$PV"
-check "the agent records the pod the volume is mounted for" eventually 30 is = "app/$(jp '{.metadata.uid}' pod app)" jp '{.status.lastPods[0].name}/{.status.lastPods[0].uid}' localpathvolume "$PV"
 check "LocalPathVolume is Ready on that node" test "$(jp '{.status.phase}/{.status.node}/{.status.attachedNode}' localpathvolume "$PV")" = "Ready/$NODE/$NODE"
 check "kubectl wait takes its condition for it" kubectl wait --for=condition=Ready "localpathvolume/$PV" --timeout=30s
 check "the condition names its reason, and the spec it is about" provisioned "$PV"

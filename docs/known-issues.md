@@ -31,13 +31,12 @@ A node carries a label for each volume whose pods may be scheduled to it. See
 node. With thousands, the Node objects grow large, and every change of a label wakes the pods
 that wait in the scheduler.
 
-## A `Floating` volume may stay on a node its pod cannot use
+## A `Floating` volume moves only to a node that has room for it now
 
-A `Floating` volume leaves its node when the node is cordoned. When a pod cannot be scheduled
-there for another reason, the controller goes by the event of the scheduler. See
+A `Floating` volume is let go of its node when the node is cordoned, or when a pod that mounts
+it cannot be scheduled there. It is offered the other nodes that have room for it. See
 [Where a pod is scheduled](floating-volumes.md#where-a-pod-is-scheduled).
 
-- If the event is lost, the pod waits. Cordon the node to move the volume.
 - The cluster autoscaler does not see that a new node would suit the pod: the node would get the
   label of the volume only after it joined.
 - A drain of a node whose `Floating` volumes do not all fit on the other nodes moves them a few at

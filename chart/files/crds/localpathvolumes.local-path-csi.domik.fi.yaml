@@ -207,26 +207,6 @@
                     ],
                     "x-kubernetes-list-type": "map"
                   },
-                  "lastPods": {
-                    "description": "The pods the volume was mounted for last, the latest first, a few of them. Written\nby the agent of the node that mounts the volume. The controller tells by it which volume\na pod that cannot be scheduled waits for, without reading pods.",
-                    "items": {
-                      "description": "A pod a volume was mounted for; its namespace is the one of the claim of the volume.",
-                      "properties": {
-                        "name": {
-                          "type": "string"
-                        },
-                        "uid": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "name",
-                        "uid"
-                      ],
-                      "type": "object"
-                    },
-                    "type": "array"
-                  },
                   "message": {
                     "description": "Why the volume is not ready.",
                     "nullable": true,

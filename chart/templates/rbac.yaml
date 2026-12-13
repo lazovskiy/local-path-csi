@@ -52,9 +52,8 @@ rules:
     resources: [nodes]
     verbs: [patch]
   # csi-provisioner, csi-attacher and csi-resizer: the rules of their upstream manifests. The
-  # controller itself watches the PersistentVolumes, the Nodes and, among the events, the ones
-  # the scheduler writes about pods it cannot place, and creates the PersistentVolume of a
-  # volume that was brought back from its directory.
+  # controller itself watches the PersistentVolumes, the Nodes and the Pods, and creates the
+  # PersistentVolume of a volume that was brought back from its directory.
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]
