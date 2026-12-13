@@ -470,6 +470,8 @@ mod tests {
             capacity_bytes: *bytes,
             allocatable_bytes: *bytes,
             available_bytes: *bytes,
+            backend: Default::default(),
+            message: None,
         };
         let mut agent = api::LocalPathNode::new(node, Default::default());
         agent.status = Some(api::LocalPathNodeStatus {

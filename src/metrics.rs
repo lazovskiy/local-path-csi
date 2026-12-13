@@ -124,6 +124,8 @@ fn state_name(state: api::PoolState) -> &'static str {
         api::PoolState::Missing => "Missing",
         api::PoolState::NotMountpoint => "NotMountpoint",
         api::PoolState::NoQuota => "NoQuota",
+        api::PoolState::Unusable => "Unusable",
+        api::PoolState::Unknown => "Unknown",
     }
 }
 
@@ -468,6 +470,8 @@ mod tests {
             capacity_bytes: 100 * GIB,
             allocatable_bytes: 150 * GIB,
             available_bytes: 60 * GIB,
+            backend: Default::default(),
+            message: None,
         }
     }
 
@@ -610,6 +614,9 @@ mod tests {
             access_mode: Default::default(),
             storage_class: None,
             claim: Some(api::Claim { namespace: "infra".into(), name: name.into() }),
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         };
         let mut volume = api::LocalPathVolume::new(name, spec);
         volume.status = Some(api::LocalPathVolumeStatus { node: Some(node.into()), phase, ..Default::default() });

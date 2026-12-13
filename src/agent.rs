@@ -240,6 +240,8 @@ pub fn pool_status(pool: &config::Pool, mountinfo: &str) -> api::PoolStatus {
         capacity_bytes: 0,
         allocatable_bytes: 0,
         available_bytes: 0,
+        backend: api::PoolBackend::Directory,
+        message: None,
     };
     if !pool.path.is_dir() {
         return status;
@@ -294,6 +296,10 @@ pub fn pool_event(pool: &api::PoolStatus) -> events::Notice {
         api::PoolState::NoQuota => not_ready(format!(
             "pool {name}: the filesystem at {path} is mounted without project quota; unmount it and mount it with the prjquota option, or set quota: false to give up limits"
         )),
+        api::PoolState::Unusable => {
+            not_ready(format!("pool {name}: {}", pool.message.as_deref().unwrap_or("it cannot hold volumes")))
+        }
+        api::PoolState::Unknown => not_ready(format!("pool {name} at {path} is in a state this agent does not know")),
     }
 }
 
@@ -1008,6 +1014,9 @@ mod tests {
             access_mode: Default::default(),
             storage_class: None,
             claim: None,
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         };
         let mut volume = api::LocalPathVolume::new("pv-1", spec);
         volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), phase, ..Default::default() });
@@ -1030,6 +1039,8 @@ mod tests {
             capacity_bytes: 100 * GIB,
             allocatable_bytes: 100 * GIB,
             available_bytes: 100 * GIB,
+            backend: Default::default(),
+            message: None,
         }
     }
 
@@ -1132,6 +1143,18 @@ mod tests {
     }
 
     #[test]
+    fn pool_event_of_a_pool_that_cannot_be_used_says_what_its_backend_found() {
+        let mut unusable = pool(api::PoolState::Unusable);
+        unusable.message = Some("thin pool vg/pool does not zero new blocks: lvchange --zero y vg/pool".into());
+        let notice = pool_event(&unusable);
+        let (warning, reason, note) = (notice.is_warning(), notice.reason, notice.note);
+        assert!(warning && reason == "PoolNotReady", "{note}");
+        assert!(note.contains("pool default") && note.contains("lvchange --zero y vg/pool"), "{note}");
+        // A state of a newer agent is not taken for a pool that holds volumes.
+        assert!(pool_event(&pool(api::PoolState::Unknown)).is_warning());
+    }
+
+    #[test]
     fn samples_describe_the_volume_directories_of_a_pool() {
         let path = std::env::temp_dir().join(format!("local-path-csi-samples-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -1143,7 +1166,12 @@ mod tests {
             require_mountpoint: false,
             overcommit: 1.0,
         };
-        let config = config::Config { pools: vec![plain.clone()], project_id_base: 1000, transfer: Default::default() };
+        let config = config::Config {
+            pools: vec![plain.clone()],
+            project_id_base: 1000,
+            transfer: Default::default(),
+            thin_pools: Vec::new(),
+        };
         let mut with_claim = volume(Some(api::Phase::Ready));
         with_claim.spec.claim = Some(api::Claim { namespace: "infra".into(), name: "data".into() });
         let passport = api::Passport::of(&with_claim).unwrap().to_json();

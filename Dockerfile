@@ -1,8 +1,10 @@
 # syntax=docker/dockerfile:1
-# local-path-csi: a static musl binary, and rsync with the libraries it needs - volumes travel between
-# the nodes with it. Nothing runs under emulation: the toolchain stage is native and cross-compiles
+# local-path-csi: a static musl binary, and the programs it runs with the libraries they need - rsync,
+# which volumes travel between the nodes with, and LVM with the makers of filesystems, which a thin
+# pool is kept with. Nothing runs under emulation: the toolchain stage is native and cross-compiles
 # for the target platform with zig as the C compiler and linker (cargo-zigbuild) - ring, zstd and
-# jemalloc are C, and rsync is installed from the Alpine packages of the target architecture into a directory.
+# jemalloc are C, and the programs are installed from the Alpine packages of the target architecture
+# into a directory.
 #
 # Bumping: the tags are for readability, the digests and checksums pin the content
 # (`crane digest <image>:<tag>`, https://ziglang.org/download/index.json). The Alpine packages
@@ -100,10 +102,15 @@ RUN set -eux; \
     done; \
     rm -rf target
 
-# ---- rsync of the target architecture, with musl and the libraries it links ----
-FROM --platform=$BUILDPLATFORM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rsync
+# ---- the programs of the target architecture, with musl and the libraries they link ----
+# rsync copies volumes between the nodes. The rest is for the pools that are thin pools of LVM:
+# lvm and dmsetup, thin_check that LVM runs before it activates a thin pool, mkfs.ext4, mkfs.xfs.
+# Of xfsprogs-extra only the configurations of mkfs.xfs for older kernels are taken: the package
+# depends on Python, and the one program of it that would be of use, xfs_growfs, is not needed -
+# a filesystem is grown through the kernel.
+FROM --platform=$BUILDPLATFORM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS programs
 ARG TARGETARCH
-# No scripts: they are programs of the target architecture. rsync needs none of them.
+# No scripts: they are programs of the target architecture. None of the packages needs its own.
 RUN set -eux; \
     case "$TARGETARCH" in \
       amd64) arch=x86_64 ;; \
@@ -111,14 +118,20 @@ RUN set -eux; \
       *) echo "unsupported target architecture $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     apk add --no-cache --no-scripts --root /rootfs --initdb --arch "$arch" \
-      --keys-dir "/usr/share/apk/keys/$arch" --repositories-file /etc/apk/repositories rsync; \
-    test -x /rootfs/usr/bin/rsync
+      --keys-dir "/usr/share/apk/keys/$arch" --repositories-file /etc/apk/repositories \
+      rsync lvm2 device-mapper thin-provisioning-tools e2fsprogs xfsprogs; \
+    apk fetch --no-cache --arch "$arch" --keys-dir "/usr/share/apk/keys/$arch" --output /tmp xfsprogs-extra; \
+    tar -xzf /tmp/xfsprogs-extra-*.apk -C /rootfs usr/share/xfsprogs/mkfs; \
+    for program in usr/bin/rsync sbin/lvm sbin/dmsetup usr/sbin/thin_check sbin/mkfs.ext4 sbin/mkfs.xfs; do \
+      test -x "/rootfs/$program"; \
+    done; \
+    ls /rootfs/usr/share/xfsprogs/mkfs/lts_*.conf >/dev/null
 
 # ---- final: no shell, no package manager ----
 FROM scratch
-COPY --from=rsync /rootfs /
+COPY --from=programs /rootfs /
 COPY --from=build /local-path-csi /usr/bin/
-# The agent finds rsync by its name.
-ENV PATH=/usr/bin
+# The agent finds the programs by their names.
+ENV PATH=/usr/bin:/sbin
 USER 65532:65532
 ENTRYPOINT ["/usr/bin/local-path-csi"]

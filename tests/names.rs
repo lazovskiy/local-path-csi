@@ -27,6 +27,9 @@ fn configured_names_are_the_ones_the_process_uses() {
         access_mode: api::AccessMode::ReadWriteOnce,
         storage_class: None,
         claim: None,
+        fs_type: None,
+        volume_mode: Default::default(),
+        mount_options: Vec::new(),
     };
     let object = serde_json::to_value(api::LocalPathVolume::new("pv-1", spec)).unwrap();
     assert_eq!(object["apiVersion"], "example.com/v1alpha1");

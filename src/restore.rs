@@ -36,7 +36,8 @@ pub fn persistent_volume(volume: &api::LocalPathVolume) -> Option<PersistentVolu
         // removed because a claim was deleted.
         persistent_volume_reclaim_policy: Some("Retain".into()),
         storage_class_name: spec.storage_class.clone(),
-        volume_mode: Some("Filesystem".into()),
+        volume_mode: Some(if spec.volume_mode == api::VolumeMode::Block { "Block" } else { "Filesystem" }.into()),
+        mount_options: Some(spec.mount_options.clone()).filter(|options| !options.is_empty()),
         claim_ref: spec.claim.as_ref().map(|claim| ObjectReference {
             api_version: Some("v1".into()),
             kind: Some("PersistentVolumeClaim".into()),
@@ -48,6 +49,7 @@ pub fn persistent_volume(volume: &api::LocalPathVolume) -> Option<PersistentVolu
             driver: crate::driver_name().into(),
             volume_handle: name.clone(),
             volume_attributes: Some(BTreeMap::from([(controller::CONTEXT_POOL.to_string(), spec.pool.clone())])),
+            fs_type: spec.fs_type.clone(),
             ..Default::default()
         }),
         // As a volume that is created has it: the label of the volume is on the node with its
@@ -189,6 +191,9 @@ mod tests {
             access_mode,
             storage_class: Some("local".into()),
             claim: Some(api::Claim { namespace: "infra".into(), name: "storage-postgres-0".into() }),
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         };
         let mut volume = api::LocalPathVolume::new("pvc-1", spec);
         volume.status = Some(api::LocalPathVolumeStatus { phase: Some(api::Phase::Ready), ..Default::default() });
@@ -212,6 +217,24 @@ mod tests {
         let csi = spec.csi.unwrap();
         assert_eq!((csi.driver.as_str(), csi.volume_handle.as_str()), (crate::driver_name(), "pvc-1"));
         assert_eq!(csi.volume_attributes.unwrap()[controller::CONTEXT_POOL], "default");
+    }
+
+    #[test]
+    fn restored_volume_of_a_thin_pool_is_mounted_the_way_it_was() {
+        // The kubelet tells the node the filesystem and the mount options of the PersistentVolume.
+        let mut thin = volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce);
+        thin.spec.fs_type = Some("xfs".into());
+        thin.spec.mount_options = vec!["noatime".into(), "inode64".into()];
+        let spec = persistent_volume(&thin).unwrap().spec.unwrap();
+        assert_eq!(spec.volume_mode.as_deref(), Some("Filesystem"));
+        assert_eq!(spec.mount_options.unwrap(), ["noatime", "inode64"]);
+        assert_eq!(spec.csi.unwrap().fs_type.as_deref(), Some("xfs"));
+
+        // A directory has neither.
+        let directory = volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce);
+        let spec = persistent_volume(&directory).unwrap().spec.unwrap();
+        assert_eq!(spec.mount_options, None);
+        assert_eq!(spec.csi.unwrap().fs_type, None);
     }
 
     fn affinity(persistent_volume: PersistentVolume) -> (String, Vec<String>) {

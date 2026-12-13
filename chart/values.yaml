@@ -30,8 +30,9 @@ apiGroup: local-path-csi.domik.fi
 # names its driver, and nothing rewrites those.
 driverName: local-path.csi.domik.fi
 
-# Pools: directories prepared on every storage node (formatted and mounted by you). The pool
-# default has no path on purpose: the install fails until you give it the one of your nodes.
+# Pools: what the volumes are made in, prepared by you on every storage node. A pool is a directory
+# (formatted and mounted by you) or, with backend: thinLvm, a thin pool of LVM. The pool default
+# has no path on purpose: the install fails until you give it the one of your nodes.
 # Helm replaces a list as a whole, --set too: with --set pools[0].path=... set pools[0].name as well.
 pools:
   - name: default
@@ -39,6 +40,12 @@ pools:
     # quota: true                 # limit volumes by XFS project quota; needs the prjquota mount option
     # requireMountpoint: true     # refuse a path that is not the root of a mounted filesystem
     # overcommit: 1.0             # volume sizes may add up to the size of the filesystem times this
+  # A thin pool of LVM: every volume is a thin logical volume with a filesystem of its own.
+  # - name: thin
+  #   backend: thinLvm
+  #   volumeGroup: vg-data        # {node} stands for the name of the node: vg-{node}
+  #   thinPool: pool              # made by you: lvcreate --type thin-pool --zero y ... vg-data
+  #   overcommit: 1.0             # volume sizes may add up to the size of the thin pool times this
 
 # Project ids of volumes are allocated from this number up.
 projectIdBase: 1000000
@@ -52,6 +59,10 @@ projectIdBase: 1000000
 #     dirMode: "0770"             # permissions of the volume directory
 #     inodesPerGiB: 0             # files and directories allowed per GiB of size; 0 is unlimited
 #     deleteGracePeriod: "0"      # keep a deleted volume in the trash of its pool this long: 30m, 24h, 7d
+#   Of a pool that is a thin pool of LVM only:
+#     fsType: ext4                # filesystem of the volumes: ext4 or xfs
+#     mountOptions: [noatime]     # mount options of the volumes; discard is always among them
+#   mobility: Floating and inodesPerGiB are not for such a pool; dirMode is of the root of the filesystem.
 storageClasses:
   - name: local-path-pinned
     pool: default

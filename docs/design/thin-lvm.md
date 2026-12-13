@@ -1,0 +1,421 @@
+# Design: the thin-LVM backend
+
+This document is the contract for keeping volumes as thin logical volumes of LVM, next to the
+pools that keep them as directories. It covers what the administrator prepares, what the agent
+makes of a volume on the disk, how a pod gets it, how a volume travels between two thin pools,
+and what was tried before the code that relies on it. The seam the backend plugs into is
+described in [Volume migration and agent operations](migration.md#backends).
+
+## Goals
+
+- A pool whose volumes are block devices with a filesystem of their own: a workload cannot write
+  past its volume or into another one, whatever its privileges inside the volume.
+- A migration whose downtime does not grow with the size of the volume: the last pass sends the
+  blocks that changed, and reads nothing else.
+- `volumeMode: Block`.
+- The rest stays as it is for directories: the trash, the volumes that come back, the room of a
+  pool, the fence, the labels of the nodes, the operations.
+
+Out of scope: CSI snapshots and clones, moving a volume between a thin pool and a directory pool,
+creating or extending a thin pool, repairing a filesystem, trimming volumes on a schedule.
+
+## The pool
+
+The administrator creates a volume group and a thin pool in it on every storage node, as they
+format and mount the filesystem of a directory pool today:
+
+```sh
+vgcreate --metadatasize 16m lpcsi /dev/nvme1n1
+lvcreate --type thin-pool --zero y -l 90%FREE -n pool lpcsi
+```
+
+`--metadatasize` bounds how many logical volumes the group holds: every volume, entry of the
+trash, incoming copy and snapshot is one, and its passport is in the metadata of the group. The
+default of 1 MiB holds about a thousand.
+
+```yaml
+pools:
+  - name: fast
+    backend: thinLvm              # `directory` when not given
+    volumeGroup: lpcsi            # {node} in the name stands for the name of the node
+    thinPool: pool
+    overcommit: 1.0
+```
+
+A pool of this backend has no `path`, `quota` or `requireMountpoint`.
+
+The agent examines the pool on every report and writes what it finds into the `LocalPathNode`:
+
+| Field of the pool status | Thin pool |
+|---|---|
+| `backend` | `ThinLvm`. Not written for a directory pool. A value a newer agent writes is read as `Unknown`, and the controller makes no volume in such a pool. |
+| `path` | `<volumeGroup>/<thinPool>`. |
+| `state` | `Ready`; `Missing` when the group or the pool is not there; `Unusable` when it is there and cannot hold volumes. |
+| `message` | Why the pool is not `Ready`. |
+| `quota` | `true`: a volume cannot grow past its size. |
+| `capacityBytes` | The size of the data of the thin pool. |
+| `allocatableBytes` | `capacityBytes` times `overcommit`. |
+| `availableBytes` | What of the data of the thin pool is not written yet. |
+
+A pool is `Unusable` when:
+
+- `<thinPool>` is not a thin pool;
+- it cannot be activated - for one, when the kernel has no thin-provisioning target
+  (`dm_thin_pool` is not loaded). The agent cannot load a module: the node has to;
+- the thin pool does not zero the blocks it hands out (`--zero n`): a volume could read what a
+  removed volume left there;
+- the thin pool ignores discards (`--discards ignore`): what a volume frees would never come
+  back to the pool.
+
+The agent activates the thin pool when it is not active. It creates nothing in the group but its
+own volumes, and touches no logical volume whose name it did not give: see below.
+
+`PoolState` gets an `Unknown` variant for a state a newer agent writes.
+
+## Volumes on disk
+
+Every volume is a thin logical volume of the pool. The name says what it is:
+
+| Logical volume | What it is |
+|---|---|
+| `vol.<pv>` | The volume. |
+| `new.<pv>` | A volume that is being created: it has no complete filesystem yet. |
+| `incoming.<pv>` | The copy of a volume that is moving to this node. Never mounted. |
+| `trash.<pv>.<expiry>` | A deleted volume, or the copy a volume left behind when it moved. Kept until `<expiry>`, in Unix seconds. Not active. |
+| `snap.<pv>.<time>` | A snapshot of the volume that a copy to another node reads. |
+
+A logical volume of another name is not the driver's and is left alone. What it occupies in the
+thin pool is not known to the controller, so the pool should be the driver's alone.
+
+The name of a volume is a part of these names. A pool takes a name when the longest of them fits
+into a device-mapper name (127 characters with the group, every `-` doubled) and LVM does not
+reserve it (`_tdata`, `_tmeta` and the like inside it). The names csi-provisioner gives fit when
+the name of the group, its every `-` counted twice, is up to 64 characters long. `CreateVolume`
+refuses a name that does not fit, and a volume that got such a name some other way waits with
+the reason in its status, as it does when its name cannot be a directory.
+
+### Passport
+
+The passport of a volume is kept in the tags of its logical volume, one field per tag, so that it
+stays with the data through a rename and can be read without activating anything:
+
+| Tag | Field |
+|---|---|
+| `claim=<namespace>/<name>` | `spec.claim` |
+| `class=<name>` | `spec.storageClass` |
+| `mobility=`, `access=`, `mode=`, `grace=` | `spec.mobility`, `spec.accessMode`, `spec.dirMode`, `spec.deleteGraceSeconds` |
+| `size=<bytes>` | `spec.sizeBytes`: LVM rounds the size of the logical volume up to its extents. |
+| `fs=<type>` | `spec.fsType` |
+| `block` | `spec.volumeMode` is `Block` |
+| `options=<base64>` | `spec.mountOptions`, a JSON list in base64 |
+| `moves=<n>` | How many times the volume had changed its node. |
+
+The name and the pool are those of the logical volume, the node is the node. A tag holds letters,
+digits and `_ + . - / = ! : # &`, which is enough for these values but not for mount options,
+hence the base64. The PersistentVolume that is created again for a
+[restored volume](../volume-lifecycle.md#approve-a-restored-volume) gets its mount options from
+there. `CreateVolume` refuses mount options whose tag would be longer than 1024 characters.
+
+Other tags the driver writes: `used=<bytes>` on an entry of the trash, `sealed` and `base=<uuid>`
+on an incoming copy.
+
+## Lifecycle of a volume
+
+The agent decides as it does for a directory (`plan` in `src/agent.rs`); the backend does it.
+
+**The volume is there** when the group has `vol.<pv>`, active or not. When LVM cannot be asked, the
+answer is an error, and the volume is not taken for lost.
+
+**Create.** Nothing of the volume is visible under its name until it is complete:
+
+1. remove `new.<pv>` if an earlier attempt left it;
+2. create the thin volume `new.<pv>` of the size of the volume, with the tags of its passport;
+3. make the filesystem, unless the volume is `Block`;
+4. mount it in a private directory of the agent, set the mode of its root to `dirMode`, unmount.
+   A filesystem the kernel of the node cannot mount fails here, before the volume has data;
+5. rename `new.<pv>` to `vol.<pv>`.
+
+`NodePublishVolume` never makes a filesystem. A `vol.<pv>` whose filesystem is not what the tags
+say is not repaired and not replaced: the mount fails, and the message says so.
+
+**Every pass** over a volume that is there: activate it if it is not active; extend it when it is
+smaller than `sizeBytes`; bring the tags in line. One report of LVM, believed for two seconds,
+serves a pass over all volumes of the pool, and every change the agent makes drops it.
+
+**Expand.** `ControllerExpandVolume` works as before: it records the size, waits until the agent
+reports it applied and answers `node_expansion_required: false`. The agent extends the logical
+volume on its next pass, whether a pod has the volume or not, so the PersistentVolumeClaim shows
+the new size as soon as the logical volume has it.
+
+The filesystem follows, and the driver grows it, not the kubelet (no `EXPAND_VOLUME` on the
+node):
+
+- the agent grows the filesystem of a mounted volume right after it extends the logical volume,
+  through a mount of its own in its private directory: the pods may all have the volume
+  read-only;
+- `NodePublishVolume` grows the filesystem after every mount, before the pod gets the volume and
+  before the mount is made read-only. That covers a volume that was extended while nothing had
+  it mounted, and one whose PersistentVolume was made again.
+
+A filesystem that is as large as its device is left alone, and the kernel is not asked: the size
+is read from the superblock of ext4, and from the geometry XFS reports. ext4 refuses to resize a
+filesystem that has an error on record, to its own size too, and a volume with nowhere to grow
+is not kept from its pods by that. Growing such a volume fails until the filesystem is repaired.
+
+The kernel is asked to grow a filesystem (`EXT4_IOC_RESIZE_FS`, `XFS_IOC_FSGROWFSDATA` on a
+writable mount), not `resize2fs` or `xfs_growfs`: see [Assumptions checked](#assumptions-checked).
+
+The tag `size` is written last: an expansion that was interrupted is done again on the next
+pass.
+
+**Remove.** `lvremove`. It fails while something has the volume open, and the next pass tries
+again. The snapshots of the volume go first.
+
+**Trash.** Record what the volume occupies in the tag `used` (a volume that is not active reports
+nothing), deactivate, switch autoactivation off, rename to `trash.<pv>.<expiry>`. Each step is safe
+to repeat. The agent's rules for emptying the trash are those of a directory pool with quota.
+To get a volume back, rename the entry to `vol.<pv>`; the agent brings it back as it does a
+directory.
+
+**Usage** is what the thin pool has mapped for the volume. It goes down as the files are
+removed: the driver mounts every filesystem with `discard`. What a `Block` volume gives back is
+up to its workload.
+
+**The size a pod sees** is the size of the filesystem, a little under the size of the volume. In
+a directory pool the two are equal.
+
+## Giving a volume to a pod
+
+The fence is unchanged: `NodePublishVolume` reads the volume from the API server and refuses a
+node that does not hold it or is not to keep it.
+
+There is no staging. The driver does not declare `STAGE_UNSTAGE_VOLUME`, and each pod gets a
+mount of its own:
+
+- `NodePublishVolume` activates `vol.<pv>` and mounts the device at the target path, with the
+  filesystem type of the tag, the mount options of the request and `discard`. A second pod of the
+  node gets a second mount of the same device. The kernel keeps the options of the first mount
+  and says nothing about the others; they are the same, since the driver builds them from the
+  same PersistentVolume.
+- A read-only mount is a writable mount made read-only in a second step, as a bind mount is
+  today: the kernel refuses a read-only mount of a device that is mounted writable. The mount
+  option `ro` is refused for the same reason: it is of the filesystem, which the other pods of
+  the volume share. A pod gets a volume read-only with `readOnly` of its volume.
+- A mount that could not be made as asked - the filesystem did not grow, the mount did not
+  become read-only - is taken away, and the call fails.
+- A `Block` volume is the device node, bound onto the target path.
+- `NodeUnpublishVolume` unmounts the target path, as today.
+- `NodeGetVolumeStats` answers for a path that shows the device of the volume, with the figures
+  of its filesystem.
+
+**A volume is in use** while its device is mounted anywhere on the node, the private directory
+of the agent (`/run/local-path-csi/mounts`) aside. A mount is told by the device numbers of its line in `mountinfo`, not by the
+name there: the name is the one the device had when it was mounted.
+
+Why no staging: with a mount per pod, "in use" is one question with one answer. A staging mount
+stays while a pod that cannot start still wants the volume, as the pod that comes back to the
+source of a migration does; the last pass would have to tell it from a mount a pod writes
+through, and the source could not put its copy away while it is there.
+
+A filesystem is not checked before it is mounted. The mount replays the journal; what that does
+not repair needs a human.
+
+## What a StorageClass may ask
+
+| | Directory pool | Thin pool |
+|---|---|---|
+| `csi.storage.k8s.io/fstype` | ignored | `ext4` (default) or `xfs`; anything else is refused, and so is `xfs` for a volume of less than 300 MiB |
+| `mountOptions` | refused | passed to the mount, with `discard`; `nodiscard` and `ro` are refused |
+| `volumeMode: Block` | refused | a device |
+| `dirMode` | mode of the directory | mode of the root of the filesystem |
+| `inodesPerGiB` | limit of the quota | refused unless zero: the filesystem has its own |
+| `mobility`, `deleteGracePeriod` | as today | as today |
+
+`CreateVolume` learns the backend of the pool from the `LocalPathNode` of the node the scheduler
+picked. The filesystem type, the volume mode and the mount options are recorded in the
+`LocalPathVolume` (`spec.fsType`, `spec.volumeMode`, `spec.mountOptions`), for the agent that
+creates the volume and for the PersistentVolume of a volume that comes back.
+
+## Tools
+
+The image of the agent carries what the backend runs, installed like `rsync` from the packages of
+Alpine, without their scripts: `lvm`, `dmsetup`, the tools of thin provisioning (`thin_check`,
+which LVM runs before it activates a thin pool, `thin_delta`, `thin_dump`), `mkfs.ext4`,
+`mkfs.xfs` with its configurations for older kernels. The node needs none of them. The image has
+no shell, so nothing that LVM does through a script is used (`lvextend -r`, `fsadm`), and no
+program grows a filesystem: the agent asks the kernel.
+
+One module (`src/tools.rs`) runs every command:
+
+- Every LVM command gets `--config` with `activation{udev_sync=0 udev_rules=0 monitoring=0}` and
+  `backup{backup=0 archive=0}`: the container has no udev to wait for and no place to write
+  backups of the metadata to. LVM then makes the device nodes itself.
+- LVM looks at every device of the node: the image has neither the filter nor the devices file
+  of the node, and the configuration has no list of devices. Every command that changes
+  something names the group. Two read more than the group: `vgs`, which tells whether the group
+  is there, and `dmsetup status`, which tells what every thin volume of the node has mapped. LVM does not look for physical volumes inside logical volumes (`scan_lvs` is off by
+  default), so a group that a workload makes inside its volume is not seen.
+- Reports are read as JSON (`--reportformat json --units b --nosuffix`).
+- One LVM command runs at a time on a node. The lock directory of LVM is the node's
+  (`/run/lock/lvm`), so a command the administrator runs on the node waits for the agent's and
+  the other way round.
+- An LVM command that takes long is waited for, never killed: it may be in the middle of writing
+  the metadata of the group.
+- A device is opened as `/dev/mapper/<group>-<volume>`, after its device numbers are compared
+  with what LVM reports for the volume.
+
+The chart gives the agent `/dev` and `/run/lock/lvm` of the node and an empty directory for its
+private mounts, when the values have a thin pool. The root filesystem of the container stays
+read-only: LVM writes nothing but its locks. The termination message of the container is moved
+out of `/dev`, where the container runtime would make its file on the node.
+
+| Risk | What happens | Measure |
+|---|---|---|
+| `mkfs` of the image makes a filesystem the kernel of the node is too old for | The mount fails | XFS is made with the configuration of xfsprogs for the newest long-term kernel that is not newer than the node's (`lts_*.conf`). ext4 is made with the defaults of `mke2fs`: of the features it switches on, the one an older kernel refuses, `metadata_csum_seed`, is in Linux since 4.4. Step 4 of the creation mounts the filesystem before the volume exists |
+| A filesystem made on a node with a newer kernel arrives on a node with an older one | It does not mount after the handover | The copy is mounted read-only once after the first pass |
+| The node has udev, and LVM of the agent makes device nodes too | Two writers of `/dev/mapper` | The device numbers are compared before a device is used |
+| Nothing extends the thin pool when it fills | Writes to every volume fail | See [Room of a thin pool](#room-of-a-thin-pool) |
+
+## Copies between two thin pools
+
+A volume of a thin pool travels only as a stream of blocks, and only to a thin pool. The
+operations, their chains, the fence and the handover are those of the
+[migration design](migration.md); what differs is what a pass is. The receiving node picks the
+way before it connects, by the backends of the pools in both `LocalPathNode` objects.
+
+- **Every pass reads a snapshot**, the last one too. The source makes `snap.<pv>.<time>`, and sends
+  the blocks that differ between the snapshot the receiver confirmed and the new one. The first
+  pass sends every block the snapshot has mapped.
+- **What differs** is read from the metadata of the thin pool: reserve a metadata snapshot, run
+  `thin_delta` on it, release it. A metadata snapshot a dead agent left is released at start.
+- **The token** of a copy is the uuid of the snapshot the copy equals. The receiver keeps it in
+  the tag `base` of `incoming.<pv>` and reports it in the status of the operation. The source
+  keeps the confirmed snapshot until the next one is confirmed, and removes the snapshots of a
+  volume when its chain is closed and when the volume goes to the trash.
+- **The receiver** writes with `O_DIRECT`, syncs, reads the ranges of the pass back and compares
+  their hash with the sender's, then replaces the tag. A range the source has not mapped is
+  discarded on the copy, its unaligned edges written with zeros.
+- **A `Copy`** makes two passes while the pods run, and then both nodes hash every mapped block
+  of the last snapshot and compare (`verifiedAt`). That catches a block `thin_delta` did not
+  name, which reading back cannot.
+- **A `Sync`** makes its pass when nothing on the source has the volume mounted, seals the copy
+  (the tag `sealed` and the passport) and reports `Copied`. With `incoming.<pv>` and its `base`
+  it sends the difference; without them, the whole volume.
+- **The handover** renames `incoming.<pv>` to `vol.<pv>`.
+
+`verify: Checksum` asks nothing more of this backend: the difference comes from the metadata of
+the pool, not from the times of files.
+
+A snapshot freezes the filesystem of a running pod for a moment, twice in a migration. The copy
+a volume left in the trash is not the start of the next copy: a volume that returns is copied
+whole.
+
+## Room of a thin pool
+
+The controller accounts a thin pool as any other: `allocatableBytes` minus the sizes of the
+volumes. With `overcommit: 1.0` the volumes cannot fill the pool between them. What the
+controller does not see is the trash and the snapshots of copies, and a thin pool that is full
+fails the writes of every volume in it; one whose metadata is full needs a repair offline.
+
+The agent goes by the fill of the data and of the metadata of the pool:
+
+1. it empties the trash, as it does when a filesystem runs out of room;
+2. it removes the snapshots of copies: the copy starts anew;
+3. it reports `allocatableBytes: 0`: the pool takes no more volumes.
+
+The metrics have both figures, and the alerts go by them.
+
+## Tests
+
+- `tests/thin_lvm.rs`, ignored by `cargo test`, and `e2e/thin-lvm.sh`, which runs it in a
+  privileged container on a loop device, as `e2e/xfs-quota.sh` does: the lifecycle, expansion
+  mounted and not, the trash, a creation interrupted at every step, `Block`, the stream whole and
+  as a difference, a receiver that dies in the middle of a pass, a block changed behind the
+  stream.
+- `e2e/kind-thin-lvm.sh`: a cluster of its own with a thin pool on a loop device, LVM run from
+  the image of the driver. The nodes of kind share the kernel of the host, and a device-mapper
+  name is unique in a kernel, so the group is named after the node: `volumeGroup: vg-{node}`.
+- The machine that runs either needs `dm_thin_pool`; both scripts load it when it is missing.
+
+## Assumptions checked
+
+Tried in a privileged Alpine 3.22 container (LVM 2.03.32, kernel 7.0) on a loop device, with no
+udev in the container and the `--config` above:
+
+1. **LVM works without udev and without a shell.** Pools, volumes, snapshots, renames and
+   removals ran, and the nodes in `/dev/mapper` were there after each command. A command takes
+   30 to 80 ms.
+2. **Without `dm_thin_pool` in the kernel nothing can be created**, and LVM cannot load it from
+   the container: `thin: Required device-mapper target(s) not detected in your kernel`.
+3. **Tags.** `claim=prod/data-db-0`, `class=local.fast`, `a:b` and base64 with `+`, `/` and `=`
+   are taken; a comma, a space and braces are refused. A tag of 2000 characters is taken too.
+4. **A mounted volume can be renamed**, and `mountinfo` goes on showing the old name with the
+   same device numbers.
+5. **One device mounts at two paths.** The options of the filesystem are those of the first
+   mount: a later mount that asks for `nodiscard`, or for `discard` when the first had none,
+   succeeds and changes nothing. A read-only mount of a device that is mounted writable is
+   refused (`EBUSY`); a writable mount made read-only afterwards works. After the first mount is
+   gone the second still shows the volume, and the volume cannot be deactivated.
+6. **The mode of the root** set through a private mount after `mkfs` is there at the next mount,
+   on ext4 and on XFS.
+7. **Growing without a shell.** `lvextend`, then `resize2fs <device>` or `xfs_growfs <mount>` on
+   the mounted filesystem, also when the volume was extended before it was mounted. With
+   nothing to grow both succeed in 3 to 4 ms. But `resize2fs` goes by the first mount of the
+   device it finds: when that one is read-only it fails with `Read-only file system`, though
+   another mount of the device is writable. The ioctl of ext4 on a writable mount grows the
+   filesystem all the same, and so does the one of XFS; LVM 2.03.35, kernel 7.0.
+8. **A volume that is not active reports no usage.**
+9. **`thin_delta`** on a metadata snapshot named the blocks written between two snapshots of a
+   mounted volume, in a few milliseconds. A snapshot of a mounted XFS mounts read-only.
+10. **`blkdiscard` on a thin volume** gives its blocks back to the pool.
+11. **The metadata of a group of the default size** (1 MiB, half of it usable) took 985 thin
+    volumes with the tags of a passport, about 530 bytes each, and refused the next one:
+    `exceeds maximum metadata size`. A report of the group with 500 volumes took 31 ms. With
+    `--metadatasize 16m` the group has 17 MiB of it.
+12. **`discard`.** With the mount option, removing 300 MiB of files brought the usage of the
+    volume back to what it was after `mkfs`, on ext4 and on XFS; without it the usage stayed.
+13. **A volume group inside a volume** is not seen by LVM with its defaults, also when a
+    snapshot of that volume is active next to it; with `scan_lvs=1` it is.
+14. **Names.** `trash.<pv>.<expiry>` with a name of csi-provisioner is taken in a group whose
+    name has 63 characters, one of them a hyphen, and is refused in one of 64.
+15. **A read-only root filesystem.** With the `--config` above LVM of Alpine 3.24 (2.03.35)
+    creates, extends, renames, deactivates and removes volumes in a container whose root is
+    read-only and whose only writable directory is `/run/lock/lvm`. Without that directory every
+    command fails: `File locking initialisation failed`.
+16. **Without `thin_check` in the image** LVM activates a thin pool unchecked, with a warning at
+    every command that does it.
+17. **`xfs_growfs` of Alpine** comes in `xfsprogs-extra`, which depends on Python: the image grows
+    from 12 MiB to 63 MiB with it. The configurations of `mkfs.xfs` for older kernels are in the
+    same package; the image takes only those files.
+18. **`mkfs.xfs` 7.0.1** makes a filesystem on 300 MiB and refuses 299 MiB.
+19. **A kubelet** (kind, one worker, LVM of the image on `/dev` of the node): a pod starts on a
+    volume of ext4 and of XFS, a second pod gets the same volume read-only, a claim grows with
+    pods and without, the agent restarts under a pod.
+20. **ext4 with an error on record** (the state of the superblock set with `debugfs`) mounts, and
+    `EXT4_IOC_RESIZE_FS` on it fails with `EPERM`.
+21. **A node that runs udev.** `tests/thin_lvm.rs` with `/dev` and `/run/lock/lvm` of a host that
+    runs systemd-udevd (LVM 2.03.31 in the container, kernel 7.0): every test passes, and
+    nothing of the group is left in `/dev/mapper` afterwards.
+
+Not tried yet:
+
+- a node that sees the device of the group by several paths (multipath);
+- a pool that fills while a copy is received.
+
+## What is implemented
+
+The pool, the lifecycle of a volume with a filesystem, and giving it to pods
+(`src/backend/thin_lvm.rs`, `src/tools.rs`). The rest of this document is not built:
+
+- **`volumeMode: Block`.** `CreateVolume` refuses it for a thin pool as for a directory pool.
+- **Copies between two thin pools.** The backend makes no `incoming.<pv>` and no `snap.<pv>.<time>`.
+  Nothing sends a volume of a thin pool to another node: `CreateVolume` refuses
+  `mobility: Floating` in a thin pool, and a `LocalVolumeMigration` of a volume of a thin pool
+  is refused at admission.
+- **Room of a thin pool.** The agent empties the trash by what the data of the thin pool has
+  left, as it does for a directory pool with quota. It does not look at the metadata of the
+  pool and does not report `allocatableBytes: 0` for a pool that fills. There are no metrics of
+  the fill of the metadata and no alerts for a thin pool.
+- **Tests.** `tests/thin_lvm.rs` covers the pool, the lifecycle on ext4 and on XFS, a creation
+  that was interrupted, what a volume frees, a mount that cannot be made as asked, and logical
+  volumes that are not the driver's.

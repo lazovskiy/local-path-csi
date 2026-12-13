@@ -6,8 +6,10 @@
 |---|---|
 | `cargo test` | Unit tests: the controller against an in-memory store, the labels of the nodes, the decisions of the agent, parsing. Integration tests in `tests/`: leader election and the store of the controller against a mock API server; custom names reaching everything built from them; a volume copied between two agents with a real rsync (needs `rsync` in `PATH`, or its path in `LOCAL_PATH_CSI_RSYNC`); the process the agent runs under, which cleans up after an abandoned copy. |
 | `e2e/xfs-quota.sh` | Quota and volume directories on a real XFS filesystem, on a loop device in a privileged container. |
+| `e2e/thin-lvm.sh` | Volumes of a thin pool of LVM (`tests/thin_lvm.rs`) on a real volume group, on a loop device in a privileged container. It loads the kernel module `dm_thin_pool` with `sudo` when it is missing. |
 | `e2e/kind.sh` | The chart on a kind cluster with two storage nodes. See [End-to-end tests](#end-to-end-tests). |
 | `API_GROUP=example.com DRIVER_NAME=path.csi.example.com e2e/kind.sh` | The same, with the chart installed under names other than the defaults. |
+| `e2e/kind-thin-lvm.sh` | The chart on a kind cluster with one storage node whose pool is a thin pool of LVM. See [End-to-end tests](#end-to-end-tests). |
 | `e2e/alerts.sh` | The alerts, with promtool: the rule file is valid, and the alerts fire when they should. |
 
 ### End-to-end tests
@@ -28,12 +30,26 @@
   to the controller;
 - migrations of `Pinned` and `Floating` volumes, and one that is called back.
 
+`e2e/kind-thin-lvm.sh` covers a pool that is a thin pool of LVM:
+
+- the state of the pool, and of one whose thin pool is not there;
+- volumes on ext4 and on XFS with mount options, fsGroup and kubelet volume stats;
+- a second pod that gets a volume read-only;
+- expansion under pods and without a pod;
+- a restart of the agent under a pod;
+- what such a pool refuses: `Floating` and the mount option `nodiscard`;
+- deletion, the trash, and a volume put back from the trash.
+
+The nodes of kind share the kernel of the host, so the volume group and its loop device are
+those of the host. The script removes them at the end; with `KEEP=1` it prints what to remove.
+
 ## Design
 
 Designs of larger changes are in [`docs/design`](design/): what is decided, who writes what, and
 what was tried on a cluster before the code that relies on it.
 
 - [Volume migration and agent operations](design/migration.md)
+- [The thin-LVM backend](design/thin-lvm.md)
 
 ## Generated code
 
@@ -103,7 +119,7 @@ into memory to name the functions, and they stay there.
 CI runs on GitHub Actions; the workflows are in `.github/workflows/`.
 
 - **Every push to `main` and every pull request** runs `cargo fmt`, `clippy -D warnings` (with the
-  feature `heap-profiling` and without it), `cargo test`, `e2e/xfs-quota.sh`, `e2e/alerts.sh`, `helm lint` and `shellcheck`. A pull request
+  feature `heap-profiling` and without it), `cargo test`, `e2e/xfs-quota.sh`, `e2e/thin-lvm.sh`, `e2e/alerts.sh`, `helm lint` and `shellcheck`. A pull request
   can be merged only when `checks / lint` and `checks / unit` pass.
 - **A pull request from this repository** also publishes:
   - the image `ghcr.io/lazovskiy/local-path-csi:prN`;
@@ -114,7 +130,8 @@ CI runs on GitHub Actions; the workflows are in `.github/workflows/`.
   install with `image.pullPolicy: Always`. Closing the pull request deletes the image and the
   chart.
 - **The label `run-e2e`** on a pull request runs `e2e/kind.sh` on its image, with the default
-  names and with other ones. It runs on every push while the label is on.
+  names and with other ones, and `e2e/kind-thin-lvm.sh`. They run on every push while the label
+  is on.
 - **The layer cache** of image builds is `ghcr.io/lazovskiy/local-path-csi:buildcache`. Pull
   requests and releases share it. Only the files that `.dockerignore` lets in reach the build. A
   change anywhere else reuses the image as it is, and a change of the code rebuilds the crate but

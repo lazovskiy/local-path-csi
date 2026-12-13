@@ -40,7 +40,7 @@ mod compiled {
 
     use super::{
         AccessMode, Claim, ClientRef, CopySpec, LocalCSIAgentOperationStatus, LocalPathNodeStatus,
-        LocalPathVolumeStatus, LocalVolumeMigrationStatus, Mobility, OperationType, SyncSpec,
+        LocalPathVolumeStatus, LocalVolumeMigrationStatus, Mobility, OperationType, SyncSpec, VolumeMode,
     };
 
     /// A volume: a directory in a pool on one node. Named after its PersistentVolume.
@@ -81,6 +81,16 @@ mod compiled {
         /// The PersistentVolumeClaim the volume was created for.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub claim: Option<Claim>,
+        /// Filesystem of the volume, in a pool that makes one for every volume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fs_type: Option<String>,
+        /// What a pod is given: a filesystem or a block device.
+        #[serde(default, skip_serializing_if = "VolumeMode::is_filesystem")]
+        pub volume_mode: VolumeMode,
+        /// Mount options of the PersistentVolume, in a pool that mounts a filesystem for every
+        /// volume.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub mount_options: Vec<String>,
     }
 
     /// Storage of one node, reported by its agent. Named after the node.
@@ -748,12 +758,53 @@ fn time_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 pub enum PoolState {
     Ready,
-    /// The path does not exist on the node.
+    /// The path, or the volume group or its thin pool, does not exist on the node.
     Missing,
     /// The path is not the root of a mounted filesystem.
     NotMountpoint,
     /// The filesystem is mounted without project quota.
     NoQuota,
+    /// The pool is there and cannot hold volumes: `message` says why.
+    Unusable,
+    /// A state a newer agent reports: the pool takes no volumes.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a pool keeps its volumes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
+pub enum PoolBackend {
+    /// Directories of a filesystem, limited by project quota.
+    #[default]
+    Directory,
+    /// Thin logical volumes of LVM, each with a filesystem of its own.
+    ThinLvm,
+    /// A way a newer agent knows of.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PoolBackend {
+    pub fn is_directory(&self) -> bool {
+        *self == Self::Directory
+    }
+}
+
+/// What a pod is given of a volume.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
+pub enum VolumeMode {
+    #[default]
+    Filesystem,
+    Block,
+    /// A mode a newer controller writes.
+    #[serde(other)]
+    Unknown,
+}
+
+impl VolumeMode {
+    pub fn is_filesystem(&self) -> bool {
+        *self == Self::Filesystem
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
@@ -772,6 +823,12 @@ pub struct PoolStatus {
     pub allocatable_bytes: u64,
     /// Free space of the filesystem right now.
     pub available_bytes: u64,
+    /// How the pool keeps its volumes; not written for a pool of directories.
+    #[serde(default, skip_serializing_if = "PoolBackend::is_directory")]
+    pub backend: PoolBackend,
+    /// Why the pool is not `Ready`, when the state does not say it all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl LocalPathVolumeSpec {
@@ -784,6 +841,12 @@ impl LocalPathVolumeSpec {
     /// Permissions of the volume directory, or `None` when `dir_mode` is not an octal mode.
     pub fn mode(&self) -> Option<u32> {
         u32::from_str_radix(&self.dir_mode, 8).ok().filter(|mode| *mode <= 0o7777)
+    }
+
+    /// Whether the volume is a block device of its own, with a filesystem of its own or given
+    /// to a pod as it is: a volume of a pool that makes one for every volume, not a directory.
+    pub fn is_device(&self) -> bool {
+        self.fs_type.is_some() || self.volume_mode != VolumeMode::Filesystem
     }
 }
 
@@ -1118,6 +1181,9 @@ mod tests {
             access_mode: AccessMode::ReadWriteOnce,
             storage_class: None,
             claim: None,
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         };
         let asked = |volume_generation, source: &str, node: &str| {
             let spec = LocalCSIAgentOperationSpec {
@@ -1164,6 +1230,9 @@ mod tests {
             access_mode: AccessMode::ReadWriteOncePod,
             storage_class: Some("local".into()),
             claim: Some(Claim { namespace: "infra".into(), name: "data".into() }),
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         };
         let passport = Passport::of(&LocalPathVolume::new("pvc-1", spec.clone())).unwrap();
         assert_eq!(Passport::parse(&passport.to_json()), Some(Passport { name: "pvc-1".into(), spec, moves: 0 }));
@@ -1216,6 +1285,9 @@ mod tests {
             access_mode: AccessMode::ReadWriteOnce,
             storage_class: None,
             claim: None,
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         };
         let text = serde_json::to_value(LocalPathVolume::new("pv-1", spec)).unwrap();
         assert_eq!(text["apiVersion"], "local-path-csi.domik.fi/v1alpha1");

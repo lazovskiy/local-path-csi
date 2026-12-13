@@ -188,7 +188,12 @@ mod volume_directories {
         let pools = std::slice::from_ref(&pool);
         volumes::ensure(pools, BASE, &pool, "pv-s", &params(50)).unwrap();
         volumes::ensure(pools, BASE, &pool, "pv-t", &params(80)).unwrap();
-        let config = config::Config { pools: vec![pool.clone()], project_id_base: BASE, transfer: Default::default() };
+        let config = config::Config {
+            pools: vec![pool.clone()],
+            project_id_base: BASE,
+            transfer: Default::default(),
+            thin_pools: Vec::new(),
+        };
         let service = node::NodeService::new("a".into(), std::sync::Arc::new(config));
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let pods = std::env::temp_dir().join(format!("local-path-csi-pods-{}", std::process::id()));

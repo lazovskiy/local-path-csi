@@ -57,7 +57,9 @@ groups:
           description: >-
             The pool failed its checks and holds no volumes: existing ones cannot be mounted or
             changed. NotMountpoint: the disk of the pool is not mounted. NoQuota: it is mounted
-            without the prjquota option. Missing: the path does not exist.
+            without the prjquota option. Missing: the path does not exist, or the volume group has
+            no such thin pool. Unusable: the thin pool of LVM cannot hold volumes, and the
+            LocalPathNode of the node says why.
       - alert: LocalPathCsiPoolLowOnSpace
         expr: local_path_csi_pool_available_bytes / local_path_csi_pool_capacity_bytes < 0.1 and local_path_csi_pool_ready == 1
         for: 15m

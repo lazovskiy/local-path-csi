@@ -186,7 +186,8 @@ async fn run(command: Command) -> Result<(), Error> {
             app::configure(&common.api_group, &common.driver_name)?;
             let node_name = given(node_name).ok_or("agent: --node-name or NODE_NAME is required")?;
             let text = std::fs::read_to_string(&config).map_err(|e| format!("read {}: {e}", config.display()))?;
-            let config = Arc::new(config::Config::parse(&text).map_err(|e| format!("{}: {e}", config.display()))?);
+            let config = config::Config::parse(&text).map_err(|e| format!("{}: {e}", config.display()))?;
+            let config = Arc::new(config.on_node(&node_name));
             let counters = Arc::new(metrics::AgentCounters::default());
             let client = kube::Client::try_default().await?;
             // A key of its own every time the agent starts: the other agents learn the

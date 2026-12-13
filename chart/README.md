@@ -110,11 +110,18 @@ none: a pod goes to a node that carries the label of its volume. See
 | Value | Default | Description |
 |---|---|---|
 | `pools[].name` | required | Name of the pool. The pool declared by the chart is named `default`. |
-| `pools[].path` | none, required | Path of the pool. It must be the same on every storage node. |
+| `pools[].backend` | `directory` | How the pool keeps its volumes. `directory`: in directories of a filesystem that you mount at `path`. `thinLvm`: as thin logical volumes of LVM. See [Pools on thin LVM](https://github.com/lazovskiy/local-path-csi/blob/main/docs/thin-lvm.md). |
+| `pools[].path` | none, required | Path of a `directory` pool. It must be the same on every storage node. |
 | `pools[].quota` | `true` | Limit volumes with a project quota. The filesystem must be mounted with `prjquota` (or `pquota`). With `false`, a volume is a plain directory, and its size is only a reservation. For what the limit does not stop, see [Limits of the quota](https://github.com/lazovskiy/local-path-csi/blob/main/docs/architecture.md#limits-of-the-quota). |
 | `pools[].requireMountpoint` | `true` | Refuse a path that is not the root of a mounted filesystem. |
-| `pools[].overcommit` | `1.0` | The sizes of all volumes in the pool may add up to the size of the filesystem times this number. |
+| `pools[].volumeGroup` | none, required with `thinLvm` | Volume group of a `thinLvm` pool. `{node}` in it stands for the name of the node. |
+| `pools[].thinPool` | none, required with `thinLvm` | Thin pool in the volume group. You create it. |
+| `pools[].overcommit` | `1.0` | The sizes of all volumes in the pool may add up to the size of the filesystem, or of the thin pool, times this number. |
 | `projectIdBase` | `1000000` | First project ID for volumes. |
+
+A `thinLvm` pool takes `name`, `volumeGroup`, `thinPool` and `overcommit`, and a `directory` pool
+takes the other keys. The install fails on a key of the other backend. With a `thinLvm` pool in
+the values, the agent pods mount `/dev` and `/run/lock/lvm` of the node.
 
 ### StorageClasses
 
@@ -131,6 +138,8 @@ Each item of `storageClasses` creates one StorageClass. The chart declares `loca
 | `dirMode` | `0770` | Permissions of the volume directory. |
 | `inodesPerGiB` | `0` (unlimited) | Files and directories allowed per GiB of volume size. |
 | `deleteGracePeriod` | `0` | How long a deleted volume stays in the trash of its pool, for example `30m`, `24h` or `7d`. See [Volume lifecycle](https://github.com/lazovskiy/local-path-csi/blob/main/docs/volume-lifecycle.md). |
+| `fsType` | `ext4` | Filesystem of the volumes of a `thinLvm` pool: `ext4` or `xfs`. A volume with `xfs` is at least 300 MiB large. A `directory` pool ignores it. |
+| `mountOptions` | none | Mount options of the volumes of a `thinLvm` pool. `discard` is always added; `nodiscard` and `ro` are refused. A claim of a `directory` pool with mount options is refused. |
 
 ### Controller
 

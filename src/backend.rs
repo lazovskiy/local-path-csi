@@ -7,15 +7,24 @@
 //! Every method waits for a disk: it is called through [`crate::blocking`].
 
 pub mod directory;
+pub mod thin_lvm;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{api, config, quota};
+use crate::{api, config, mount, quota};
 
 // A volume of any pool is created with these, and is put away as one of those.
 pub use crate::volumes::{Params, Trashed};
+
+/// How a pod is to see a volume.
+#[derive(Debug, Clone, Copy)]
+pub struct Access<'a> {
+    pub read_only: bool,
+    /// The mount options of the PersistentVolume.
+    pub options: &'a [String],
+}
 
 /// One pool of the node and the way it keeps its volumes.
 pub trait Backend: Send + Sync {
@@ -65,6 +74,25 @@ pub trait Backend: Send + Sync {
     /// Where the volume is mounted for pods: a volume mounted somewhere is in use.
     fn mounted_at(&self, mountinfo: &str, volume: &str) -> Vec<PathBuf>;
 
+    /// Whether a pod is to see the volume read-only, when its volume mount says `requested` and
+    /// the PersistentVolume has the mount options `options`. A pool that mounts nothing of its
+    /// own does not look at the options.
+    fn read_only(&self, requested: bool, _options: &[String]) -> bool {
+        requested
+    }
+
+    /// Shows the volume at `target`, where nothing is mounted. `source` is what
+    /// [`Backend::source`] gave for it. The mount is there as it was asked for, or it is not
+    /// there.
+    fn mount(&self, _volume: &str, source: &Path, target: &Path, access: &Access) -> io::Result<()> {
+        mount::bind(source, target, access.read_only)
+    }
+
+    /// Makes the mount of a volume at `target` read-only, or writable again.
+    fn remount(&self, target: &Path, access: &Access) -> io::Result<()> {
+        mount::set_read_only(target, access.read_only)
+    }
+
     /// Prepares the place a copy of the volume is received into, and returns it. Safe to
     /// repeat; a copy that was complete is complete no more.
     fn prepare_incoming(&self, volume: &str, mode: u32) -> io::Result<PathBuf>;
@@ -101,11 +129,13 @@ impl From<&config::Config> for Pools {
 impl Pools {
     pub fn new(config: &config::Config) -> Self {
         let all: Arc<[config::Pool]> = config.pools.clone().into();
-        let backends = config.pools.iter().map(|pool| {
+        let directories = config.pools.iter().map(|pool| {
             let backend = directory::Directory::new(pool.clone(), all.clone(), config.project_id_base);
             Arc::new(backend) as Arc<dyn Backend>
         });
-        Self(backends.collect())
+        let thin =
+            config.thin_pools.iter().map(|pool| Arc::new(thin_lvm::ThinLvm::new(pool.clone())) as Arc<dyn Backend>);
+        Self(directories.chain(thin).collect())
     }
 
     /// The pool of this name.

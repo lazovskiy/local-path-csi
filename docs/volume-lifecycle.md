@@ -31,6 +31,9 @@ mv <pool>/trash/<pv>.<expiry> <pool>/volumes/<pv>
 This works for a deleted volume, whose `LocalPathVolume` is gone. The agent then brings it back
 as described in [Volumes that come back](#volumes-that-come-back).
 
+In a thin pool of LVM the trash holds logical volumes, and a volume comes back with a rename of
+its logical volume. See [Pools on thin LVM](thin-lvm.md#the-trash).
+
 The trash also holds copies that volumes left behind when they moved to another node. Such a
 volume still has its `LocalPathVolume`, so a copy moved back is not brought back as a volume. If
 the copy is older than the volume the cluster uses, the agent moves it to the trash again.

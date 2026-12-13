@@ -387,9 +387,6 @@ The target reports a `Sync` to the operation named `<volume>-sync-<generation>`,
 of the `Sync` it took. The `Sync` of a migration has that name, with the generation after the
 fence: one `Sync` per volume and generation, as for the move of a `Floating` volume.
 
-Not tried yet: turning on `STAGE_UNSTAGE_VOLUME` on a cluster with volumes already mounted, for
-the thin-LVM backend.
-
 ## What is implemented
 
 The migration loop (`src/controller/migration.rs`) does every step above, for `Pinned` and

@@ -1,6 +1,7 @@
 //! local-path-csi: a CSI driver for node-local directory volumes.
 
-// What the kernel has no safe call for is in `quota`; nothing else talks to it in its own terms.
+// What the kernel has no safe call for is in `quota` and, for the one call that grows ext4, in
+// `tools`; nothing else talks to it in its own terms.
 #![deny(unsafe_code)]
 
 pub mod agent;
@@ -28,6 +29,8 @@ pub mod server;
 pub mod sightings;
 pub mod store;
 pub mod tls;
+#[allow(unsafe_code)]
+pub mod tools;
 pub mod transfer;
 pub mod volumes;
 

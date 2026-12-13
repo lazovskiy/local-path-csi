@@ -5,9 +5,10 @@ use std::collections::HashMap;
 
 use tonic::Status;
 
+use crate::backend::thin_lvm;
 use crate::csi::volume_capability;
 use crate::csi::volume_capability::access_mode;
-use crate::{api, csi};
+use crate::{api, csi, tools};
 
 /// StorageClass parameters.
 pub(super) const PARAM_POOL: &str = "pool";
@@ -36,24 +37,14 @@ pub(crate) fn check_access_type(capability: &csi::VolumeCapability) -> Result<()
     }
 }
 
-/// What a new volume may be asked to do: to be a directory, bind-mounted as it is, on one node.
-pub(super) fn check_capabilities(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
+/// What a volume of any pool may be asked to do: to be mounted, on one node.
+pub(super) fn check_access(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
     if capabilities.is_empty() {
         return Err(Status::invalid_argument("volume capabilities are required"));
     }
     for capability in capabilities {
         check_access_type(capability)?;
-        // The options of a mount are those of the filesystem of the pool, which the driver does
-        // not mount: taking them and applying none would be a silent lie.
-        if let Some(volume_capability::AccessType::Mount(mount)) = &capability.access_type
-            && !mount.mount_flags.is_empty()
-        {
-            return Err(Status::invalid_argument(format!(
-                "mount options {} are not supported: a volume is a directory of a filesystem that is mounted already, remove mountOptions from the StorageClass",
-                mount.mount_flags.join(",")
-            )));
-        }
-        // A directory on one node cannot be mounted on several nodes at once.
+        // A volume on one node cannot be mounted on several nodes at once.
         let mode = capability.access_mode.as_ref().map(|m| m.mode()).unwrap_or(access_mode::Mode::Unknown);
         match mode {
             access_mode::Mode::SingleNodeWriter
@@ -68,6 +59,129 @@ pub(super) fn check_capabilities(capabilities: &[csi::VolumeCapability]) -> Resu
         }
     }
     Ok(())
+}
+
+/// The mount options the capabilities ask for, each once, in the order they come.
+fn mount_flags(capabilities: &[csi::VolumeCapability]) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::new();
+    for capability in capabilities {
+        if let Some(volume_capability::AccessType::Mount(mount)) = &capability.access_type {
+            flags.extend(mount.mount_flags.iter().filter(|flag| !flags.contains(flag)).cloned().collect::<Vec<_>>());
+        }
+    }
+    flags
+}
+
+/// What a volume that is a directory may be asked to do: to be bind-mounted as it is, on one
+/// node.
+pub(super) fn check_capabilities(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
+    check_access(capabilities)?;
+    // The options of a mount are those of the filesystem of the pool, which the driver does
+    // not mount: taking them and applying none would be a silent lie.
+    let flags = mount_flags(capabilities);
+    if !flags.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "mount options {} are not supported: a volume is a directory of a filesystem that is mounted already, remove mountOptions from the StorageClass",
+            flags.join(",")
+        )));
+    }
+    Ok(())
+}
+
+/// The mount options a volume of a thin pool may be mounted with.
+fn check_mount_options(options: &[String]) -> Result<(), Status> {
+    let sorted = thin_lvm::mount_options(options).map_err(|refusal| Status::invalid_argument(refusal.to_string()))?;
+    // Every pod gets a mount of its own, and one of them cannot make the filesystem read-only
+    // for the others.
+    if sorted.read_only {
+        return Err(Status::invalid_argument(
+            "mount option ro is not supported: a pod gets a volume read-only with readOnly of its volume mount",
+        ));
+    }
+    if thin_lvm::options_tag(options).len() > thin_lvm::TAG {
+        return Err(Status::invalid_argument(format!(
+            "mount options {} are too long to be kept with the volume",
+            options.join(",")
+        )));
+    }
+    Ok(())
+}
+
+/// What the capabilities ask of a volume that is there.
+pub(super) fn check_capabilities_of(
+    volume: &api::LocalPathVolume,
+    capabilities: &[csi::VolumeCapability],
+) -> Result<(), Status> {
+    if !volume.spec.is_device() {
+        return check_capabilities(capabilities);
+    }
+    check_access(capabilities)?;
+    check_mount_options(&mount_flags(capabilities))
+}
+
+/// Makes `spec` the spec of a volume of a pool that keeps its volumes the way `pool` says, or
+/// refuses what such a pool cannot give. `pool` is the pool on the node of the volume as its
+/// agent reports it; a pool nobody has reported is taken for one of directories, and the
+/// volume waits for it as any other.
+pub(super) fn fit(
+    spec: &mut api::LocalPathVolumeSpec,
+    name: &str,
+    pool: Option<&api::PoolStatus>,
+    capabilities: &[csi::VolumeCapability],
+) -> Result<(), Status> {
+    let invalid = |problem: String| Status::invalid_argument(problem);
+    match pool.map(|pool| pool.backend).unwrap_or_default() {
+        api::PoolBackend::Directory => check_capabilities(capabilities),
+        api::PoolBackend::ThinLvm => {
+            let pool_name = &spec.pool;
+            // `<group>/<thin pool>`: the name of the volume becomes a part of names in the group.
+            let group = pool.and_then(|pool| pool.path.split_once('/')).map(|(group, _)| group).unwrap_or_default();
+            if !thin_lvm::valid_name(group, name) {
+                return Err(invalid(format!(
+                    "volume name {name:?} cannot be the name of a logical volume in volume group {group}: letters, digits, '+', '_', '.' and '-', and short enough for a device name"
+                )));
+            }
+            if spec.inodes_per_gib != 0 {
+                return Err(invalid(format!(
+                    "parameter {PARAM_INODES_PER_GIB}: pool {pool_name} makes a filesystem for every volume, which has its own number of inodes; remove the parameter"
+                )));
+            }
+            if spec.mobility == api::Mobility::Floating {
+                return Err(invalid(format!(
+                    "parameter {PARAM_MOBILITY}: a volume of pool {pool_name} is a thin logical volume and does not move between nodes, use Pinned"
+                )));
+            }
+            let asked = capabilities.iter().find_map(|capability| match &capability.access_type {
+                Some(volume_capability::AccessType::Mount(mount)) if !mount.fs_type.is_empty() => Some(&mount.fs_type),
+                _ => None,
+            });
+            let filesystem = asked.map(String::as_str).unwrap_or(thin_lvm::DEFAULT_FILESYSTEM);
+            if !tools::FILESYSTEMS.contains(&filesystem) {
+                return Err(invalid(format!(
+                    "filesystem {filesystem} is not supported: use {} in {PROVISIONER_PREFIX}fstype of the StorageClass",
+                    tools::FILESYSTEMS.join(" or ")
+                )));
+            }
+            if let Some(smallest) =
+                tools::smallest_filesystem(filesystem).filter(|smallest| spec.size_bytes < *smallest)
+            {
+                return Err(invalid(format!(
+                    "a volume with {filesystem} is at least {} MiB large, and {} bytes are asked for",
+                    smallest >> 20,
+                    spec.size_bytes
+                )));
+            }
+            let options = mount_flags(capabilities);
+            check_mount_options(&options)?;
+            spec.fs_type = Some(filesystem.to_string());
+            spec.mount_options = options;
+            Ok(())
+        }
+        api::PoolBackend::Unknown => Err(Status::failed_precondition(format!(
+            "pool {} on node {} keeps its volumes in a way this controller does not know: the agent of the node is newer",
+            spec.pool, spec.node
+        ))),
+    }
 }
 
 /// A claim for one pod only is recorded as such: a volume brought back from its directory gets
@@ -155,6 +269,9 @@ pub(super) fn parse_spec(
         access_mode,
         storage_class: None,
         claim,
+        fs_type: None,
+        volume_mode: api::VolumeMode::Filesystem,
+        mount_options: Vec::new(),
     };
     if spec.mode().is_none() {
         return Err(invalid(PARAM_DIR_MODE, format!("{:?} is not an octal mode like 0770", spec.dir_mode)));

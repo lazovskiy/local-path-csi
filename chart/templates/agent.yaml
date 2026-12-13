@@ -56,9 +56,15 @@ spec:
             # Where the agents of other nodes fetch volumes from.
             - name: POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          {{- if include "local-path-csi.thinLvm" . }}
+          # Not under /dev: with the devices of the node mounted there the file of the message
+          # would be made on the node.
+          terminationMessagePath: /termination-log
+          {{- end }}
           # Root and privileged: the agent bind-mounts volumes into the pod directories of the
           # kubelet (which takes Bidirectional propagation), sets quotas, and reads, writes and
-          # removes the files of any user.
+          # removes the files of any user. With a thin pool of LVM it also runs LVM, formats and
+          # mounts the logical volumes.
           securityContext:
             privileged: true
             runAsUser: 0
@@ -77,12 +83,28 @@ spec:
               mountPath: {{ .Values.kubeletDir }}/pods
               mountPropagation: Bidirectional
             {{- range $i, $pool := .Values.pools }}
+            {{- if eq ($pool.backend | default "directory") "directory" }}
             # What is mounted on the node under the path of a pool after the agent has started -
             # the disk of the pool itself, mounted late or again - reaches the agent: without the
             # propagation the agent would go on seeing the directory that was there before.
             - name: pool-{{ $i }}
               mountPath: {{ $pool.path }}
               mountPropagation: HostToContainer
+            {{- end }}
+            {{- end }}
+            {{- if include "local-path-csi.thinLvm" . }}
+            # The devices of the node: LVM reads the disks of the volume group there and makes
+            # the devices of the logical volumes, which the agent formats and mounts.
+            - name: dev
+              mountPath: /dev
+            # LVM of the agent and LVM of the node, run by hand, wait for each other on the locks
+            # in this directory.
+            - name: lvm-locks
+              mountPath: /run/lock/lvm
+            # Where the agent mounts a volume for itself: to set the permissions of a new one,
+            # and to grow the filesystem of one that pods have only read-only.
+            - name: mounts
+              mountPath: /run/local-path-csi
             {{- end }}
         - name: registrar
           image: {{ .Values.sidecars.registrar }}
@@ -115,10 +137,24 @@ spec:
           configMap:
             name: local-path-csi-agent
         {{- range $i, $pool := .Values.pools }}
+        {{- if eq ($pool.backend | default "directory") "directory" }}
         # Directory, not DirectoryOrCreate: a missing pool must not appear as an empty directory
         # on the root filesystem.
         - name: pool-{{ $i }}
           hostPath:
             path: {{ $pool.path }}
             type: Directory
+        {{- end }}
+        {{- end }}
+        {{- if include "local-path-csi.thinLvm" . }}
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: lvm-locks
+          hostPath:
+            path: /run/lock/lvm
+            type: DirectoryOrCreate
+        - name: mounts
+          emptyDir: {}
         {{- end }}

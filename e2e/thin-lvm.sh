@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Runs tests/thin_lvm.rs against a real volume group with a thin pool: a loop device inside a
+# privileged container, so no volume group of the host is touched. The container has no udev,
+# as the container of the agent has none.
+#
+#   e2e/thin-lvm.sh
+#
+# The kernel is the one of the host, and it needs the thin-provisioning target: the script
+# loads dm_thin_pool when it is not there, which takes root.
+#
+# Env: IMAGE (must have the same libc as the build host), CARGO_TARGET_DIR.
+set -Eeuo pipefail
+
+cd "$(dirname "$0")/.."
+IMAGE="${IMAGE:-docker.io/library/ubuntu:26.04}"
+
+if ! grep -q '^dm_thin_pool ' /proc/modules; then
+  sudo modprobe dm_thin_pool || { echo "the kernel has no dm_thin_pool module: modprobe dm_thin_pool failed" >&2; exit 1; }
+fi
+
+binary="$(cargo test --locked --no-run --test thin_lvm --message-format=json \
+  | python3 -I -c 'import json,sys
+for line in sys.stdin:
+    try: m = json.loads(line)
+    except ValueError: continue
+    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "thin_lvm":
+        print(m["executable"])')"
+[ -x "$binary" ] || { echo "test binary was not built" >&2; exit 1; }
+
+docker run --rm --privileged -v "$binary:/thin_lvm:ro" "$IMAGE" bash -Eeuo pipefail -c '
+  apt-get -qq update >/dev/null
+  apt-get -qq install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs e2fsprogs >/dev/null
+  group="lpcsi-test-$$-$RANDOM"
+  truncate -s 8G /pool.img
+  loop="$(losetup -f)"
+  # A loop device allocated after the container started has no node in its /dev.
+  [ -b "$loop" ] || mknod "$loop" b 7 "${loop#/dev/loop}"
+  losetup "$loop" /pool.img
+  cleanup() {
+    grep " /tmp/local-path-csi-thin/" /proc/self/mountinfo | cut -d" " -f5 | xargs -r umount || true
+    lvm vgchange -an "$group" >/dev/null 2>&1 || true
+    lvm vgremove -ff "$group" >/dev/null 2>&1 || true
+    losetup -d "$loop"
+  }
+  trap cleanup EXIT
+  # What the agent tells every command of LVM, for the commands run here and by the tests:
+  # there is no udev in this container either.
+  mkdir -p /etc/lvm
+  printf "activation {\n udev_sync = 0\n udev_rules = 0\n monitoring = 0\n}\nbackup {\n backup = 0\n archive = 0\n}\n" > /etc/lvm/lvmlocal.conf
+  lvm vgcreate -qq --metadatasize 16m "$group" "$loop"
+  lvm lvcreate -qq --type thin-pool --zero y -L 6G -n pool "$group"
+  echo "kernel $(uname -r), $(lvm version | head -1 | xargs), group $group on $loop"
+  LOCAL_PATH_CSI_TEST_GROUP="$group" /thin_lvm --ignored --test-threads=1
+'

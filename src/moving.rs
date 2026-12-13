@@ -930,6 +930,9 @@ mod tests {
             access_mode: Default::default(),
             storage_class: None,
             claim: None,
+            fs_type: None,
+            volume_mode: Default::default(),
+            mount_options: Vec::new(),
         };
         let mut volume = api::LocalPathVolume::new("pv-1", spec);
         volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
