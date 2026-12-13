@@ -5,13 +5,15 @@
 //! Every function here waits for a program: it is called through [`crate::blocking`].
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+
+use crate::blocks;
 
 /// What every LVM command is told. The container has no udev to wait for, so LVM makes the
 /// device nodes itself; nothing watches the volumes; and there is no place to keep backups of
@@ -199,6 +201,117 @@ pub fn report(group: &str, fresh: bool) -> io::Result<Arc<Report>> {
     Ok(report)
 }
 
+/// What tells a logical volume from every other, and from one that had its name before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub uuid: String,
+    /// The number the thin pool knows a thin volume by; `None` for anything else.
+    pub thin_id: Option<u64>,
+    /// The numbers of the device, when the volume is active.
+    pub device: Option<(u32, u32)>,
+    /// The node of the device, `/dev/mapper/<group>-<volume>`.
+    pub path: PathBuf,
+}
+
+/// What a report of `lvs -a` with the fields of an [`Identity`] says, by the name of the volume.
+/// The volumes LVM keeps for itself, the metadata of a thin pool among them, are there under
+/// their names without the brackets.
+pub fn parse_identities(json: &str) -> io::Result<HashMap<String, Identity>> {
+    let identity = |row: serde_json::Map<String, serde_json::Value>| {
+        let number = |field: &str| text(&row, field).parse::<u32>().ok();
+        let name = text(&row, "lv_name").trim_matches(['[', ']']).to_string();
+        let identity = Identity {
+            uuid: text(&row, "lv_uuid"),
+            thin_id: text(&row, "thin_id").parse().ok(),
+            device: number("lv_kernel_major").zip(number("lv_kernel_minor")),
+            path: PathBuf::from(text(&row, "lv_dm_path")),
+        };
+        (name, identity)
+    };
+    Ok(rows(json)?.into_iter().map(identity).collect())
+}
+
+/// The identities of the logical volumes of `group`, as LVM has them now.
+pub fn identities(group: &str) -> io::Result<HashMap<String, Identity>> {
+    let _one_at_a_time = locked();
+    let fields = "lv_name,lv_uuid,thin_id,lv_kernel_major,lv_kernel_minor,lv_dm_path";
+    parse_identities(&lvm("lvs", &["-a", "--reportformat", "json", "-o", fields, group])?)
+}
+
+/// One snapshot of the metadata of a thin pool at a time on a node: a pool has room for one.
+static METADATA: Mutex<()> = Mutex::new(());
+
+/// What a copy lacks of the thin volume `snapshot`, when it equals the thin volume `base`, or
+/// when it has nothing: `thin_delta` of the two, or `thin_dump` of the one. Both are numbers of
+/// the pool whose device is `pool_device` and whose metadata is the device `metadata`;
+/// `size_bytes` is the size of `snapshot`.
+///
+/// The programs read a snapshot of the metadata, which the pool keeps while they run: the pool
+/// itself goes on changing. One that was left reserved - by an agent that died here - is
+/// released, and reserved anew.
+pub fn thin_changes(
+    pool_device: &str,
+    metadata: &Path,
+    base: Option<u64>,
+    snapshot: u64,
+    size_bytes: u64,
+) -> io::Result<Vec<blocks::Change>> {
+    let _one_at_a_time = METADATA.lock().unwrap_or_else(PoisonError::into_inner);
+    let message = |what: &str| run("dmsetup", &["message", pool_device, "0", what]).map(drop);
+    if message("reserve_metadata_snap").is_err() {
+        let _ = message("release_metadata_snap");
+        message("reserve_metadata_snap")?;
+    }
+    let read = read_thin_changes(metadata, base, snapshot, size_bytes);
+    let released = message("release_metadata_snap");
+    let changes = read?;
+    released?;
+    Ok(changes)
+}
+
+fn read_thin_changes(
+    metadata: &Path,
+    base: Option<u64>,
+    snapshot: u64,
+    size_bytes: u64,
+) -> io::Result<Vec<blocks::Change>> {
+    let (program, mut args) = match base {
+        Some(base) => ("thin_delta", vec!["--snap1".to_string(), base.to_string(), "--snap2".into()]),
+        None => ("thin_dump", vec!["--dev-id".to_string()]),
+    };
+    args.push(snapshot.to_string());
+    let mut child = Command::new(program)
+        .arg("--metadata-snap")
+        .args(&args)
+        .arg(metadata)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("{program}: {e}")))?;
+    let (output, errors) = (child.stdout.take(), child.stderr.take());
+    // Read next to the output: a program that fills the pipe of its errors would wait for it
+    // to be read, with its output not at its end.
+    let complaints = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut errors) = errors {
+            let _ = errors.read_to_end(&mut text);
+        }
+        text
+    });
+    // A volume with millions of blocks has as many lines: they are read as they come. An output
+    // that is given up on is closed, and the program ends on that.
+    let changes = output
+        .ok_or_else(|| io::Error::other(format!("{program} was started without its output")))
+        .and_then(|output| blocks::read_changes(io::BufReader::new(output), size_bytes));
+    let status = child.wait()?;
+    let complaints = complaints.join().unwrap_or_default();
+    if !status.success() {
+        return Err(io::Error::other(format!("{program} {}: {}", args.join(" "), said(&complaints, b""))));
+    }
+    changes.map_err(|e| io::Error::new(e.kind(), format!("{program}: {e}")))
+}
+
 /// Runs an LVM command that changes `group`: what was known of the group is known no more.
 pub fn change(group: &str, command: &str, args: &[&str]) -> io::Result<()> {
     let mut lvm_state = locked();
@@ -301,6 +414,19 @@ struct XfsGeometry {
 struct XfsGrow {
     newblocks: u64,
     imaxpct: u32,
+}
+
+/// `BLKDISCARD`, `_IO(0x12, 119)`: lets a range of a block device go.
+const BLKDISCARD: libc::c_ulong = 0x1277;
+
+/// Lets `length` bytes of the block device `device` go, from `offset` on: the device gives the
+/// blocks that lie in the range as a whole back to where it has them from.
+pub fn discard(device: &std::fs::File, offset: u64, length: u64) -> io::Result<()> {
+    let span = [offset, length];
+    // SAFETY: the ioctl reads two `__u64` at the address it is given, and `span` is two that
+    // live across the call.
+    let rc = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(device), BLKDISCARD as _, &span as *const [u64; 2]) };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// What the superblock of an ext4 filesystem, the 1024 bytes at offset 1024 of its device, says
@@ -453,6 +579,28 @@ mod tests {
         assert!(!trashed.active);
         assert_eq!((trashed.device, trashed.data_percent), (None, None));
         assert_eq!(trashed.tags, ["used=4096"]);
+    }
+
+    #[test]
+    fn identities_are_read_with_the_volumes_lvm_keeps_for_itself() {
+        // What LVM 2.03.35 printed with -a for a group with a thin pool, a volume and a snapshot
+        // of it that is not active.
+        let report = r#"{"report": [{"lv": [
+            {"lv_name":"pool", "lv_uuid":"ct66JI-cOY0-3b2y-UD4b-DGmf-YKH4-mSlr3e", "thin_id":"", "lv_kernel_major":"252", "lv_kernel_minor":"3", "lv_dm_path":"/dev/mapper/lpcsi-pool"},
+            {"lv_name":"[pool_tmeta]", "lv_uuid":"0nLkcy-FYQu-4Smw-iZ7Q-1d9c-Aoq6-PQ1Wlh", "thin_id":"", "lv_kernel_major":"252", "lv_kernel_minor":"0", "lv_dm_path":"/dev/mapper/lpcsi-pool_tmeta"},
+            {"lv_name":"snap.pv-1.1765630000", "lv_uuid":"vpd8mf-KsLZ-ipeA-k0l1-T0ed-bDiY-VHFNSr", "thin_id":"2", "lv_kernel_major":"-1", "lv_kernel_minor":"-1", "lv_dm_path":"/dev/mapper/lpcsi-snap.pv--1.1765630000"},
+            {"lv_name":"vol.pv-1", "lv_uuid":"UVGUYq-r1lq-U3rB-lJKH-nPgV-cr0f-XXdJ0g", "thin_id":"1", "lv_kernel_major":"252", "lv_kernel_minor":"4", "lv_dm_path":"/dev/mapper/lpcsi-vol.pv--1"}
+        ]}]}"#;
+        let identities = parse_identities(report).unwrap();
+        let volume = &identities["vol.pv-1"];
+        assert_eq!((volume.uuid.as_str(), volume.thin_id), ("UVGUYq-r1lq-U3rB-lJKH-nPgV-cr0f-XXdJ0g", Some(1)));
+        assert_eq!(volume.device, Some((252, 4)));
+        let snapshot = &identities["snap.pv-1.1765630000"];
+        assert_eq!((snapshot.thin_id, snapshot.device), (Some(2), None), "not active: no device");
+        let metadata = &identities["pool_tmeta"];
+        assert_eq!((metadata.thin_id, metadata.device), (None, Some((252, 0))));
+        assert_eq!(metadata.path, Path::new("/dev/mapper/lpcsi-pool_tmeta"));
+        assert_eq!(identities["pool"].thin_id, None);
     }
 
     #[test]

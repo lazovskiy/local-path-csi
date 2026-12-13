@@ -14,6 +14,7 @@ use local_path_csi as app;
 
 use app::backend::thin_lvm::ThinLvm;
 use app::backend::{Access, Backend, Params};
+use app::blocks::{self, Volumes};
 use app::{api, config, pool, quota};
 
 const MIB: u64 = 1 << 20;
@@ -410,4 +411,301 @@ fn logical_volumes_of_other_names_and_pools_are_not_the_drivers() {
     assert!(!listed.iter().any(|name| name == "pv-elsewhere" || name == "backup"), "{listed:?}");
     assert_eq!(seen, (false, false));
     assert!(trashed.iter().all(|(kept, _)| kept.volume != "pv-elsewhere"));
+}
+
+/// A second thin pool in the group of the test, whose blocks are of another size than the ones
+/// of the first: what a volume travels to. Removed with `remove_pool`.
+fn other_pool(name: &str) -> ThinLvm {
+    let _ = Command::new("lvm").args(["lvremove", "-f", "-qq", &format!("{}/{name}", group())]).output();
+    lvm(&[
+        "lvcreate",
+        "--yes",
+        "-qq",
+        "--type",
+        "thin-pool",
+        "--zero",
+        "y",
+        "--chunksize",
+        "256k",
+        "-L",
+        "600m",
+        "-n",
+        name,
+        &group(),
+    ]);
+    ThinLvm::new(settings(name))
+}
+
+fn remove_pool(name: &str) {
+    lvm(&["lvremove", "-f", "-qq", &format!("{}/{name}", group())]);
+}
+
+/// Bytes no two calls with different seeds have alike.
+fn noise(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect()
+}
+
+/// Writes a file and has it on the disk before it returns.
+fn write_file(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// The stream of a pass or of a comparison, as the node with the volume would send it.
+fn stream_of(pass: &blocks::Pass, compare: bool) -> Vec<u8> {
+    let mut stream = Vec::new();
+    let asked = blocks::Asked { compare, ..Default::default() };
+    blocks::send(&blocks::open(&pass.device, false).unwrap(), &pass.changes, &asked, &mut stream).unwrap();
+    stream
+}
+
+/// One pass of `volume` from `source` to `target`, the way two agents make it: the copy is
+/// brought from the snapshot it equals to a new one. Returns what the node with the volume
+/// said of its stream, and what the stream did to the copy.
+fn pass(
+    source: &ThinLvm,
+    target: &ThinLvm,
+    volume: &str,
+    at_rest: bool,
+) -> std::io::Result<(blocks::Described, blocks::Received)> {
+    let have = target.base(volume)?;
+    let pass = source.snapshot(volume, have.as_deref(), at_rest)?;
+    let stream = stream_of(&pass, false);
+    source.rest(volume);
+    let described = pass.described;
+    let device = target.open(volume, described.size_bytes, described.base.is_none())?;
+    let copy = blocks::open(&device, true)?;
+    let received = blocks::receive(&mut stream.as_slice(), &copy, described.size_bytes, None)?;
+    target.confirm(volume, &described.token)?;
+    Ok((described, received))
+}
+
+/// Compares the whole of the copy of `volume` on `target` with the snapshot it equals on `source`.
+fn compare(source: &ThinLvm, target: &ThinLvm, volume: &str) -> std::io::Result<blocks::Received> {
+    let token = target.base(volume)?.expect("the copy equals a snapshot");
+    let kept = source.kept(volume, &token)?;
+    let stream = stream_of(&kept, true);
+    source.rest(volume);
+    let copy = target.copy(volume)?;
+    let device = blocks::open(&copy.device, false)?;
+    blocks::receive(&mut stream.as_slice(), &device, copy.size_bytes, Some(&copy.mapped))
+}
+
+/// The snapshots the group has of `volume`.
+fn snapshots_of(volume: &str) -> Vec<String> {
+    let output = Command::new("lvm").args(["lvs", "--noheadings", "-o", "lv_name", &group()]).output().unwrap();
+    let names = String::from_utf8_lossy(&output.stdout).into_owned();
+    names
+        .lines()
+        .map(str::trim)
+        .filter(|name| name.starts_with(&format!("snap.{volume}.")))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn volume_travels_to_another_thin_pool_as_blocks() {
+    let (source, target) = (backend(), other_pool("pool-travels"));
+    let volume = "pv-travels";
+    let size = 256 * MIB;
+    let made = passport(volume, "ext4", size, &["noatime"]);
+    ensure(&source, &made).unwrap();
+    let at = self::target("travels-source");
+    publish(&source, volume, &at, false, &[]).unwrap();
+    write_file(&at.join("first"), &noise(1, 8 * MIB as usize));
+    assert_eq!(target.base(volume).unwrap(), None);
+    assert!(!target.arrived(volume).unwrap());
+
+    // The first pass, while a pod has the volume: everything the snapshot has.
+    let (first, whole) = pass(&source, &target, volume, false).unwrap();
+    assert_eq!((first.base.as_deref(), first.size_bytes), (None, size));
+    assert!(whole.written_bytes >= 8 * MIB && whole.written_bytes < size, "{whole:?}");
+    assert_eq!(target.base(volume).unwrap().as_deref(), Some(first.token.as_str()));
+    assert_eq!(target.incoming().unwrap(), [volume]);
+    assert_eq!(source.snapshotted().unwrap(), [volume]);
+    assert!(target.received_bytes(volume).unwrap().is_some_and(|bytes| bytes >= 8 * MIB));
+    assert!(!target.arrived(volume).unwrap(), "a copy that is not sealed has not arrived");
+
+    // The pod goes on: one file comes, one goes, and its blocks go back to the pool.
+    let second = noise(2, 4 * MIB as usize);
+    write_file(&at.join("second"), &second);
+    fs::remove_file(at.join("first")).unwrap();
+    assert!(Command::new("fstrim").arg(&at).status().unwrap().success());
+
+    // The second pass brings what differs from the snapshot the copy equals, and lets go
+    // what the volume has let go.
+    let (delta, changed) = pass(&source, &target, volume, false).unwrap();
+    assert_eq!(delta.base.as_deref(), Some(first.token.as_str()));
+    assert_ne!(delta.token, first.token);
+    assert!(changed.written_bytes >= 4 * MIB && changed.written_bytes < whole.written_bytes, "{changed:?}");
+    assert!(changed.discarded_bytes >= 4 * MIB, "the blocks of the removed file: {changed:?}");
+    assert_eq!(snapshots_of(volume).len(), 2, "the snapshot the copy equalled stays until the next pass");
+
+    // The whole of the copy is what the snapshot is.
+    let compared = compare(&source, &target, volume).unwrap();
+    assert!(compared.compared_bytes >= 4 * MIB, "{compared:?}");
+
+    // The last pass is made of a volume nothing has mounted, and of no other.
+    let busy = source.snapshot(volume, Some(&delta.token), true).err().expect("the volume is mounted");
+    assert_eq!(busy.kind(), ErrorKind::ResourceBusy, "{busy}");
+    assert!(busy.to_string().contains("travels-source"), "{busy}");
+    assert_eq!(snapshots_of(volume).len(), 2, "a refusal touches no snapshot");
+    write_file(&at.join("third"), b"written before the pod was gone");
+    unpublish(&at);
+    let (last, _) = pass(&source, &target, volume, true).unwrap();
+    assert_eq!(last.base.as_deref(), Some(delta.token.as_str()));
+    assert_eq!(snapshots_of(volume).len(), 2, "the one the copy equalled before that pass is gone");
+
+    // Sealed, the copy has arrived, with the passport of the volume.
+    let moved = api::Passport { moves: 1, ..made.clone() };
+    target.seal_incoming(volume, &moved.to_json()).unwrap();
+    assert!(target.arrived(volume).unwrap());
+    assert_eq!(target.base(volume).unwrap().as_deref(), Some(last.token.as_str()), "what it equals is kept");
+
+    // The node that had the volume puts it away: its snapshots go with it. Here both pools are
+    // in one group, and the copy cannot take the name of the volume before that.
+    source.remove(volume).unwrap();
+    assert!(snapshots_of(volume).is_empty());
+    assert_eq!(source.snapshotted().unwrap(), Vec::<String>::new());
+
+    // The copy becomes the volume.
+    target.accept(volume).unwrap();
+    target.accept(volume).unwrap();
+    assert!(target.exists(volume).unwrap() && !target.arrived(volume).unwrap());
+    assert_eq!(target.incoming().unwrap(), Vec::<String>::new());
+    assert_eq!(reported(&format!("vol.{volume}"), "pool_lv").as_deref(), Some("pool-travels"));
+    let read = api::Passport::parse(&target.passport(volume).unwrap()).unwrap();
+    assert_eq!(read.moves, 1);
+    ensure(&target, &moved).unwrap();
+    let tags = reported(&format!("vol.{volume}"), "lv_tags").unwrap();
+    assert!(!tags.contains("sealed") && !tags.contains("base="), "the tags of the copy are gone: {tags}");
+
+    let at = self::target("travels-target");
+    publish(&target, volume, &at, false, &["noatime"]).unwrap();
+    assert!(fs::read(at.join("second")).unwrap() == second);
+    assert_eq!(fs::read(at.join("third")).unwrap(), b"written before the pod was gone");
+    assert!(!at.join("first").exists());
+    assert_eq!(fs::metadata(&at).unwrap().permissions().mode() & 0o7777, 0o750, "the mode of the root came along");
+    unpublish(&at);
+    target.remove(volume).unwrap();
+    remove_pool("pool-travels");
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn copy_that_differs_from_the_volume_is_found_by_the_comparison() {
+    use std::os::unix::fs::FileExt;
+    let (source, target) = (backend(), other_pool("pool-compared"));
+    let volume = "pv-compared";
+    let size = 128 * MIB;
+    ensure(&source, &passport(volume, "ext4", size, &[])).unwrap();
+    let (described, _) = pass(&source, &target, volume, true).unwrap();
+    compare(&source, &target, volume).unwrap();
+    let copy = target.copy(volume).unwrap();
+    assert!(copy.size_bytes >= size);
+    let kept = source.kept(volume, &described.token).unwrap();
+    source.rest(volume);
+    let has = blocks::written(&kept.changes);
+
+    // A block the stream never named has changed in the copy: the first one, which every
+    // filesystem has.
+    let device = fs::OpenOptions::new().read(true).write(true).open(&copy.device).unwrap();
+    let mut original = vec![0u8; 4096];
+    device.read_exact_at(&mut original, 0).unwrap();
+    device.write_all_at(&[0xff; 4096], 0).unwrap();
+    device.sync_all().unwrap();
+    let differs = compare(&source, &target, volume).unwrap_err();
+    assert_eq!(differs.kind(), ErrorKind::InvalidData, "{differs}");
+    assert!(differs.to_string().contains("differs from the volume"), "{differs}");
+    device.write_all_at(&original, 0).unwrap();
+    device.sync_all().unwrap();
+    compare(&source, &target, volume).unwrap();
+
+    // The copy holds something where the volume holds nothing: in the first megabyte the
+    // volume has not mapped.
+    let free = has.windows(2).map(|pair| (pair[0].end(), pair[1].offset)).find(|(end, next)| next - end >= MIB);
+    let (stray, _) = free.expect("a filesystem with nothing in it has room between its parts");
+    device.write_all_at(&[1; 4096], stray).unwrap();
+    device.sync_all().unwrap();
+    let extra = compare(&source, &target, volume).unwrap_err();
+    assert_eq!(extra.kind(), ErrorKind::InvalidData, "{extra}");
+    assert!(extra.to_string().contains(&format!("byte {stray}")), "{extra}");
+    drop(device);
+
+    target.discard_incoming(volume).unwrap();
+    target.discard_incoming(volume).unwrap();
+    assert_eq!(target.incoming().unwrap(), Vec::<String>::new());
+    // Nobody copies the volume any more: its snapshots are of no use.
+    assert_eq!(source.snapshotted().unwrap(), [volume]);
+    source.forget(volume).unwrap();
+    source.forget(volume).unwrap();
+    assert!(snapshots_of(volume).is_empty());
+    source.remove(volume).unwrap();
+    remove_pool("pool-compared");
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn pass_that_was_cut_short_leaves_a_copy_that_starts_anew() {
+    let (source, target) = (backend(), other_pool("pool-cut"));
+    let volume = "pv-cut";
+    let size = 400 * MIB;
+    ensure(&source, &passport(volume, "xfs", size, &[])).unwrap();
+    let at = self::target("cut");
+    publish(&source, volume, &at, false, &[]).unwrap();
+    write_file(&at.join("first"), &noise(3, 4 * MIB as usize));
+    let (first, _) = pass(&source, &target, volume, false).unwrap();
+    let kept = noise(4, 6 * MIB as usize);
+    write_file(&at.join("second"), &kept);
+
+    // The second pass dies in the middle: the node that receives got a part of the stream.
+    let have = target.base(volume).unwrap();
+    assert_eq!(have.as_deref(), Some(first.token.as_str()));
+    let begun = source.snapshot(volume, have.as_deref(), false).unwrap();
+    let stream = stream_of(&begun, false);
+    source.rest(volume);
+    let device = target.open(volume, begun.described.size_bytes, false).unwrap();
+    let cut = &stream[..stream.len() / 2];
+    let copy = blocks::open(&device, true).unwrap();
+    let died = blocks::receive(&mut &cut[..], &copy, begun.described.size_bytes, None).unwrap_err();
+    assert_eq!(died.kind(), ErrorKind::UnexpectedEof, "{died}");
+    drop(copy);
+    // The copy is between two snapshots, and says that it equals none.
+    assert_eq!(target.base(volume).unwrap(), None);
+
+    // The next pass starts from nothing, and the snapshots of the passes before it are gone.
+    unpublish(&at);
+    let (again, whole) = pass(&source, &target, volume, true).unwrap();
+    assert_eq!(again.base, None);
+    assert!(whole.written_bytes >= 10 * MIB, "{whole:?}");
+    assert_eq!(snapshots_of(volume).len(), 1);
+    compare(&source, &target, volume).unwrap();
+
+    let made = passport(volume, "xfs", size, &[]);
+    target.seal_incoming(volume, &made.to_json()).unwrap();
+    // Put away instead of removed: the snapshots go all the same.
+    source.trash(volume, 4_000_000_000).unwrap();
+    assert!(snapshots_of(volume).is_empty());
+    target.accept(volume).unwrap();
+    ensure(&target, &made).unwrap();
+    let at = self::target("cut-target");
+    publish(&target, volume, &at, false, &[]).unwrap();
+    assert!(fs::read(at.join("second")).unwrap() == kept);
+    unpublish(&at);
+    target.remove(volume).unwrap();
+    for (entry, _) in source.trashed().unwrap().into_iter().filter(|(entry, _)| entry.volume == volume) {
+        source.purge(&entry).unwrap();
+    }
+    remove_pool("pool-cut");
 }

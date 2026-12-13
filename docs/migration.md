@@ -84,7 +84,9 @@ The migration fails at once, before anything is copied, when:
   webhook: it does not ask for the label of the volume. Convert it with
   [`hack/convert-pv.sh`](../hack/README.md);
 - the agent of the target or of the old node does not report, or runs an older version;
-- the pool of a volume on the target is not ready or has no room for the volumes.
+- the pool of a volume on the target is not ready or has no room for the volumes;
+- the pool of a volume on the target keeps its volumes another way: a volume of a directory pool
+  does not move to a [thin pool of LVM](thin-lvm.md#volumes-that-move), nor the other way round.
 
 ## When the move is called back
 

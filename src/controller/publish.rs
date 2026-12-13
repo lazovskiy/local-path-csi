@@ -111,7 +111,7 @@ impl<S: store::Store> ControllerService<S> {
             let (pool, size) = (&volume.spec.pool, volume.spec.size_bytes);
             let sent = {
                 let _placing = self.placing.lock().await;
-                match self.free_bytes(node, pool).await? {
+                match self.room_for(node, &volume).await? {
                     Ok(free) if free >= size => Ok(self.store.set_target(&volume, node).await?),
                     Ok(free) => Err(format!("pool {pool} there has {free} bytes left, the volume takes {size}")),
                     Err(closed) => Err(closed.to_string()),

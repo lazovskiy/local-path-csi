@@ -146,11 +146,6 @@ pub(super) fn fit(
                     "parameter {PARAM_INODES_PER_GIB}: pool {pool_name} makes a filesystem for every volume, which has its own number of inodes; remove the parameter"
                 )));
             }
-            if spec.mobility == api::Mobility::Floating {
-                return Err(invalid(format!(
-                    "parameter {PARAM_MOBILITY}: a volume of pool {pool_name} is a thin logical volume and does not move between nodes, use Pinned"
-                )));
-            }
             let asked = capabilities.iter().find_map(|capability| match &capability.access_type {
                 Some(volume_capability::AccessType::Mount(mount)) if !mount.fs_type.is_empty() => Some(&mount.fs_type),
                 _ => None,

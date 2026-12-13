@@ -454,6 +454,15 @@ pub struct LocalCSIAgentOperationStatus {
     /// Why the copy is not being made, or why the last attempt failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Of a copy that is made as blocks: the snapshot on the node with the data that the copy
+    /// equals, its uuid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Of a copy that is made as blocks: when the whole of it was compared with that snapshot,
+    /// RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
+    #[schemars(schema_with = "time_schema")]
+    pub verified_at: Option<Time>,
 }
 
 /// What an agent can do, as it declares in the report of its node.

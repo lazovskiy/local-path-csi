@@ -9,6 +9,9 @@
 //! A `Copy` fetches a volume that pods still write to, into the same place: the `Sync` that
 //! follows it has only what changed since to bring over. A `Cancel` stops the chain it belongs
 //! to on the node and removes the copy.
+//!
+//! How the data travels is up to the pool. A volume that is a directory is fetched with rsync;
+//! one that is a block device is fetched as the blocks its copy lacks ([`crate::blocks`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -24,7 +27,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::{api, backend, config, metrics, tls, transfer, volumes};
+use crate::{api, backend, blocks, config, locks, metrics, tls, transfer, volumes};
 
 /// How often the receiving node reports how much of a volume has arrived.
 const PROGRESS: Duration = Duration::from_secs(10);
@@ -130,6 +133,16 @@ pub enum Refusal {
     NotAsked { operation: String, asker: String, volume: String, holder: String },
     #[error("volume {volume} has changed or moved since operation {operation} was asked for")]
     Outdated { operation: String, volume: String },
+    #[error("volume {volume} of pool {pool} on node {holder} is a directory, and is not given out as blocks")]
+    NotBlocks { volume: String, pool: String, holder: String },
+    #[error("volume {volume} of pool {pool} on node {holder} is a block device, and is not given out as files")]
+    NotFiles { volume: String, pool: String, holder: String },
+    #[error("node {holder} is asked to compare volume {volume} and is not told with which of its snapshots")]
+    NoToken { volume: String, holder: String },
+    /// The snapshot of the volume could not be made or read; `error` says why, a volume that is
+    /// still mounted among the reasons.
+    #[error("node {holder}: {error}")]
+    Snapshot { holder: String, error: String },
 }
 
 /// The volume, when the node `holder` may give it out to the node `asker` for `operation`, a
@@ -254,7 +267,10 @@ impl transfer::Gate for Holder {
     async fn admit(&self, node: &str, certificate: &[u8], volume: &str) -> Result<PathBuf, Refusal> {
         // Read anew: who may have the volume is decided by what the cluster says now.
         self.known(node, certificate, volume).await?;
-        self.at_rest(node, volume).await
+        let _publishing_waits = locks::volume(volume).await;
+        let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
+        let record = may_fetch(record.as_ref(), volume, &self.node, node)?;
+        self.directory(&record.spec.pool, volume, true).await
     }
 
     async fn admit_operation(
@@ -265,6 +281,45 @@ impl transfer::Gate for Holder {
         operation: &str,
     ) -> Result<PathBuf, Refusal> {
         self.known(node, certificate, volume).await?;
+        let _publishing_waits = locks::volume(volume).await;
+        let (record, at_rest) = self.allowed(node, volume, operation).await?;
+        self.directory(&record.spec.pool, volume, at_rest).await
+    }
+
+    async fn admit_blocks(
+        &self,
+        node: &str,
+        certificate: &[u8],
+        volume: &str,
+        operation: &str,
+        asked: &blocks::Asked,
+    ) -> Result<transfer::Outgoing, String> {
+        let admitted = async {
+            self.known(node, certificate, volume).await?;
+            // Kept until the snapshot of a volume at rest is made: a pod is given the volume
+            // before that, and is seen here, or after it, and then learns that the volume is
+            // sent elsewhere. A snapshot of a volume in use holds up no pod.
+            let publishing_waits = locks::volume(volume).await;
+            let (record, at_rest) = self.allowed(node, volume, operation).await?;
+            let _publishing_waits = at_rest.then_some(publishing_waits);
+            let (pools, holder, pool_name) = (self.pools.clone(), self.node.clone(), record.spec.pool.clone());
+            let (volume, asked) = (volume.to_string(), asked.clone());
+            crate::blocking(move || snapshot(&pools, &holder, &pool_name, &volume, &asked, at_rest)).await
+        };
+        // A refusal crosses the wire as a text.
+        admitted.await.map_err(|refusal: Refusal| refusal.to_string())
+    }
+}
+
+impl Holder {
+    /// The volume as the API server has it now, when `node` may have it for `operation`, and
+    /// whether nothing here may have it mounted for that.
+    async fn allowed(
+        &self,
+        node: &str,
+        volume: &str,
+        operation: &str,
+    ) -> Result<(api::LocalPathVolume, bool), Refusal> {
         let asked = self.operations.get_opt(operation).await.map_err(self.api_error())?;
         let Some(asked) = asked else { return Err(Refusal::NoOperation(operation.to_string())) };
         let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
@@ -275,25 +330,68 @@ impl transfer::Gate for Holder {
                 (may_finish(record.as_ref(), &asked, volume, &self.node, node)?, true)
             }
             // A `Sync` of a volume that follows its pod is given out as every move is.
-            _ => return self.at_rest(node, volume).await,
+            _ => (may_fetch(record.as_ref(), volume, &self.node, node)?, true),
         };
+        Ok((record.clone(), at_rest))
+    }
 
-        let (pools, holder, pool_name, volume) =
-            (self.pools.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
+    /// The directory of `volume` in `pool_name`, when it is there and, if `at_rest`, nothing
+    /// has it mounted.
+    async fn directory(&self, pool_name: &str, volume: &str, at_rest: bool) -> Result<PathBuf, Refusal> {
+        let (pools, holder) = (self.pools.clone(), self.node.clone());
+        let (pool_name, volume) = (pool_name.to_string(), volume.to_string());
         crate::blocking(move || directory(&pools, &holder, &pool_name, &volume, at_rest)).await
     }
 }
 
-impl Holder {
-    /// The directory of `volume`, when it is sent to `node` and nothing uses it.
-    async fn at_rest(&self, node: &str, volume: &str) -> Result<PathBuf, Refusal> {
-        let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
-        let record = may_fetch(record.as_ref(), volume, &self.node, node)?;
-
-        let (pools, holder, pool_name, volume) =
-            (self.pools.clone(), self.node.clone(), record.spec.pool.clone(), volume.to_string());
-        crate::blocking(move || directory(&pools, &holder, &pool_name, &volume, true)).await
+/// The pool `pool_name` of this node, `holder`, when it can be read from; `Err` is the refusal.
+fn ready_pool<'a>(
+    pools: &'a backend::Pools,
+    holder: &str,
+    pool_name: &str,
+    mountinfo: &str,
+) -> Result<&'a Arc<dyn backend::Backend>, Refusal> {
+    let (holder, pool_name) = (holder.to_string(), pool_name.to_string());
+    let Some(pool) = pools.get(&pool_name) else { return Err(Refusal::NoPool { holder, pool: pool_name }) };
+    let state = pool.examine(mountinfo).state;
+    if state != api::PoolState::Ready {
+        return Err(Refusal::PoolNotReady { holder, pool: pool_name, state });
     }
+    Ok(pool)
+}
+
+/// A snapshot of `volume` on this node, `holder`, with what the copy that `asked` describes
+/// lacks of it; `Err` is the refusal. With `at_rest` nothing may have the volume mounted.
+/// Everything here waits for a disk.
+fn snapshot(
+    pools: &backend::Pools,
+    holder: &str,
+    pool_name: &str,
+    volume: &str,
+    asked: &blocks::Asked,
+    at_rest: bool,
+) -> Result<transfer::Outgoing, Refusal> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| Refusal::Mountinfo(e.to_string()))?;
+    let pool = ready_pool(pools, holder, pool_name, &mountinfo)?;
+    let (holder, name) = (holder.to_string(), volume.to_string());
+    let Some(volumes) = pool.blocks() else {
+        return Err(Refusal::NotBlocks { volume: name, pool: pool_name.to_string(), holder });
+    };
+    let pass = match (asked.compare, asked.have.as_deref()) {
+        (true, Some(token)) => volumes.kept(volume, token),
+        (true, None) => return Err(Refusal::NoToken { volume: name, holder }),
+        (false, have) => volumes.snapshot(volume, have, at_rest),
+    };
+    let pass = pass.map_err(|e| Refusal::Snapshot { holder, error: e.to_string() })?;
+    let after = {
+        let pool = pool.clone();
+        move || {
+            if let Some(volumes) = pool.blocks() {
+                volumes.rest(&name);
+            }
+        }
+    };
+    Ok(transfer::Outgoing { pass, after: Box::new(after) })
 }
 
 /// The directory of `volume` on this node, `holder`, when it is there and, if `at_rest`, nothing
@@ -305,14 +403,11 @@ fn directory(
     volume: &str,
     at_rest: bool,
 ) -> Result<PathBuf, Refusal> {
-    let (holder, volume_name) = (holder.to_string(), volume.to_string());
-    let Some(pool) = pools.get(pool_name) else {
-        return Err(Refusal::NoPool { holder, pool: pool_name.to_string() });
-    };
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| Refusal::Mountinfo(e.to_string()))?;
-    let state = pool.examine(&mountinfo).state;
-    if state != api::PoolState::Ready {
-        return Err(Refusal::PoolNotReady { holder, pool: pool_name.to_string(), state });
+    let pool = ready_pool(pools, holder, pool_name, &mountinfo)?;
+    let (holder, volume_name) = (holder.to_string(), volume.to_string());
+    if pool.blocks().is_some() {
+        return Err(Refusal::NotFiles { volume: volume_name, pool: pool_name.to_string(), holder });
     }
     // A volume the pool cannot be asked about is not given out.
     let Some(directory) = pool.source(volume).ok().flatten() else {
@@ -673,7 +768,12 @@ async fn receive(context: Arc<Context>, fetch: Fetch) -> Option<i64> {
                 metrics::count(&context.counters.transfers_failed);
                 tracing::warn!(volume = %name, %source, %error, "cannot fetch the volume, trying again");
                 let message = Some(error.to_string());
-                let failed = Progress { state: api::TransferState::Failed, received_bytes: None, message };
+                let failed = Progress {
+                    state: api::TransferState::Failed,
+                    received_bytes: None,
+                    message,
+                    proof: Proof::default(),
+                };
                 if let Err(e) = report(&context, &fetch, generation, failed).await {
                     tracing::warn!(volume = %name, error = %e, "cannot report the failure");
                 }
@@ -687,6 +787,17 @@ struct Progress {
     state: api::TransferState,
     received_bytes: Option<u64>,
     message: Option<String>,
+    /// What a copy made as blocks is known to be: see [`Proof`].
+    proof: Proof,
+}
+
+/// What is known of a copy that was made as blocks.
+#[derive(Clone, Debug, Default)]
+struct Proof {
+    /// The snapshot of the volume the copy equals: its uuid.
+    token: Option<String>,
+    /// When the whole of the copy was compared with that snapshot.
+    verified_at: Option<Time>,
 }
 
 /// Why an attempt to fetch a volume failed: what the node writes into the status of the volume.
@@ -708,6 +819,10 @@ enum CopyError {
     Identity { node: String, source: tls::Error },
     #[error("cannot prepare the directory for the copy: {0}")]
     Prepare(#[source] std::io::Error),
+    #[error("cannot prepare the copy: {0}")]
+    Copy(#[source] std::io::Error),
+    #[error("node {node} sends blocks that start from snapshot {sent:?}, and the copy equals {have:?}")]
+    OtherBase { node: String, sent: Option<String>, have: Option<String> },
     #[error("node {node}: {source}")]
     Pull { node: String, source: transfer::PullError },
     #[error("cannot flush the copy to the disk: {0}")]
@@ -748,6 +863,8 @@ async fn report(
         "startedAt": fetch.started,
         "completedAt": completed,
         "message": progress.message,
+        "token": progress.proof.token,
+        "verifiedAt": progress.proof.verified_at,
     }});
     let written = context.operations.patch_status(&operation, &PatchParams::default(), &Patch::Merge(&patch)).await;
     written.map(|_| ())
@@ -798,8 +915,9 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
     let _slot = match slots.clone().try_acquire_owned() {
         Ok(slot) => slot,
         Err(_) => {
-            let message = format!("node {} is receiving other volumes", context.node);
-            let queued = Progress { state: api::TransferState::Queued, received_bytes: None, message: Some(message) };
+            let message = Some(format!("node {} is receiving other volumes", context.node));
+            let queued =
+                Progress { state: api::TransferState::Queued, received_bytes: None, message, proof: Proof::default() };
             report(context, fetch, generation, queued).await?;
             slots.clone().acquire_owned().await.map_err(|e| CopyError::Task(e.to_string()))?
         }
@@ -822,7 +940,6 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
     if state != api::PoolState::Ready {
         return Err(CopyError::PoolNotReady { node: here(), pool: pool_name.clone(), state });
     }
-    let mode = volume.spec.mode().ok_or_else(|| CopyError::DirMode(volume.spec.dir_mode.clone()))?;
 
     let holder = context.nodes.get_opt(source).await?.and_then(|n| n.status).unwrap_or_default();
     let (Some(address), Some(certificate)) = (holder.transfer_address, holder.transfer_certificate) else {
@@ -832,56 +949,49 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         .identity
         .client_config(&certificate)
         .map_err(|e| CopyError::Identity { node: source.to_string(), source: e })?;
+    let from = transfer::Source { address, tls };
 
-    let destination = {
-        let (pool, name) = (pool.clone(), name.to_string());
-        let prepared = tokio::task::spawn_blocking(move || pool.prepare_incoming(&name, mode));
-        prepared.await.map_err(task)?.map_err(CopyError::Prepare)?
-    };
     let received = || {
         let (pool, name) = (pool.clone(), name.to_string());
         crate::blocking(move || pool.received_bytes(&name).ok().flatten())
     };
-    let copying = |received_bytes| Progress { state: api::TransferState::Copying, received_bytes, message: None };
-    report(context, fetch, generation, copying(received().await)).await?;
-
-    let request = transfer::Pull {
-        rsync: context.rsync.clone(),
-        rsh: context.rsh.clone(),
-        node: context.node.clone(),
-        volume: name.to_string(),
-        destination,
-        bwlimit_kib: context.config.transfer.bandwidth_limit_kib,
-        traffic: context.counters.traffic(name),
+    let copying = |received_bytes| Progress {
+        state: api::TransferState::Copying,
+        received_bytes,
+        message: None,
+        proof: Proof::default(),
     };
-    let from = transfer::Source { address, tls };
-    let copy = async {
-        match fetch.work {
-            Work::Sync { checksum } => {
-                let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum };
-                transfer::finish(&request, &from, &purpose).await.map(|_| ())
+    // How the volume travels is up to its pool: as blocks, or as a tree of files.
+    let fetching = async {
+        match pool.blocks() {
+            Some(_) => {
+                report(context, fetch, generation, copying(received().await)).await?;
+                fetch_blocks(context, fetch, pool, &from).await
             }
-            Work::Copy => {
-                let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum: false };
-                transfer::warm(&request, &from, &purpose, WARM_PASSES).await
+            None => {
+                let mode = volume.spec.mode().ok_or_else(|| CopyError::DirMode(volume.spec.dir_mode.clone()))?;
+                let destination = {
+                    let (pool, name) = (pool.clone(), name.to_string());
+                    let prepared = tokio::task::spawn_blocking(move || pool.prepare_incoming(&name, mode));
+                    prepared.await.map_err(task)?.map_err(CopyError::Prepare)?
+                };
+                report(context, fetch, generation, copying(received().await)).await?;
+                fetch_files(context, fetch, destination, &from).await.map(|()| Proof::default())
             }
         }
     };
-    tokio::pin!(copy);
+    tokio::pin!(fetching);
     let mut tick = tokio::time::interval(PROGRESS);
     tick.tick().await;
-    loop {
+    let proof = loop {
         tokio::select! {
-            result = &mut copy => {
-                result.map_err(|e| CopyError::Pull { node: source.to_string(), source: e })?;
-                break;
-            }
+            fetched = &mut fetching => break fetched?,
             _ = tick.tick() => {
                 // Progress is a courtesy: a failed report does not fail the copy.
                 let _ = report(context, fetch, generation, copying(received().await)).await;
             }
         }
-    }
+    };
 
     if fetch.work == Work::Copy {
         // Left unsealed: what it holds is the start of a copy, not the volume.
@@ -889,7 +999,7 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
             return Ok(Outcome::Unwanted);
         }
         let received_bytes = received().await;
-        let copied = Progress { state: api::TransferState::Copied, received_bytes, message: None };
+        let copied = Progress { state: api::TransferState::Copied, received_bytes, message: None, proof };
         report(context, fetch, generation, copied).await?;
         return Ok(Outcome::Copied { generation, received_bytes });
     }
@@ -908,9 +1018,175 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         Some(_) => {}
     }
     let received_bytes = received().await;
-    let copied = Progress { state: api::TransferState::Copied, received_bytes, message: None };
+    let copied = Progress { state: api::TransferState::Copied, received_bytes, message: None, proof };
     report(context, fetch, generation, copied).await?;
     Ok(Outcome::Copied { generation, received_bytes })
+}
+
+/// Fetches the volume with rsync into the directory `destination`.
+async fn fetch_files(
+    context: &Context,
+    fetch: &Fetch,
+    destination: PathBuf,
+    from: &transfer::Source,
+) -> Result<(), CopyError> {
+    let request = transfer::Pull {
+        rsync: context.rsync.clone(),
+        rsh: context.rsh.clone(),
+        node: context.node.clone(),
+        volume: fetch.name.clone(),
+        destination,
+        bwlimit_kib: context.config.transfer.bandwidth_limit_kib,
+        traffic: context.counters.traffic(&fetch.name),
+    };
+    let fetched = match fetch.work {
+        Work::Sync { checksum } => {
+            let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum };
+            transfer::finish(&request, from, &purpose).await.map(|_| ())
+        }
+        Work::Copy => {
+            let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum: false };
+            transfer::warm(&request, from, &purpose, WARM_PASSES).await
+        }
+    };
+    fetched.map_err(|e| CopyError::Pull { node: fetch.source.clone(), source: e })
+}
+
+/// Fetches the volume as blocks into its copy in `pool`. A `Sync` makes one pass: the node
+/// with the data gives it a snapshot of a volume that nothing has mounted. A `Copy` makes
+/// [`WARM_PASSES`] passes, each over a snapshot of the volume in use, and then compares the
+/// whole of the copy with the last snapshot: a block that the pool of the other node did not
+/// name among the changed ones would otherwise never be noticed.
+async fn fetch_blocks(
+    context: &Context,
+    fetch: &Fetch,
+    pool: &Arc<dyn backend::Backend>,
+    from: &transfer::Source,
+) -> Result<Proof, CopyError> {
+    let passes = match fetch.work {
+        Work::Sync { .. } => 1,
+        Work::Copy => WARM_PASSES,
+    };
+    let mut proof = Proof::default();
+    for number in 1..=passes {
+        let (token, received) = block_pass(context, fetch, pool, from).await?;
+        let (written, discarded) = (received.written_bytes, received.discarded_bytes);
+        tracing::info!(volume = %fetch.name, pass = number, %token, written, discarded, "pass over the blocks of the volume");
+        proof.token = Some(token);
+    }
+    if fetch.work == Work::Copy {
+        let compared = compare_blocks(context, fetch, pool, from).await?;
+        tracing::info!(volume = %fetch.name, compared, "the copy holds what the snapshot of the volume holds");
+        proof.verified_at = Some(api::time(crate::unix_now()));
+    }
+    Ok(proof)
+}
+
+/// What the pool of the copy needs to be asked, on a thread that may wait for a disk.
+async fn of_copy<T: Send + 'static>(
+    pool: &Arc<dyn backend::Backend>,
+    work: impl FnOnce(&dyn blocks::Volumes) -> std::io::Result<T> + Send + 'static,
+) -> Result<T, CopyError> {
+    let pool = pool.clone();
+    let asked = crate::blocking(move || match pool.blocks() {
+        Some(volumes) => work(volumes),
+        None => Err(std::io::Error::other("the pool keeps no volume as a block device")),
+    });
+    asked.await.map_err(CopyError::Copy)
+}
+
+fn blocks_request(context: &Context, fetch: &Fetch, have: Option<String>, compare: bool) -> transfer::Blocks {
+    transfer::Blocks {
+        node: context.node.clone(),
+        volume: fetch.name.clone(),
+        operation: fetch.operation.clone(),
+        asked: blocks::Asked { have, compare, limit_kib: context.config.transfer.bandwidth_limit_kib },
+        traffic: context.counters.traffic(&fetch.name),
+    }
+}
+
+/// One pass: brings the copy from the snapshot it equals, or from nothing, to a new snapshot
+/// of the volume. Returns the uuid of that snapshot.
+async fn block_pass(
+    context: &Context,
+    fetch: &Fetch,
+    pool: &Arc<dyn backend::Backend>,
+    from: &transfer::Source,
+) -> Result<(String, blocks::Received), CopyError> {
+    let name = fetch.name.clone();
+    let pulled = |e| CopyError::Pull { node: fetch.source.clone(), source: e };
+    let have = of_copy(pool, {
+        let name = name.clone();
+        move |volumes| volumes.base(&name)
+    })
+    .await?;
+    let stream =
+        transfer::ask_blocks(&blocks_request(context, fetch, have.clone(), false), from).await.map_err(pulled)?;
+    let described = stream.described.clone();
+    // The other node sends what a copy that equals `base` lacks. It does not have the snapshot
+    // this copy equals when it names none: then it sends everything, into an empty copy.
+    if described.base.is_some() && described.base != have {
+        return Err(CopyError::OtherBase { node: fetch.source.clone(), sent: described.base, have });
+    }
+    let (whole, size_bytes) = (described.base.is_none(), described.size_bytes);
+    // From here on the copy equals no snapshot, until the pass is complete and checked.
+    let device = of_copy(pool, {
+        let name = name.clone();
+        move |volumes| volumes.open(&name, size_bytes, whole)
+    })
+    .await?;
+    let received = stream
+        .read(move |stream| {
+            let device = blocks::open(&device, true)?;
+            let mut stream = stream;
+            blocks::receive(&mut stream, &device, size_bytes, None)
+        })
+        .await
+        .map_err(pulled)?;
+    let token = described.token.clone();
+    of_copy(pool, move |volumes| volumes.confirm(&name, &token)).await?;
+    Ok((described.token, received))
+}
+
+/// Compares the whole of the copy with the snapshot it equals. Returns the bytes compared. A
+/// copy that differs is removed: the next attempt starts from nothing.
+async fn compare_blocks(
+    context: &Context,
+    fetch: &Fetch,
+    pool: &Arc<dyn backend::Backend>,
+    from: &transfer::Source,
+) -> Result<u64, CopyError> {
+    let name = fetch.name.clone();
+    let pulled = |e| CopyError::Pull { node: fetch.source.clone(), source: e };
+    let have = of_copy(pool, {
+        let name = name.clone();
+        move |volumes| volumes.base(&name)
+    })
+    .await?;
+    let copy = of_copy(pool, {
+        let name = name.clone();
+        move |volumes| volumes.copy(&name)
+    })
+    .await?;
+    let stream = transfer::ask_blocks(&blocks_request(context, fetch, have, true), from).await.map_err(pulled)?;
+    let compared = stream
+        .read(move |stream| {
+            let device = blocks::open(&copy.device, false)?;
+            let mut stream = stream;
+            blocks::receive(&mut stream, &device, copy.size_bytes, Some(&copy.mapped))
+        })
+        .await;
+    match compared {
+        Ok(received) => Ok(received.compared_bytes),
+        Err(transfer::PullError::Blocks(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::error!(volume = %name, %error, "the copy of the volume is not what the volume holds: it is removed and made anew");
+            let pool = pool.clone();
+            let removed = crate::blocking(move || pool.discard_incoming(&name)).await;
+            removed.map_err(CopyError::Copy)?;
+            Err(pulled(transfer::PullError::Blocks(error)))
+        }
+        Err(error) => Err(pulled(error)),
+    }
 }
 
 #[cfg(test)]

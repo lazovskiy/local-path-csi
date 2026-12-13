@@ -208,6 +208,10 @@ impl Picture {
                 if !needed.iter().all(|(pool, bytes)| left(pool).is_some_and(|left| left >= *bytes)) {
                     continue;
                 }
+                // A volume moves between two pools of one kind.
+                if !group.iter().all(|volume| capacity::fits(self.agent(node_name), volume).is_ok()) {
+                    continue;
+                }
                 for (pool, bytes) in &needed {
                     if let Some(Some(left)) = room.get_mut(&(node_name, *pool)) {
                         *left -= bytes;
@@ -580,6 +584,29 @@ mod tests {
         close(&mut picture, "d");
         assert_eq!(on(&picture, "pvc-f"), ["a", "b"], "c has no room for it, d is closed, e has no agent");
         assert_eq!(wanted(&picture).released, BTreeMap::from([("pvc-f".to_string(), Cause::Closed)]));
+    }
+
+    #[test]
+    fn volume_is_let_go_only_to_the_pools_that_keep_their_volumes_the_same_way() {
+        let thin = |name: &str| {
+            let mut agent = agent(name, 1, &[("default", 100 * GIB)]);
+            agent.status.as_mut().unwrap().pools[0].backend = api::PoolBackend::ThinLvm;
+            agent
+        };
+        // A directory: node c has a thin pool under the name of its pool.
+        let mut picture = cluster(vec![attached(floating("pvc-f", "a"), "a")]);
+        picture.agents =
+            vec![agent("a", 1, &[("default", 100 * GIB)]), agent("b", 1, &[("default", 100 * GIB)]), thin("c")];
+        close(&mut picture, "a");
+        assert_eq!(on(&picture, "pvc-f"), ["a", "b"]);
+
+        // A thin logical volume: node b has a directory under the name of its pool.
+        let mut device = attached(floating("pvc-f", "a"), "a");
+        device.spec.fs_type = Some("ext4".into());
+        let mut picture = cluster(vec![device]);
+        picture.agents = vec![thin("a"), agent("b", 1, &[("default", 100 * GIB)]), thin("c")];
+        close(&mut picture, "a");
+        assert_eq!(on(&picture, "pvc-f"), ["a", "c"]);
     }
 
     #[test]

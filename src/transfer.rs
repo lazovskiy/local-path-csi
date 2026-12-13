@@ -15,6 +15,10 @@
 //! Between the agents the data of the volume is compressed, when the node that holds it is set
 //! to and the receiving one can unpack it: see [`crate::compression`].
 //!
+//! A volume that is a block device does not travel as files: the node that holds it sends the
+//! blocks its copy lacks through the same connection, and no rsync runs on either side. What
+//! the stream is made of is in [`crate::blocks`]; here are its two ends.
+//!
 //! The serving side takes nothing on trust: who asks is settled by the certificate, what is
 //! given out by the [`Gate`], and the path of the request is replaced by the one the gate names.
 
@@ -35,9 +39,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
+use tokio::runtime::Handle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::{compression, tls};
+use crate::{blocks, compression, tls};
 
 /// Environment variable that tells `local-path-csi rsh` the socket of its agent.
 pub const SOCKET_ENV: &str = "LOCAL_PATH_CSI_RSH_SOCKET";
@@ -49,8 +54,16 @@ const FRAME_LIMIT: u32 = 64 << 10;
 const HANDSHAKE: Duration = Duration::from_secs(20);
 
 /// Seconds without a byte after which rsync gives up on its peer: a node that went dark must not
-/// hold a copy forever.
+/// hold a copy forever. An end of a stream of blocks waits as long for the other.
 const IO_TIMEOUT_SECONDS: u64 = 300;
+
+/// How long the node that holds a volume may take to make a snapshot of it and to learn what
+/// the copy lacks, before it says what it sends.
+const PREPARATION: Duration = Duration::from_secs(180);
+
+/// Bytes of a stream of blocks that wait between the task that talks to the other node and
+/// the thread that reads or writes the device.
+const PIPE: usize = 4 << 20;
 
 /// How long a connection between two agents may be silent before the kernel asks the other
 /// side whether it is still there, how often it asks again, and how many questions without an
@@ -95,6 +108,9 @@ struct Request {
     /// The LocalCSIAgentOperation the copy is made for. An agent before operations names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation: Option<String>,
+    /// The volume is asked for as blocks, and `args` are of no use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocks: Option<blocks::Asked>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -104,6 +120,16 @@ struct Reply {
     /// How the stream that follows is compressed: one of the ways the request named, or none.
     #[serde(default)]
     compression: Option<String>,
+    /// What the stream of blocks that follows brings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocks: Option<blocks::Described>,
+}
+
+/// A volume that is given out as blocks.
+pub struct Outgoing {
+    pub pass: blocks::Pass,
+    /// What is to be done when the stream is over, however it ended. It waits for a disk.
+    pub after: Box<dyn FnOnce() + Send>,
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, message: &impl Serialize) -> io::Result<()> {
@@ -214,6 +240,50 @@ pub trait Gate: Send + Sync + 'static {
         let _ = operation;
         self.admit(node, certificate, volume)
     }
+
+    /// The same for a volume `node` asks for as blocks: the snapshot to send and what the copy
+    /// lacks of it, or the reason for the refusal as the node that asked is told it. A gate
+    /// that keeps no volume as a block device gives none out as one.
+    fn admit_blocks(
+        &self,
+        node: &str,
+        certificate: &[u8],
+        volume: &str,
+        operation: &str,
+        asked: &blocks::Asked,
+    ) -> impl Future<Output = Result<Outgoing, String>> + Send {
+        let _ = (node, certificate, operation, asked);
+        std::future::ready(Err(format!("volume {volume} is not given out as blocks")))
+    }
+}
+
+/// An end of a stream of the runtime for code that waits for a disk: every call waits on the
+/// runtime for the bytes, and gives up on an end that stays silent for too long.
+struct Waiting<T> {
+    stream: T,
+    runtime: Handle,
+}
+
+const SILENT: &str = "the other node has neither sent nor taken anything for too long";
+
+impl<T: AsyncRead + Unpin> io::Read for Waiting<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let patience = Duration::from_secs(IO_TIMEOUT_SECONDS);
+        let read = tokio::time::timeout(patience, self.stream.read(buffer));
+        self.runtime.block_on(read).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, SILENT))?
+    }
+}
+
+impl<T: AsyncWrite + Unpin> io::Write for Waiting<T> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let patience = Duration::from_secs(IO_TIMEOUT_SECONDS);
+        let written = tokio::time::timeout(patience, self.stream.write(buffer));
+        self.runtime.block_on(written).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, SILENT))?
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.runtime.block_on(self.stream.flush())
+    }
 }
 
 /// Serves volumes to the agents of other nodes, until the process is stopped. `zstd_level` is
@@ -265,6 +335,9 @@ async fn give_out<G: Gate>(
     let certificate = stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()).map(|c| c.to_vec());
     let certificate = certificate.ok_or("the peer presented no certificate")?;
 
+    if let Some(asked) = request.blocks.clone() {
+        return give_out_blocks(stream, gate, request, asked, &certificate, zstd_level).await;
+    }
     // A refusal crosses the wire as a text, whatever it was here.
     let decided = match request.operation.as_deref() {
         Some(operation) => gate.admit_operation(&request.node, &certificate, &request.volume, operation).await,
@@ -288,15 +361,15 @@ async fn give_out<G: Gate>(
         Ok(child) => child,
         Err(refusal) => {
             tracing::warn!(node = %request.node, volume = %request.volume, %refusal, "volume not given out");
-            write_frame(&mut stream, &Reply { error: Some(refusal), compression: None }).await?;
+            write_frame(&mut stream, &Reply { error: Some(refusal), compression: None, blocks: None }).await?;
             stream.shutdown().await?;
             return Ok(());
         }
     };
     // An agent that does not name zstd is one that cannot unpack it.
     let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == compression::ZSTD));
-    write_frame(&mut stream, &Reply { error: None, compression: zstd_level.map(|_| compression::ZSTD.to_string()) })
-        .await?;
+    let reply = Reply { error: None, compression: zstd_level.map(|_| compression::ZSTD.to_string()), blocks: None };
+    write_frame(&mut stream, &reply).await?;
     tracing::info!(node = %request.node, volume = %request.volume, ?zstd_level, "giving out the volume");
 
     let (mut stdin, mut stdout) = (pipe(child.stdin.take())?, pipe(child.stdout.take())?);
@@ -348,6 +421,74 @@ async fn give_out<G: Gate>(
         (true, Ok(())) => tracing::info!(%node, %volume, uncompressed, compressed, "the volume was read to the end"),
         (true, Err(error)) => tracing::warn!(%node, %volume, %error, "the stream of the volume broke"),
         (false, _) => tracing::warn!(%node, %volume, %status, %complaints, "the sender failed"),
+    }
+    Ok(())
+}
+
+/// Gives a volume out as blocks: what [`Gate::admit_blocks`] says the copy lacks, read from the
+/// snapshot on a thread that may wait for the disk, packed here and sent.
+async fn give_out_blocks<G: Gate>(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    gate: Arc<G>,
+    request: Request,
+    asked: blocks::Asked,
+    certificate: &[u8],
+    zstd_level: Option<i32>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (node, volume) = (&request.node, &request.volume);
+    let operation = request.operation.as_deref().unwrap_or_default();
+    let Outgoing { pass, after } = match gate.admit_blocks(node, certificate, volume, operation, &asked).await {
+        Ok(outgoing) => outgoing,
+        Err(refusal) => {
+            tracing::warn!(%node, %volume, %refusal, "volume not given out");
+            write_frame(&mut stream, &Reply { error: Some(refusal), compression: None, blocks: None }).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+    };
+    let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == compression::ZSTD));
+    let described = pass.described.clone();
+    let reply = Reply {
+        error: None,
+        compression: zstd_level.map(|_| compression::ZSTD.to_string()),
+        blocks: Some(described.clone()),
+    };
+    let sent = async {
+        write_frame(&mut stream, &reply).await?;
+        let (token, base, compare) = (&described.token, &described.base, asked.compare);
+        tracing::info!(%node, %volume, %token, ?base, compare, ?zstd_level, "giving out the blocks of the volume");
+        let (mut from_device, to_wire) = tokio::io::duplex(PIPE);
+        let runtime = Handle::current();
+        let reading = tokio::task::spawn_blocking(move || {
+            let device = blocks::open(&pass.device, false)?;
+            let mut to_wire = io::BufWriter::with_capacity(blocks::PIECE, Waiting { stream: to_wire, runtime });
+            blocks::send(&device, &pass.changes, &asked, &mut to_wire)
+        });
+        let traffic = compression::Traffic::default();
+        let passed = match zstd_level {
+            Some(level) => compression::pack(&mut from_device, &mut stream, level, &traffic).await,
+            None => compression::relay(&mut from_device, &mut stream, &traffic).await,
+        };
+        // Whoever reads the device learns here that nobody takes what it reads any more.
+        drop(from_device);
+        let read = reading.await.map_err(io::Error::other)?;
+        match (read, passed) {
+            (Ok(read), Ok(())) => {
+                let _ = stream.shutdown().await;
+                Ok((read, traffic.totals()))
+            }
+            // The stream broke: that is why nothing more could be handed to it.
+            (_, Err(error)) => Err(error),
+            (Err(error), Ok(())) => Err(error),
+        }
+    };
+    let sent: io::Result<(u64, (u64, u64))> = sent.await;
+    crate::blocking(after).await;
+    match sent {
+        Ok((read, (uncompressed, compressed))) => {
+            tracing::info!(%node, %volume, read, uncompressed, compressed, "the blocks of the volume were sent")
+        }
+        Err(error) => tracing::warn!(%node, %volume, %error, "the stream of the blocks of the volume broke"),
     }
     Ok(())
 }
@@ -450,6 +591,115 @@ pub enum PullError {
     /// What the agent that holds the volume had against giving it out, in its words.
     #[error("{0}")]
     Refused(String),
+    #[error("{0} did not say what blocks it sends")]
+    NoBlocks(String),
+    #[error("the stream of blocks: {0}")]
+    Blocks(#[source] io::Error),
+}
+
+/// Connects to the agent that holds the data and asks it for `request`. Returns the connection
+/// and whether what comes through it is packed, with what the agent said of a stream of blocks.
+async fn ask(
+    source: &Source,
+    request: &Request,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, bool, Option<blocks::Described>), PullError> {
+    let address = &source.address;
+    let at = || address.clone();
+    let stream = TcpStream::connect(address).await.map_err(|source| PullError::Connect { address: at(), source })?;
+    if let Err(e) = keep_alive(&stream) {
+        tracing::warn!(%address, error = %e, "cannot have the connection watched over");
+    }
+    let name = ServerName::try_from(tls::AGENT_NAME)
+        .map_err(|e| PullError::Stranger { address: at(), source: io::Error::other(e) })?;
+    let mut stream = TlsConnector::from(source.tls.clone())
+        .connect(name, stream)
+        .await
+        .map_err(|source| PullError::Stranger { address: at(), source })?;
+    let exchange = |source| PullError::Exchange { address: at(), source };
+    write_frame(&mut stream, request).await.map_err(exchange)?;
+    let reply: Reply = read_frame(&mut stream).await.map_err(exchange)?;
+    if let Some(refusal) = reply.error {
+        return Err(PullError::Refused(refusal));
+    }
+    match reply.compression.as_deref() {
+        None => Ok((stream, false, reply.blocks)),
+        Some(compression::ZSTD) => Ok((stream, true, reply.blocks)),
+        Some(other) => Err(PullError::Compression { address: at(), way: other.to_string() }),
+    }
+}
+
+/// A volume that is fetched as blocks.
+#[derive(Clone, Debug)]
+pub struct Blocks {
+    /// The node that fetches.
+    pub node: String,
+    pub volume: String,
+    /// The LocalCSIAgentOperation the copy is made for.
+    pub operation: String,
+    pub asked: blocks::Asked,
+    /// Counts what arrives, while it arrives.
+    pub traffic: Arc<compression::Traffic>,
+}
+
+/// A stream of blocks that the node with the data has started to send.
+pub struct Stream {
+    /// What the stream brings.
+    pub described: blocks::Described,
+    remote: tokio_rustls::client::TlsStream<TcpStream>,
+    packed: bool,
+    traffic: Arc<compression::Traffic>,
+}
+
+/// Asks the node that holds the volume for its blocks. The node has made its snapshot when
+/// this returns, and what it sends waits in the connection until [`Stream::read`] takes it.
+pub async fn ask_blocks(blocks: &Blocks, source: &Source) -> Result<Stream, PullError> {
+    let request = Request {
+        node: blocks.node.clone(),
+        volume: blocks.volume.clone(),
+        args: Vec::new(),
+        compression: vec![compression::ZSTD.to_string()],
+        operation: Some(blocks.operation.clone()),
+        blocks: Some(blocks.asked.clone()),
+    };
+    let silent = |_| PullError::Silent(source.address.clone());
+    let (remote, packed, described) =
+        tokio::time::timeout(PREPARATION, ask(source, &request)).await.map_err(silent)??;
+    // An agent that knows nothing of blocks would have refused a request without a command.
+    let described = described.ok_or_else(|| PullError::NoBlocks(source.address.clone()))?;
+    Ok(Stream { described, remote, packed, traffic: blocks.traffic.clone() })
+}
+
+impl Stream {
+    /// Hands the stream, unpacked, to `work`, which runs on a thread that may wait for a disk,
+    /// and returns what it made of it. When the future is dropped `work` finds its stream at
+    /// an end.
+    pub async fn read<T: Send + 'static>(
+        self,
+        work: impl FnOnce(&mut dyn io::Read) -> io::Result<T> + Send + 'static,
+    ) -> Result<T, PullError> {
+        let (mut to_work, from_wire) = tokio::io::duplex(PIPE);
+        let runtime = Handle::current();
+        let working = tokio::task::spawn_blocking(move || {
+            let mut from_wire = io::BufReader::with_capacity(blocks::PIECE, Waiting { stream: from_wire, runtime });
+            work(&mut from_wire)
+        });
+        let mut remote = self.remote;
+        let arrived = match self.packed {
+            true => compression::unpack(&mut remote, &mut to_work, &self.traffic).await,
+            false => compression::relay(&mut remote, &mut to_work, &self.traffic).await,
+        };
+        // The end of the stream, for whoever reads it.
+        drop(to_work);
+        let made = working.await.map_err(|e| PullError::Blocks(io::Error::other(e)))?;
+        match (made, arrived) {
+            (Ok(made), _) => Ok(made),
+            // The connection broke, and all the work knows of it is a stream cut short.
+            (Err(error), Err(broke)) if error.kind() == io::ErrorKind::UnexpectedEof => Err(PullError::Blocks(broke)),
+            // The work failed by itself - its device is full, the copy is not what the sender
+            // has - and the connection, when it broke, did so because nobody read it any more.
+            (Err(error), _) => Err(PullError::Blocks(error)),
+        }
+    }
 }
 
 /// Joins the rsync of this node to the agent that holds the data. `Err` is what that agent, or
@@ -466,32 +716,10 @@ async fn bridge(
     drop(listener);
     let hello = async {
         let args: Vec<String> = read_frame(&mut local).await.map_err(PullError::Transport)?;
-        let address = &source.address;
-        let at = || address.clone();
-        let stream =
-            TcpStream::connect(address).await.map_err(|source| PullError::Connect { address: at(), source })?;
-        if let Err(e) = keep_alive(&stream) {
-            tracing::warn!(%address, error = %e, "cannot have the connection watched over");
-        }
-        let name = ServerName::try_from(tls::AGENT_NAME)
-            .map_err(|e| PullError::Stranger { address: at(), source: io::Error::other(e) })?;
-        let mut stream = TlsConnector::from(source.tls.clone())
-            .connect(name, stream)
-            .await
-            .map_err(|source| PullError::Stranger { address: at(), source })?;
-        let request =
-            Request { node, volume: volume.clone(), args, compression: vec![compression::ZSTD.to_string()], operation };
-        let exchange = |source| PullError::Exchange { address: at(), source };
-        write_frame(&mut stream, &request).await.map_err(exchange)?;
-        let reply: Reply = read_frame(&mut stream).await.map_err(exchange)?;
-        if let Some(refusal) = reply.error {
-            return Err(PullError::Refused(refusal));
-        }
-        match reply.compression.as_deref() {
-            None => Ok((stream, false)),
-            Some(compression::ZSTD) => Ok((stream, true)),
-            Some(other) => Err(PullError::Compression { address: at(), way: other.to_string() }),
-        }
+        let compression = vec![compression::ZSTD.to_string()];
+        let request = Request { node, volume: volume.clone(), args, compression, operation, blocks: None };
+        let (stream, packed, _) = ask(&source, &request).await?;
+        Ok((stream, packed))
     };
     let (remote, packed) =
         tokio::time::timeout(HANDSHAKE, hello).await.map_err(|_| PullError::Silent(source.address.clone()))??;

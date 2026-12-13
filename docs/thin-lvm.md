@@ -14,8 +14,6 @@ another volume, whatever its privileges are inside the volume.
 
 What a thin pool does not have:
 
-- **`mobility: Floating`.** A claim of such a StorageClass is refused.
-- **`LocalVolumeMigration`.** A migration that names a volume of a thin pool fails at admission.
 - **`volumeMode: Block`.** Such a claim is refused.
 - **`inodesPerGiB`.** A filesystem has its own number of inodes. A StorageClass with this
   parameter is refused.
@@ -103,6 +101,32 @@ running pod right away, otherwise at the next mount.
 **Several pods.** Every pod of a volume gets a mount of its own. A pod gets the volume read-only
 with `readOnly: true` of its volume, not with the mount option `ro`.
 
+## Volumes that move
+
+A volume of a thin pool moves to another node as a volume of a directory pool does: with its pod
+when its StorageClass has `mobility: Floating` (see [Floating volumes](floating-volumes.md)), and
+with a [`LocalVolumeMigration`](migration.md). What differs:
+
+- **Only between two thin pools.** The pool of the volume has to be a thin pool on the other
+  node too. A node where the pool of that name is a directory is not offered to the pod, and a
+  migration to it fails before anything is copied.
+- **Blocks travel, not files.** The other node gets the blocks that the volume has in use, read
+  from a snapshot, and with them the filesystem as it is. The thin pools of the two nodes can
+  differ in size and in chunk size.
+- **A migration sends the volume while the pod runs, and what has changed after it stopped.**
+  The target copies the volume twice under the running pod and then compares the whole copy
+  with a snapshot on the source. When the pod has stopped, the source sends the blocks that
+  changed since the last pass. In a directory pool the same step reads every file on both nodes.
+- **Snapshots take room on the source.** While a volume is copied, its node keeps a snapshot of
+  it. Blocks that the pod overwrites meanwhile are held twice in the thin pool, and the
+  controller does not count them. The snapshot is removed when the move is over or called back,
+  or when the copy of a migration that has not gone on is no longer kept.
+- **A volume that returns is copied whole.** The copy that a volume leaves in the trash of a node
+  is not the start of the next copy to that node.
+- **The kernels of the nodes.** The driver makes the filesystem of a volume for the kernel of the
+  node where the volume is created. It does not check that the kernel of another node mounts
+  that filesystem.
+
 ## The trash
 
 A deleted volume of a StorageClass with `deleteGracePeriod` stays in the volume group as a
@@ -112,7 +136,9 @@ logical volume that is not active. The names in the group:
 |---|---|
 | `vol.<pv>` | A volume. |
 | `new.<pv>` | A volume that is being created. |
-| `trash.<pv>.<expiry>` | A deleted volume. It is kept until `<expiry>`, in Unix seconds. |
+| `incoming.<pv>` | The copy of a volume that is moving to this node. |
+| `snap.<pv>.<time>` | A snapshot of a volume that another node copies. |
+| `trash.<pv>.<expiry>` | A deleted volume, or the copy that a volume left when it moved to another node. It is kept until `<expiry>`, in Unix seconds. |
 
 To get a volume back, rename the entry:
 

@@ -216,6 +216,17 @@
                     ],
                     "nullable": true,
                     "type": "string"
+                  },
+                  "token": {
+                    "description": "Of a copy that is made as blocks: the snapshot on the node with the data that the copy\nequals, its uuid.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "verifiedAt": {
+                    "description": "Of a copy that is made as blocks: when the whole of it was compared with that snapshot,\nRFC 3339.",
+                    "format": "date-time",
+                    "nullable": true,
+                    "type": "string"
                   }
                 },
                 "type": "object"

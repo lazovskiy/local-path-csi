@@ -102,7 +102,7 @@ spec:                             # immutable as a whole
 status:
   state: Queued | Copying | Copied | Failed | Completed
   message, startedAt, completedAt, receivedBytes
-  passes, lastPassSeconds, lastPassBytes, verifiedAt, token   # with warm copies
+  token, verifiedAt               # of a copy that is made as blocks
 ```
 
 - An operation is done once. A volume whose spec changes - it is resized, called back, sent
