@@ -46,19 +46,6 @@ rules:
   - apiGroups: [events.k8s.io]
     resources: [events]
     verbs: [create, patch]
-  {{- if .Values.webhook.enabled }}
-  # The webhook configuration is told the authority of the certificate of the webhook: the
-  # controller applies `caBundle` there when it starts. A migration of a Floating volume is
-  # admitted only where the webhook sees the pods: the controller compares the labels of the
-  # namespace with its selector.
-  - apiGroups: [admissionregistration.k8s.io]
-    resources: [mutatingwebhookconfigurations]
-    resourceNames: [local-path-csi]
-    verbs: [get, patch]
-  - apiGroups: [""]
-    resources: [namespaces]
-    verbs: [get]
-  {{- end }}
   # The labels of the volumes on the nodes: a pod of a volume is scheduled to a node that carries
   # the label of the volume. The admission policy keeps the controller to these labels.
   - apiGroups: [""]
@@ -129,17 +116,6 @@ rules:
   - apiGroups: [apps]
     resources: [replicasets]
     verbs: [get]
-  {{- if .Values.webhook.enabled }}
-  # The certificate of the webhook, shared by the replicas. `create` cannot be limited to a name.
-  # `update`: a Secret the controller made gets a new certificate when the old one is of no use.
-  - apiGroups: [""]
-    resources: [secrets]
-    verbs: [create]
-  - apiGroups: [""]
-    resources: [secrets]
-    resourceNames: [local-path-csi-webhook]
-    verbs: [get, update]
-  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

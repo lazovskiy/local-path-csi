@@ -80,22 +80,11 @@ transfer:
   # way back, and the start of the next copy if the volume returns. 0 removes it at once.
   keepSource: 24h
 
-# The pod webhook tells the scheduler what it cannot know about Floating volumes: a new pod
-# prefers the node that holds the data of its volumes and stays off the nodes they do not fit on.
-# Without it everything works; a pod only lands on another node more often, and its volume travels.
-webhook:
-  enabled: true
-  port: 9443
-  # Ignore: a pod is created also when the webhook does not answer.
-  failurePolicy: Ignore
-  timeoutSeconds: 5
-  # Pods of these namespaces are not shown to the webhook; the namespace of the driver never is.
-  excludeNamespaces: [kube-system]
-
 # The agents share a service account, so RBAC lets each of them write the LocalPathNode and the
 # LocalPathVolumes of every node. With these ValidatingAdmissionPolicies an agent writes only what
 # belongs to its own node: one that was taken over cannot pass for another, nor have the volumes
-# of other nodes sent to itself. Needs Kubernetes 1.32 or newer.
+# of other nodes sent to itself. The controller patches Nodes to give them the labels of volumes;
+# a policy keeps it to these labels. Needs Kubernetes 1.32 or newer.
 admissionPolicy:
   enabled: true
 

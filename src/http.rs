@@ -22,7 +22,7 @@ fn text(status: StatusCode, body: impl IntoResponse) -> Response {
     (status, [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
 }
 
-pub(crate) async fn not_found() -> Response {
+async fn not_found() -> Response {
     text(StatusCode::NOT_FOUND, "404 page not found\n")
 }
 
@@ -47,17 +47,15 @@ pub fn router(render: Render) -> Router {
     router.fallback(not_found).with_state(render)
 }
 
-/// HTTP/1 with a deadline for the headers: what both servers of the driver need.
-pub(crate) fn server<A>(server: axum_server::Server<SocketAddr, A>) -> axum_server::Server<SocketAddr, A> {
-    let mut server = server.http1_only().accept_error_handler(|_, e| tracing::warn!(error = %e, "accept failed"));
-    server.http_builder().http1().header_read_timeout(HEADER_READ_TIMEOUT);
-    server
-}
-
-/// Serves `/metrics` and `/healthz` until the process is stopped.
+/// Serves `/metrics` and `/healthz` until the process is stopped: over HTTP/1, with a deadline
+/// for the headers.
 pub async fn serve(address: SocketAddr, render: Render) -> std::io::Result<()> {
     tracing::info!(%address, "serving metrics");
-    server(axum_server::bind(address)).serve(router(render).into_make_service()).await
+    let mut server = axum_server::bind(address)
+        .http1_only()
+        .accept_error_handler(|_, e| tracing::warn!(error = %e, "accept failed"));
+    server.http_builder().http1().header_read_timeout(HEADER_READ_TIMEOUT);
+    server.serve(router(render).into_make_service()).await
 }
 
 #[cfg(test)]

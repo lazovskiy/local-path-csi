@@ -13,7 +13,7 @@ use local_path_csi as app;
 use app::heap;
 use app::{
     agent, api, config, controller, csi, events, http, identity, init, leader, metrics, moving, node, restore, server,
-    store, tls, transfer, webhook,
+    store, tls, transfer,
 };
 
 use clap::builder::NonEmptyStringValueParser;
@@ -43,25 +43,12 @@ enum Command {
     Controller {
         #[command(flatten)]
         common: Common,
-        /// Namespace of the release: the Lease of the leading replica and the Secret of the
-        /// webhook are there.
+        /// Namespace of the release: the Lease of the leading replica is there.
         #[arg(long, value_name = "NAMESPACE", env = "POD_NAMESPACE", value_parser = NonEmptyStringValueParser::new())]
         namespace: String,
         /// A node whose agent has not reported for this long takes no new volumes and no resizes.
         #[arg(long, value_name = "SECONDS", default_value_t = controller::DEFAULT_AGENT_TIMEOUT.as_secs())]
         agent_timeout: u64,
-        /// Serve the pod webhook there, over TLS. Without the option there is no webhook.
-        #[arg(long, value_name = "ADDR")]
-        webhook_address: Option<SocketAddr>,
-        /// Service the API server calls the webhook through.
-        #[arg(long, value_name = "NAME", default_value = "local-path-csi-webhook")]
-        webhook_service: String,
-        /// Secret that keeps the certificate of the webhook.
-        #[arg(long, value_name = "NAME", default_value = "local-path-csi-webhook")]
-        webhook_secret: String,
-        /// MutatingWebhookConfiguration that is told the certificate.
-        #[arg(long, value_name = "NAME", default_value = "local-path-csi")]
-        webhook_configuration: String,
     },
     /// Runs on every storage node: keeps the volumes of the node.
     Agent {
@@ -145,15 +132,7 @@ fn main() -> Result<(), Error> {
 async fn run(command: Command) -> Result<(), Error> {
     tracing_subscriber::fmt().with_ansi(false).init();
     match command {
-        Command::Controller {
-            common,
-            namespace,
-            agent_timeout,
-            webhook_address,
-            webhook_service,
-            webhook_secret,
-            webhook_configuration,
-        } => {
+        Command::Controller { common, namespace, agent_timeout } => {
             let agent_timeout = Duration::from_secs(agent_timeout);
             app::configure(&common.api_group, &common.driver_name)?;
             let client = kube::Client::try_default().await?;
@@ -163,26 +142,12 @@ async fn run(command: Command) -> Result<(), Error> {
                 .ok()
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| rustix::system::uname().nodename().to_string_lossy().into_owned());
-            // Before anything is started: a webhook that cannot be registered stops the controller.
-            let webhook_served = match webhook_address {
-                Some(address) => {
-                    let registration = webhook::Registration {
-                        client: client.clone(),
-                        namespace: namespace.clone(),
-                        secret: webhook_secret,
-                        service: webhook_service,
-                        configuration: webhook_configuration.clone(),
-                    };
-                    Some((address, registration.register().await.map_err(|e| format!("webhook: {e}"))?))
-                }
-                None => None,
-            };
             let events =
                 Arc::new(events::Events::new(client.clone(), "local-path-csi-controller", Some(instance.clone())));
             let stopping = server::stopping();
             // What decides about volumes on its own, with no call to answer, runs in one replica.
             let (leads, leading) = tokio::sync::watch::channel(false);
-            let lease = leader::LeaseRef { name: LEASE.into(), namespace: namespace.clone(), identity: instance };
+            let lease = leader::LeaseRef { name: LEASE.into(), namespace, identity: instance };
             let stopped = {
                 let mut stopping = stopping.clone();
                 async move {
@@ -191,16 +156,7 @@ async fn run(command: Command) -> Result<(), Error> {
             };
             let election = tokio::spawn(leader::run(client.clone(), lease, leader::Timings::default(), leads, stopped));
             tokio::spawn(restore::run(client.clone(), events.clone(), leading.clone()));
-            let webhook = webhook_address.map(|_| webhook_configuration.clone());
-            let store = Arc::new(store::KubeStore::start(client.clone()).await.with_webhook(webhook));
-            let webhook_served = {
-                let store = store.clone();
-                async move {
-                    let Some((address, tls)) = webhook_served else { return std::future::pending().await };
-                    let webhook = webhook::Webhook::new(store).with_agent_timeout(agent_timeout);
-                    webhook.serve(address, tls).await.map_err(|e| format!("{address}: {e}"))
-                }
-            };
+            let store = Arc::new(store::KubeStore::start(client.clone()).await);
             let service = controller::ControllerService::new(store)
                 .with_agent_timeout(agent_timeout)
                 .with_events(events)
@@ -220,11 +176,7 @@ async fn run(command: Command) -> Result<(), Error> {
             let router = Server::builder()
                 .add_service(csi::identity_server::IdentityServer::new(identity::IdentityService))
                 .add_service(csi::controller_server::ControllerServer::from_arc(service));
-            // The webhook is served beside the CSI calls: when it cannot be, the controller stops.
-            let served = tokio::select! {
-                served = server::serve(router, &common.endpoint) => served,
-                Err(e) = webhook_served => return Err(format!("webhook: cannot serve on {e}").into()),
-            };
+            let served = server::serve(router, &common.endpoint).await;
             // The leader gives the Lease up before the process ends: the other replica has it at
             // once then, and not a lease duration later.
             let _ = tokio::time::timeout(Duration::from_secs(5), election).await;

@@ -30,7 +30,6 @@ pub mod store;
 pub mod tls;
 pub mod transfer;
 pub mod volumes;
-pub mod webhook;
 
 /// CSI gRPC bindings generated from `proto/csi.proto`.
 #[allow(clippy::all, clippy::pedantic, rustdoc::all)]
@@ -67,7 +66,6 @@ struct Names {
     restore_approval: String,
     volume_label: String,
     client_label: String,
-    migration_annotation: String,
 }
 
 impl Names {
@@ -94,7 +92,6 @@ impl Names {
             restore_approval: format!("{api_group}/restore-approved"),
             volume_label: format!("{api_group}/volume"),
             client_label: format!("{api_group}/client"),
-            migration_annotation: format!("{api_group}/migration"),
         })
     }
 }
@@ -195,12 +192,6 @@ pub fn volume_label() -> &'static str {
 /// Label of an operation: the uid of the object it is done for.
 pub fn client_label() -> &'static str {
     &names().client_label
-}
-
-/// Annotation the webhook gives a pod that it binds to the target of a migration: the uid of the
-/// migration. A migration that is called back evicts these pods, which could not start elsewhere.
-pub fn migration_annotation() -> &'static str {
-    &names().migration_annotation
 }
 
 /// Annotation of such a LocalPathVolume, with the value `true`: an administrator agrees that the

@@ -188,8 +188,6 @@ pub trait Migrations: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Eviction, StoreError>> + Send;
     /// Whether the cluster has the Node and lets pods be scheduled to it.
     fn schedulable(&self, node: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Whether the pod webhook of the driver sees the pods created in the namespace.
-    fn webhook_covers(&self, namespace: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// The PersistentVolume of this driver with the name, as the watch has shown it.
     fn persistent_volume(
         &self,
@@ -439,8 +437,6 @@ pub struct KubeStore {
     shown_within: Duration,
     /// How long a write that lost to another waits for the watch to show that other.
     moved_within: Duration,
-    /// The MutatingWebhookConfiguration of the pod webhook, when this process serves it.
-    webhook: Option<String>,
 }
 
 impl KubeStore {
@@ -451,14 +447,7 @@ impl KubeStore {
             caches,
             shown_within: Duration::from_secs(5),
             moved_within: Duration::from_secs(1),
-            webhook: None,
         }
-    }
-
-    /// Tells the store that this process serves the pod webhook, registered in `configuration`.
-    pub fn with_webhook(mut self, configuration: Option<String>) -> Self {
-        self.webhook = configuration;
-        self
     }
 
     pub fn with_patience(mut self, shown_within: Duration, moved_within: Duration) -> Self {
@@ -870,21 +859,6 @@ impl Migrations for KubeStore {
         Ok(node.is_some_and(|node| !node.spec.and_then(|spec| spec.unschedulable).unwrap_or(false)))
     }
 
-    async fn webhook_covers(&self, namespace: &str) -> Result<bool, StoreError> {
-        use k8s_openapi::api::admissionregistration::v1::MutatingWebhookConfiguration;
-        use kube::core::{Selector, SelectorExt};
-        let Some(configuration) = &self.webhook else { return Ok(false) };
-        let configurations: Api<MutatingWebhookConfiguration> = Api::all(self.client.clone());
-        let Some(configuration) = configurations.get_opt(configuration).await? else { return Ok(false) };
-        let pods = format!("pods.{}", crate::api_group());
-        let webhook = configuration.webhooks.unwrap_or_default().into_iter().find(|webhook| webhook.name == pods);
-        let Some(webhook) = webhook else { return Ok(false) };
-        let namespaces: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(self.client.clone());
-        let labels = namespaces.get_opt(namespace).await?.and_then(|n| n.metadata.labels).unwrap_or_default();
-        let selector = webhook.namespace_selector.unwrap_or_default();
-        Ok(Selector::try_from(selector).is_ok_and(|selector| selector.matches(&labels)))
-    }
-
     async fn persistent_volume(&self, name: &str) -> Result<Option<PersistentVolume>, StoreError> {
         Ok(self.caches.persistent_volumes.get(&ObjectRef::new(name)).map(|volume| volume.as_ref().clone()))
     }
@@ -1114,8 +1088,6 @@ pub mod memory {
         pub lingering: Mutex<BTreeSet<(String, String)>>,
         /// Nodes closed for scheduling.
         pub cordoned: Mutex<BTreeSet<String>>,
-        /// Namespaces the pod webhook does not see.
-        pub unwatched: Mutex<BTreeSet<String>>,
         /// PersistentVolumes by name.
         pub persistent_volumes: Mutex<BTreeMap<String, PersistentVolume>>,
         /// The volumes whose label a node carries, by node.
@@ -1571,11 +1543,6 @@ pub mod memory {
         async fn schedulable(&self, node: &str) -> Result<bool, StoreError> {
             round_trip().await;
             Ok(self.cluster_nodes.lock().unwrap().contains(node) && !self.cordoned.lock().unwrap().contains(node))
-        }
-
-        async fn webhook_covers(&self, namespace: &str) -> Result<bool, StoreError> {
-            round_trip().await;
-            Ok(!self.unwatched.lock().unwrap().contains(namespace))
         }
 
         async fn persistent_volume(&self, name: &str) -> Result<Option<PersistentVolume>, StoreError> {

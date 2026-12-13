@@ -1102,7 +1102,8 @@ mod tests {
         }
         service.migrate_once(NOW).await;
         assert_eq!(*store.evicted.lock().unwrap(), [("default".into(), "app-0".into())]);
-        // A pod the ReplicaSet makes meanwhile, bound to the target by the webhook.
+        // A pod the ReplicaSet makes meanwhile: the scheduler puts it on the target, the only node
+        // with the labels of the volumes.
         let mut replacement = pod("app-1", "b", &["data", "wal"], Some("ReplicaSet"));
         replacement.metadata.creation_timestamp = Some(api::time(NOW + 1));
         store.add_pod("default", replacement);
@@ -1346,25 +1347,6 @@ mod tests {
         assert!(operation_named(&store, "pv-wal-cancel-uid-of-m").is_none());
     }
 
-    #[tokio::test]
-    async fn pod_of_a_volume_being_migrated_is_bound_to_the_target_and_marked() {
-        let (service, store) = cluster(&["data"]).await;
-        store.add_migration(migration(&["data"], None));
-        until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
-        service.migrate_once(NOW).await;
-        let mut new = pod("app-1", "", &["data"], Some("ReplicaSet"));
-        new.spec.as_mut().unwrap().node_name = None;
-        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
-        assert_eq!(admission.migration.as_deref(), Some("uid-of-move"));
-        let affinity = serde_json::to_value(admission.affinity.unwrap()).unwrap();
-        let terms = &affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"];
-        assert_eq!(
-            terms[0]["matchFields"][0],
-            serde_json::json!({"key": "metadata.name", "operator": "In", "values": ["b"]})
-        );
-        assert!(affinity["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"].is_null(), "{affinity}");
-    }
-
     /// Node a and b; a Pinned volume `pv-data` of claim data on node a with its PersistentVolume,
     /// as csi-provisioner made it; pod app-0 of a ReplicaSet uses it there.
     async fn pinned() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
@@ -1415,33 +1397,6 @@ mod tests {
         }
         until_phase(service, store, NOW + 5, true, api::MigrationPhase::Finishing).await;
         assert_eq!(store.get("pv-data").unwrap().data_node(), "b");
-    }
-
-    #[tokio::test]
-    async fn pods_are_bound_to_the_target_for_a_migration_only() {
-        let (_, store) = pinned().await;
-        store.change("pv-data", |v| v.spec.node = "b".into());
-        let copy = |kind: &str| {
-            let mut op = api::LocalCSIAgentOperation::new(
-                "pv-data-copy",
-                serde_json::from_value(serde_json::json!({
-                    "type": "Copy", "node": "b", "volume": "pv-data", "volumeGeneration": 1,
-                    "clientRef": {"apiVersion": "v1", "kind": kind, "namespace": "default", "name": "x", "uid": "uid-x"},
-                    "copy": {"sourceNode": "a", "pool": "default", "retainForSeconds": 60},
-                }))
-                .unwrap(),
-            );
-            op.metadata.labels = None;
-            op
-        };
-        let mut new = pod("app-9", "", &["data"], Some("ReplicaSet"));
-        new.spec.as_mut().unwrap().node_name = None;
-        store.operations.lock().unwrap().insert("pv-data-copy".into(), copy("ConfigMap"));
-        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
-        assert_eq!((admission.affinity, admission.migration), (None, None), "a chain of another client");
-        store.operations.lock().unwrap().insert("pv-data-copy".into(), copy("LocalVolumeMigration"));
-        let admission = crate::webhook::Webhook::new(store.clone()).admission("default", &new).await.unwrap();
-        assert_eq!(admission.migration.as_deref(), Some("uid-x"));
     }
 
     fn nodes(names: &[&str]) -> BTreeSet<String> {
