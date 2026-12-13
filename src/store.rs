@@ -1,6 +1,6 @@
 //! Where the controller keeps volumes: custom resources in the cluster, a map in tests.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures_util::{StreamExt, TryStreamExt};
 use http::StatusCode;
-use k8s_openapi::api::core::v1::{Event as PodEvent, Node, PersistentVolume};
+use k8s_openapi::api::core::v1::{Node, PersistentVolume, Pod};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kube::Resource;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
@@ -207,18 +207,19 @@ pub struct ClusterNode {
     pub mislabelled: BTreeSet<String>,
 }
 
-/// A pod the scheduler could not place because of the node affinity of a PersistentVolume, as
-/// its event tells: the pod itself is not read.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct StuckPod {
+/// A pod that mounts volumes of this driver and has not finished, as far as the placement of
+/// the volumes goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Claimant {
     pub namespace: String,
     pub name: String,
-    pub uid: String,
+    /// The node the pod is bound to.
+    pub node: Option<String>,
+    /// The scheduler has found no node for the pod.
+    pub unschedulable: bool,
+    /// The volumes its claims are bound to.
+    pub volumes: Vec<String>,
 }
-
-/// What a `FailedScheduling` event says when a PersistentVolume kept the pod off a node: the
-/// wording of the scheduler of today, and the one it had before Kubernetes 1.28.
-pub const NODE_AFFINITY_CONFLICT: [&str; 2] = ["PersistentVolume's node affinity", "volume node affinity conflict"];
 
 /// Where pods of the volumes may be scheduled: the labels of the nodes, and what decides them.
 pub trait Placement: Send + Sync + 'static {
@@ -234,8 +235,9 @@ pub trait Placement: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// The attachments the cluster wants of this driver, as `(volume, node)`.
     fn attachments(&self) -> impl Future<Output = Result<Vec<(String, String)>, StoreError>> + Send;
-    /// The pods the scheduler has reported as kept off nodes by a PersistentVolume.
-    fn stuck_pods(&self) -> impl Future<Output = Result<Vec<StuckPod>, StoreError>> + Send;
+    /// The pods that mount volumes of this driver and have not finished, in the order of their
+    /// namespaces and names, as the watch has shown them.
+    fn claimants(&self) -> impl Future<Output = Result<Vec<Claimant>, StoreError>> + Send;
     /// Whether the API server has the volume now. The watch is not asked: another replica may
     /// have created the volume a moment ago.
     fn volume_exists(&self, name: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
@@ -248,21 +250,57 @@ pub trait Store: Inventory + Volumes + Cluster + Operations + Placement {}
 
 impl<T: Inventory + Volumes + Cluster + Operations + Placement> Store for T {}
 
-/// Whether `pod` is alive and mounts the claim `claim` of its namespace.
-pub fn pod_waits_for(pod: &k8s_openapi::api::core::v1::Pod, claim: &str) -> bool {
-    let phase = pod.status.as_ref().and_then(|status| status.phase.as_deref());
-    if pod.metadata.deletion_timestamp.is_some() || matches!(phase, Some("Succeeded" | "Failed")) {
-        return false;
-    }
+/// The claims of its namespace a pod mounts: its own and the ones made for it from a template.
+pub fn pod_claims(pod: &Pod) -> Vec<String> {
     let pod_name = pod.metadata.name.as_deref().unwrap_or_default();
     let volumes = pod.spec.iter().flat_map(|spec| spec.volumes.iter().flatten());
-    volumes.into_iter().any(|volume| match (&volume.persistent_volume_claim, &volume.ephemeral) {
-        (Some(source), _) => source.claim_name == claim,
-        // The claim of a generic ephemeral volume is named after the pod and the volume.
-        (None, Some(_)) => format!("{pod_name}-{}", volume.name) == claim,
-        _ => false,
+    volumes
+        .filter_map(|volume| match (&volume.persistent_volume_claim, &volume.ephemeral) {
+            (Some(source), _) => Some(source.claim_name.clone()),
+            // The claim of a generic ephemeral volume is named after the pod and the volume.
+            (None, Some(_)) => Some(format!("{pod_name}-{}", volume.name)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the pod runs or is to: it has not finished and is not being deleted.
+fn pod_alive(pod: &Pod) -> bool {
+    let phase = pod.status.as_ref().and_then(|status| status.phase.as_deref());
+    pod.metadata.deletion_timestamp.is_none() && !matches!(phase, Some("Succeeded" | "Failed"))
+}
+
+/// Whether `pod` is alive and mounts the claim `claim` of its namespace.
+pub fn pod_waits_for(pod: &Pod, claim: &str) -> bool {
+    pod_alive(pod) && pod_claims(pod).iter().any(|mounted| mounted == claim)
+}
+
+/// What placement goes by of `pod`: `None` for a pod that is not alive or mounts no volume of
+/// this driver. `bound` tells the volume a claim, given by namespace and name, is bound to.
+pub fn claimant(pod: &Pod, bound: impl Fn(&str, &str) -> Option<String>) -> Option<Claimant> {
+    let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
+    let volumes: Vec<String> = pod_claims(pod).iter().filter_map(|claim| bound(namespace, claim)).collect();
+    if volumes.is_empty() || !pod_alive(pod) {
+        return None;
+    }
+    let node = pod.spec.as_ref().and_then(|spec| spec.node_name.clone()).filter(|node| !node.is_empty());
+    let conditions = pod.status.iter().flat_map(|status| status.conditions.iter().flatten());
+    let refused = conditions.into_iter().any(|condition| {
+        condition.type_ == POD_SCHEDULED
+            && condition.status == "False"
+            && condition.reason.as_deref() == Some("Unschedulable")
+    });
+    Some(Claimant {
+        namespace: namespace.to_string(),
+        name: pod.metadata.name.clone().unwrap_or_default(),
+        unschedulable: node.is_none() && refused,
+        node,
+        volumes,
     })
 }
+
+/// The condition of a pod the scheduler writes: whether it has found a node for the pod.
+const POD_SCHEDULED: &str = "PodScheduled";
 
 /// What the watches of the controller have seen: every read of a volume or a node is a look in
 /// here, and no request.
@@ -278,8 +316,9 @@ pub struct Caches {
     /// The Nodes of the cluster, each cut down to its name, whether it is closed for scheduling
     /// and the labels of volumes.
     pub cluster_nodes: reflector::Store<Node>,
-    /// The events of pods the scheduler could not place because of a PersistentVolume.
-    pub stuck: reflector::Store<PodEvent>,
+    /// The pods of the cluster that mount claims, each cut down to its name, its claims, its
+    /// node and what the scheduler says of it.
+    pub pods: reflector::Store<Pod>,
     /// When the agents of the nodes were seen to report.
     sightings: Arc<sightings::Sightings>,
     /// Told when a watch placement goes by has shown something.
@@ -295,7 +334,7 @@ pub struct Feeds {
     pub migrations: Writer<api::LocalVolumeMigration>,
     pub persistent_volumes: Writer<PersistentVolume>,
     pub cluster_nodes: Writer<Node>,
-    pub stuck: Writer<PodEvent>,
+    pub pods: Writer<Pod>,
     /// Told of every node before the node is put into the cache.
     pub sightings: Arc<sightings::Sightings>,
     /// To be told of every change placement goes by.
@@ -310,7 +349,7 @@ pub fn caches() -> (Caches, Feeds) {
     let (migrations, migration_feed) = reflector::store();
     let (persistent_volumes, persistent_volume_feed) = reflector::store();
     let (cluster_nodes, cluster_node_feed) = reflector::store();
-    let (stuck, stuck_feed) = reflector::store();
+    let (pods, pod_feed) = reflector::store();
     let sightings = Arc::new(sightings::Sightings::default());
     let changed = Arc::new(tokio::sync::Notify::new());
     let feeds = Feeds {
@@ -321,7 +360,7 @@ pub fn caches() -> (Caches, Feeds) {
         migrations: migration_feed,
         persistent_volumes: persistent_volume_feed,
         cluster_nodes: cluster_node_feed,
-        stuck: stuck_feed,
+        pods: pod_feed,
         sightings: sightings.clone(),
         changed: changed.clone(),
     };
@@ -333,7 +372,7 @@ pub fn caches() -> (Caches, Feeds) {
         migrations,
         persistent_volumes,
         cluster_nodes,
-        stuck,
+        pods,
         sightings,
         changed,
     };
@@ -357,18 +396,36 @@ pub fn trimmed(node: &mut Node) {
     node.spec = Some(k8s_openapi::api::core::v1::NodeSpec { unschedulable, ..Default::default() });
 }
 
-/// Whether the event tells of a pod that a PersistentVolume kept off a node.
-pub fn tells_of_a_stuck_pod(event: &PodEvent) -> bool {
-    event.involved_object.kind.as_deref() == Some("Pod")
-        && event.reason.as_deref() == Some(STUCK_REASON)
-        && event
-            .message
-            .as_deref()
-            .is_some_and(|message| NODE_AFFINITY_CONFLICT.iter().any(|said| message.contains(said)))
+/// What of a Pod placement goes by: its name, the claims it mounts, the node it is bound to,
+/// whether it has finished or is being deleted, and whether the scheduler has found it a node.
+/// The rest of a Pod - its containers, their state - is most of it.
+pub fn trimmed_pod(pod: &mut Pod) {
+    use k8s_openapi::api::core::v1::{PodCondition, PodSpec, PodStatus, Volume};
+    let metadata = std::mem::take(&mut pod.metadata);
+    let spec = pod.spec.take().unwrap_or_default();
+    let status = pod.status.take().unwrap_or_default();
+    let claims = spec.volumes.into_iter().flatten().filter_map(|volume| {
+        let ephemeral = volume.ephemeral.map(|_| Default::default());
+        let claim = volume.persistent_volume_claim;
+        let mounts = claim.is_some() || ephemeral.is_some();
+        mounts.then(|| Volume { name: volume.name, persistent_volume_claim: claim, ephemeral, ..Default::default() })
+    });
+    let scheduled = status.conditions.into_iter().flatten().filter(|condition| condition.type_ == POD_SCHEDULED);
+    let scheduled = scheduled.map(|condition| PodCondition {
+        type_: condition.type_,
+        status: condition.status,
+        reason: condition.reason,
+        ..Default::default()
+    });
+    *pod = Pod::default();
+    pod.metadata.name = metadata.name;
+    pod.metadata.namespace = metadata.namespace;
+    pod.metadata.uid = metadata.uid;
+    pod.metadata.resource_version = metadata.resource_version;
+    pod.metadata.deletion_timestamp = metadata.deletion_timestamp;
+    pod.spec = Some(PodSpec { node_name: spec.node_name, volumes: Some(claims.collect()), ..Default::default() });
+    pod.status = Some(PodStatus { phase: status.phase, conditions: Some(scheduled.collect()), ..Default::default() });
 }
-
-/// The reason of the event the scheduler writes about a pod it could not place.
-const STUCK_REASON: &str = "FailedScheduling";
 
 /// Watches the objects of `api` that `config` selects into the cache behind `feed`, until the
 /// process is stopped. Each is cut down by `trim` first; only what `kept` lets through is kept,
@@ -490,13 +547,14 @@ impl KubeStore {
             csi.is_some_and(|csi| csi.driver == crate::driver_name())
         };
         let persistent_volumes = Api::<PersistentVolume>::all(client.clone());
-        follow(persistent_volumes, all(), feeds.persistent_volumes, "PersistentVolumes", |_| {}, ours, |_| {});
+        follow(persistent_volumes, all(), feeds.persistent_volumes, "PersistentVolumes", |_| {}, ours, tells(&changed));
         let cluster_nodes = Api::<Node>::all(client.clone());
         follow(cluster_nodes, all(), feeds.cluster_nodes, "Nodes", trimmed, |_| true, tells(&changed));
-        // The API server sends only the events of this reason: the others are most of them.
-        let failed = all().fields(&format!("reason={STUCK_REASON}"));
-        let events = Api::<PodEvent>::all(client.clone());
-        follow(events, failed, feeds.stuck, "Events", |_| {}, tells_of_a_stuck_pod, tells(&changed));
+        // The pods of every namespace: which of them mount volumes of this driver is told by
+        // their claims, and a pod never changes the claims it mounts.
+        let mounts = |pod: &Pod| !pod_claims(pod).is_empty();
+        let pods = Api::<Pod>::all(client.clone());
+        follow(pods, all(), feeds.pods, "Pods", trimmed_pod, mounts, tells(&changed));
         // The feeds live in tasks that never end.
         let _ = caches.volumes.wait_until_ready().await;
         let _ = caches.nodes.wait_until_ready().await;
@@ -505,7 +563,7 @@ impl KubeStore {
         let _ = caches.migrations.wait_until_ready().await;
         let _ = caches.persistent_volumes.wait_until_ready().await;
         let _ = caches.cluster_nodes.wait_until_ready().await;
-        let _ = caches.stuck.wait_until_ready().await;
+        let _ = caches.pods.wait_until_ready().await;
         Self::new(client, caches)
     }
 
@@ -912,17 +970,20 @@ impl Placement for KubeStore {
         Ok(self.caches.attachments.state().iter().filter_map(wanted).collect())
     }
 
-    async fn stuck_pods(&self) -> Result<Vec<StuckPod>, StoreError> {
-        let pod = |event: &Arc<PodEvent>| {
-            let object = &event.involved_object;
-            Some(StuckPod {
-                namespace: object.namespace.clone()?,
-                name: object.name.clone()?,
-                uid: object.uid.clone()?,
-            })
+    async fn claimants(&self) -> Result<Vec<Claimant>, StoreError> {
+        // The claim a PersistentVolume is bound to now: a volume may have been bound anew.
+        let binding = |volume: &Arc<PersistentVolume>| {
+            let bound = volume.status.as_ref().and_then(|status| status.phase.as_deref()) == Some("Bound");
+            let spec = volume.spec.as_ref().filter(|_| bound)?;
+            let claim = spec.claim_ref.as_ref()?;
+            Some(((claim.namespace.clone()?, claim.name.clone()?), spec.csi.as_ref()?.volume_handle.clone()))
         };
-        let pods: BTreeSet<StuckPod> = self.caches.stuck.state().iter().filter_map(pod).collect();
-        Ok(pods.into_iter().collect())
+        let bound: BTreeMap<(String, String), String> =
+            self.caches.persistent_volumes.state().iter().filter_map(binding).collect();
+        let volume = |namespace: &str, claim: &str| bound.get(&(namespace.to_string(), claim.to_string())).cloned();
+        let mut pods: Vec<Claimant> = self.caches.pods.state().iter().filter_map(|pod| claimant(pod, volume)).collect();
+        pods.sort();
+        Ok(pods)
     }
 
     async fn volume_exists(&self, name: &str) -> Result<bool, StoreError> {
@@ -1020,25 +1081,84 @@ mod tests {
     }
 
     #[test]
-    fn event_tells_of_a_pod_only_when_a_persistent_volume_kept_it_off_a_node() {
-        let event = |kind: &str, reason: &str, message: &str| -> k8s_openapi::api::core::v1::Event {
-            serde_json::from_value(json!({
-                "metadata": {"name": "db-0.17f", "namespace": "shop"},
-                "involvedObject": {"kind": kind, "namespace": "shop", "name": "db-0", "uid": "7c1e"},
-                "reason": reason,
-                "message": message,
-            }))
-            .unwrap()
+    fn pod_is_kept_as_its_claims_its_node_and_what_the_scheduler_says_of_it() {
+        let mut pod: Pod = serde_json::from_value(json!({
+            "metadata": {
+                "name": "db-0", "namespace": "shop", "uid": "7c1e", "resourceVersion": "9",
+                "labels": {"app": "db"}, "ownerReferences": [],
+            },
+            "spec": {
+                "containers": [{"name": "db", "image": "postgres", "env": [{"name": "PASSWORD", "value": "secret"}]}],
+                "volumes": [
+                    {"name": "data", "persistentVolumeClaim": {"claimName": "data-db-0"}},
+                    {"name": "scratch", "ephemeral": {"volumeClaimTemplate": {"spec": {"accessModes": ["ReadWriteOnce"]}}}},
+                    {"name": "config", "configMap": {"name": "db"}},
+                ],
+            },
+            "status": {
+                "phase": "Pending",
+                "conditions": [{
+                    "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                    "message": "0/4 nodes are available: 1 Insufficient cpu.",
+                    "lastTransitionTime": "2026-11-23T20:00:00Z",
+                }],
+            },
+        }))
+        .unwrap();
+        super::trimmed_pod(&mut pod);
+        let kept = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "db-0", "namespace": "shop", "uid": "7c1e", "resourceVersion": "9"},
+            "spec": {"containers": [], "volumes": [
+                {"name": "data", "persistentVolumeClaim": {"claimName": "data-db-0"}},
+                {"name": "scratch", "ephemeral": {}},
+            ]},
+            "status": {
+                "phase": "Pending",
+                "conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}],
+            },
+        });
+        assert_eq!(serde_json::to_value(&pod).unwrap(), kept);
+    }
+
+    #[test]
+    fn pod_counts_for_placement_while_it_is_alive_and_mounts_volumes_of_the_driver() {
+        // Claim data is bound to pvc-1; the claim made for the pod from a template, to pvc-2.
+        let bound = |namespace: &str, claim: &str| match (namespace, claim) {
+            ("shop", "data") => Some("pvc-1".to_string()),
+            ("shop", "app-0-scratch") => Some("pvc-2".to_string()),
+            _ => None,
         };
-        let today =
-            "0/4 nodes are available: 1 Insufficient cpu, 3 node(s) didn't match PersistentVolume's node affinity.";
-        let before = "0/4 nodes are available: 1 Insufficient cpu, 3 node(s) had volume node affinity conflict.";
-        let other = "0/4 nodes are available: 4 Insufficient cpu.";
-        assert!(super::tells_of_a_stuck_pod(&event("Pod", "FailedScheduling", today)));
-        assert!(super::tells_of_a_stuck_pod(&event("Pod", "FailedScheduling", before)));
-        assert!(!super::tells_of_a_stuck_pod(&event("Pod", "FailedScheduling", other)), "no volume is in its way");
-        assert!(!super::tells_of_a_stuck_pod(&event("Pod", "FailedMount", today)), "not what the scheduler says");
-        assert!(!super::tells_of_a_stuck_pod(&event("Node", "FailedScheduling", today)), "not about a pod");
+        let pod = |extra: serde_json::Value| {
+            let mut pod = pod(extra);
+            pod.metadata.namespace = Some("shop".into());
+            pod
+        };
+        let refused = json!({"conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]});
+        let waiting = super::claimant(&pod(json!({"status": refused})), bound).unwrap();
+        let expected = super::Claimant {
+            namespace: "shop".into(),
+            name: "app-0".into(),
+            node: None,
+            unschedulable: true,
+            volumes: vec!["pvc-1".into(), "pvc-2".into()],
+        };
+        assert_eq!(waiting, expected);
+
+        let gated = json!({"conditions": [{"type": "PodScheduled", "status": "False", "reason": "SchedulingGated"}]});
+        let held = super::claimant(&pod(json!({"status": gated})), bound).unwrap();
+        assert!(!held.unschedulable, "the scheduler has not looked for a node yet");
+        assert!(!super::claimant(&pod(json!({})), bound).unwrap().unschedulable, "nothing is said of the pod yet");
+
+        let mut placed = pod(json!({"status": refused}));
+        placed.spec.as_mut().unwrap().node_name = Some("b".into());
+        let placed = super::claimant(&placed, bound).unwrap();
+        assert_eq!((placed.node.as_deref(), placed.unschedulable), (Some("b"), false), "what was said before is old");
+
+        assert_eq!(super::claimant(&pod(json!({"status": {"phase": "Succeeded"}})), bound), None, "it has finished");
+        let leaving = pod(json!({"metadata": {"name": "app-0", "deletionTimestamp": "2026-11-23T20:00:00Z"}}));
+        assert_eq!(super::claimant(&leaving, bound), None, "it is being deleted");
+        assert_eq!(super::claimant(&pod(json!({})), |_, _| None), None, "its claims are of another driver");
     }
 }
 
@@ -1094,8 +1214,6 @@ pub mod memory {
         pub labels: Mutex<BTreeMap<String, BTreeSet<String>>>,
         /// Attachments the cluster wants, as (volume, node).
         pub attachments: Mutex<BTreeSet<(String, String)>>,
-        /// Pods the scheduler has reported as kept off nodes by a PersistentVolume.
-        pub stuck: Mutex<Vec<StuckPod>>,
     }
 
     pub type Interference = Box<dyn FnOnce(&MemoryStore) + Send>;
@@ -1581,9 +1699,11 @@ pub mod memory {
             Ok(self.attachments.lock().unwrap().iter().cloned().collect())
         }
 
-        async fn stuck_pods(&self) -> Result<Vec<StuckPod>, StoreError> {
+        async fn claimants(&self) -> Result<Vec<Claimant>, StoreError> {
             round_trip().await;
-            Ok(self.stuck.lock().unwrap().clone())
+            let bound = self.bound.lock().unwrap();
+            let volume = |namespace: &str, claim: &str| bound.get(&(namespace.to_string(), claim.to_string())).cloned();
+            Ok(self.pods.lock().unwrap().values().filter_map(|pod| claimant(pod, volume)).collect())
         }
 
         async fn volume_exists(&self, name: &str) -> Result<bool, StoreError> {

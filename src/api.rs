@@ -634,21 +634,6 @@ pub struct LocalPathVolumeStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "conditions_schema")]
     pub conditions: Vec<Condition>,
-    /// The pods the volume was mounted for last, the latest first, a few of them. Written
-    /// by the agent of the node that mounts the volume. The controller tells by it which volume
-    /// a pod that cannot be scheduled waits for, without reading pods.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub last_pods: Vec<PodRef>,
-}
-
-/// How many pods a volume remembers in `status.lastPods`.
-pub const LAST_PODS: usize = 4;
-
-/// A pod a volume was mounted for; its namespace is the one of the claim of the volume.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-pub struct PodRef {
-    pub name: String,
-    pub uid: String,
 }
 
 /// The condition that tells whether the directory of a volume is there with the limits of its
@@ -821,22 +806,6 @@ impl LocalPathVolume {
     /// given it a PersistentVolume yet.
     pub fn brought_back(&self) -> bool {
         self.metadata.labels.as_ref().is_some_and(|labels| labels.contains_key(crate::restore_label()))
-    }
-
-    /// The pods the volume was mounted for last, the latest first.
-    pub fn last_pods(&self) -> &[PodRef] {
-        self.status.as_ref().map(|s| s.last_pods.as_slice()).unwrap_or(&[])
-    }
-
-    /// `status.lastPods` once the volume is mounted for `pod`: the pod first, the others after
-    /// it, the oldest dropped. `None` when the pod is the latest already.
-    pub fn with_last_pod(&self, pod: &PodRef) -> Option<Vec<PodRef>> {
-        let known = self.last_pods();
-        if known.first() == Some(pod) {
-            return None;
-        }
-        let others = known.iter().filter(|other| other.uid != pod.uid).cloned();
-        Some(std::iter::once(pod.clone()).chain(others).take(LAST_PODS).collect())
     }
 
     /// How many times the volume has changed its node.
@@ -1395,47 +1364,5 @@ mod tests {
             let read: SyncSpec = serde_json::from_value(serde_json::json!({"sourceNode": "a", "pool": "p"})).unwrap();
             assert_eq!(read.verify, None);
         }
-    }
-
-    #[test]
-    fn volume_keeps_the_last_pods_it_was_mounted_for_the_latest_first() {
-        let pod = |name: &str, uid: &str| PodRef { name: name.into(), uid: uid.into() };
-        let spec = serde_json::json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"});
-        let mut volume = LocalPathVolume::new("pvc-1", serde_json::from_value(spec).unwrap());
-        assert_eq!(volume.with_last_pod(&pod("db-0", "u1")), Some(vec![pod("db-0", "u1")]), "the first one");
-
-        let mut known = |pods: Vec<PodRef>| {
-            volume.status = Some(LocalPathVolumeStatus { last_pods: pods, ..Default::default() });
-            volume.clone()
-        };
-        let volume = known(vec![pod("db-0", "u1")]);
-        assert_eq!(volume.with_last_pod(&pod("db-0", "u1")), None, "nothing to write: it is the latest already");
-        // The pod of the same name created anew is another pod.
-        assert_eq!(volume.with_last_pod(&pod("db-0", "u2")), Some(vec![pod("db-0", "u2"), pod("db-0", "u1")]));
-
-        let volume = known(vec![pod("b", "u2"), pod("a", "u1")]);
-        assert_eq!(volume.with_last_pod(&pod("a", "u1")), Some(vec![pod("a", "u1"), pod("b", "u2")]), "once each");
-
-        let volume = known(vec![pod("d", "u4"), pod("c", "u3"), pod("b", "u2"), pod("a", "u1")]);
-        let latest = volume.with_last_pod(&pod("e", "u5")).unwrap();
-        assert_eq!(
-            latest,
-            vec![pod("e", "u5"), pod("d", "u4"), pod("c", "u3"), pod("b", "u2")],
-            "the oldest is dropped"
-        );
-    }
-
-    #[test]
-    fn last_pods_are_written_as_the_definition_names_them() {
-        let pods = vec![PodRef { name: "db-0".into(), uid: "7c1e".into() }];
-        let status = LocalPathVolumeStatus { last_pods: pods, ..Default::default() };
-        let written = serde_json::to_value(&status).unwrap();
-        assert_eq!(written["lastPods"], serde_json::json!([{"name": "db-0", "uid": "7c1e"}]));
-        let definition = serde_json::to_value(volume_crd("example.com")).unwrap();
-        let status = &definition["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["status"];
-        assert_eq!(status["properties"]["lastPods"]["type"], "array");
-        // A volume no pod was mounted for carries no empty list.
-        let untouched = serde_json::to_value(LocalPathVolumeStatus::default()).unwrap();
-        assert!(untouched.get("lastPods").is_none(), "{untouched}");
     }
 }

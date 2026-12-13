@@ -112,7 +112,7 @@ decided by which nodes carry the label, and the controller keeps the labels in l
 | Any volume | The node with its data (`status.node`). |
 | Is sent to another node (`spec.node`) | That node as well. |
 | Is attached to a node (`status.attachedNode`) | That node as well: the kubelet checks the label whenever it mounts the volume. |
-| Is `Floating`, and a pod on another node asks for it (a VolumeAttachment) | That node as well. |
+| Is `Floating`, and a pod that mounts it is on another node | That node as well, from the moment the pod is bound there. |
 | Is `Floating` and let go of its node | The nodes offered to it as well. See [Floating volumes](floating-volumes.md#where-a-pod-is-scheduled). |
 | Is taken to a target by a [migration](migration.md) | The target alone, from the cutover on. |
 | Is deleted | None. |

@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use tonic::Status;
 
 use super::ControllerService;
+use crate::store::pod_claims;
 use crate::{api, events, store};
 
 /// How long the pods may take to let the volumes go when the migration does not say.
@@ -119,19 +120,6 @@ fn operation(
 /// The last pass of `volume` to `node` that `client` asks for.
 fn last_pass(client: &api::ClientRef, volume: &api::LocalPathVolume, node: &str) -> api::LocalCSIAgentOperation {
     operation(client, api::OperationType::Sync, volume, node, 0)
-}
-
-/// The claims a pod mounts: its own and the ones made for it from a template.
-fn pod_claims(pod: &Pod) -> Vec<String> {
-    let pod_name = pod.metadata.name.as_deref().unwrap_or_default();
-    let volumes = pod.spec.iter().flat_map(|spec| spec.volumes.iter().flatten());
-    volumes
-        .filter_map(|volume| match (&volume.persistent_volume_claim, &volume.ephemeral) {
-            (Some(source), _) => Some(source.claim_name.clone()),
-            (None, Some(_)) => Some(format!("{pod_name}-{}", volume.name)),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Whether the pod has not finished: it runs, or is to.

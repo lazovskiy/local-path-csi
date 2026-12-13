@@ -7,9 +7,7 @@ spec:
   # A volume is attached to one node at a time; for a volume that follows its pod the attach is
   # where its data moves.
   attachRequired: true
-  # The kubelet names the pod it mounts a volume for: the agent records it with the volume, and
-  # the controller tells by it which volume a pod that cannot be scheduled waits for.
-  podInfoOnMount: true
+  podInfoOnMount: false
   # The kubelet changes the group of the files when a pod comes with another fsGroup.
   fsGroupPolicy: File
   # The scheduler places a new volume only where the pool has room for it.

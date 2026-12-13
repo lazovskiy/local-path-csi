@@ -328,3 +328,49 @@ async fn refusal_of_the_api_server_keeps_its_code() {
     let failure = unreachable.create_volume("pv-1", volume("pv-1", "1", 1).spec).await.unwrap_err();
     assert!(matches!(failure, store::StoreError::Client(_)), "{failure:?}");
 }
+
+/// Which volumes a pod mounts is told by the claims the PersistentVolumes are bound to now, as
+/// the watches show them: nothing is asked of the API server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pod_is_told_its_volumes_by_the_claims_the_persistent_volumes_are_bound_to() {
+    let (store, mut feeds, server) = store().await;
+    let persistent_volume = |name: &str, claim: &str, phase: &str| -> k8s_openapi::api::core::v1::PersistentVolume {
+        serde_json::from_value(json!({
+            "metadata": {"name": name},
+            "spec": {
+                "csi": {"driver": DRIVER, "volumeHandle": name},
+                "claimRef": {"namespace": "shop", "name": claim},
+            },
+            "status": {"phase": phase},
+        }))
+        .unwrap()
+    };
+    feeds.persistent_volumes.apply_watcher_event(&Event::Apply(persistent_volume("pvc-1", "data", "Bound")));
+    // Its claim was deleted, and a claim of the same name is not bound to it.
+    feeds.persistent_volumes.apply_watcher_event(&Event::Apply(persistent_volume("pvc-2", "logs", "Released")));
+    let pod = |name: &str, namespace: &str, claims: &[&str]| -> k8s_openapi::api::core::v1::Pod {
+        let volumes: Vec<Value> =
+            claims.iter().map(|claim| json!({"name": claim, "persistentVolumeClaim": {"claimName": claim}})).collect();
+        serde_json::from_value(json!({
+            "metadata": {"name": name, "namespace": namespace},
+            "spec": {"containers": [], "volumes": volumes},
+            "status": {"conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]},
+        }))
+        .unwrap()
+    };
+    feeds.pods.apply_watcher_event(&Event::Apply(pod("db-0", "shop", &["data", "logs"])));
+    feeds.pods.apply_watcher_event(&Event::Apply(pod("app-0", "shop", &["logs"])));
+    // A claim of the same name in another namespace is another claim.
+    feeds.pods.apply_watcher_event(&Event::Apply(pod("db-0", "office", &["data"])));
+
+    let pods = store::Placement::claimants(&store).await.unwrap();
+    let expected = store::Claimant {
+        namespace: "shop".into(),
+        name: "db-0".into(),
+        node: None,
+        unschedulable: true,
+        volumes: vec!["pvc-1".into()],
+    };
+    assert_eq!(pods, [expected]);
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
+}

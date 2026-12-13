@@ -25,12 +25,12 @@ The controller lets a `Floating` volume go to other nodes in two cases:
   let go at once, while its pod still runs.
 - **A pod cannot be scheduled to the node with the data**: the node has no CPU or memory left for
   the pod, has a taint the pod does not tolerate, or is excluded by an affinity rule of the pod.
-  The controller learns it from the `FailedScheduling` event of the pod, so the volume is let go
-  a moment after the pod is created. The volume must not be attached to a node.
+  The controller learns it from the pod, which the scheduler marks as `Unschedulable`, so the
+  volume is let go a moment after the pod is created. The volume must not be attached to a node.
 
 A volume that is let go gets its label on the other nodes that can take it. The scheduler picks
 one of them for the pod, the volume moves there as described [below](#how-a-move-works), and the
-label stays on the new node alone. If the node is uncordoned, or the event of the pod is gone,
+label stays on the new node alone. If the node is uncordoned, or the pod that waited is deleted,
 before a pod took the volume elsewhere, the label is taken off the other nodes again.
 
 The event `VolumeReleased` on the `LocalPathVolume` and its claim names the reason and the nodes.
@@ -53,41 +53,29 @@ every node it is offered. A volume that finds no node with room keeps its label 
 alone, and its pod waits in `Pending`. It is offered a node when room appears there. So when you
 drain a node whose volumes do not all fit on the other nodes, the volumes leave it a few at a time.
 
-The volumes that were last mounted by one pod go together: they are offered only the nodes with
-room for all of them.
+The volumes that one pod mounts go together: they are offered only the nodes with room for all
+of them.
 
 ### How the controller tells which volume a pod waits for
 
-The controller does not read pods. It goes by two things:
+The controller watches the pods of the cluster that mount PersistentVolumeClaims. A pod waits
+for a volume when both are true:
 
-- The kubelet tells the agent the name and the uid of the pod it mounts a volume for. The agent
-  records the last 4 such pods in `status.lastPods` of the `LocalPathVolume`.
-- The scheduler writes a `FailedScheduling` event about a pod it cannot place. The controller
-  takes the events that say that the node affinity of a PersistentVolume kept the pod off a node.
+- The scheduler has found no node for the pod: its condition `PodScheduled` is `False` with the
+  reason `Unschedulable`. A pod that is held back by a scheduling gate does not count.
+- One of the claims of the pod is bound to the PersistentVolume of the volume.
 
-The name of the pod in the event is compared with the pods that the volumes of its namespace
-were mounted for:
-
-1. A volume was mounted for a pod of the same name: the pod of a StatefulSet.
-2. The names are the same without their last part: pods of one ReplicaSet.
-3. The names are the same without their last two parts: pods of one Deployment.
-4. No volume of the namespace matches: the pod may wait for any of them.
-
-The first rule that finds a volume decides, and the `Floating` volumes it finds are let go. A
-pod that is found to wait for a `Pinned` volume lets nothing go.
-
-An event is kept for about an hour. Once the pod of an event has had a volume mounted, its uid is
-in `status.lastPods`, and the event counts no more.
+Only the `Floating` volumes that the pod mounts are let go. The other volumes of the namespace
+stay where they are, and a pod that waits for a `Pinned` volume lets nothing go.
 
 What follows from this:
 
-- It works when it can. If the event is lost, the pod waits for its node as with a `Pinned`
-  volume. Cordon the node to move the volume for certain.
-- Under rule 4, idle `Floating` volumes of the namespace are offered other nodes as well. They
-  stay so until the pod starts or its event is gone.
-- If you delete a pod that waits, the volumes let go for it stay so until its event is gone. A
-  pod of such a volume that is created meanwhile may be scheduled to another node, and the volume
-  follows it.
+- The controller does not look at why the pod cannot be scheduled. A pod that fits on no node
+  at all lets its `Floating` volumes go as well. Their labels stay on the other nodes until the
+  pod is scheduled or deleted, and the volumes go nowhere without a pod.
+- Once the pod is bound to a node, the label of the volume stays on that node and is taken off
+  the other nodes it was offered.
+- If you delete a pod that waits, its volumes get their labels back on their own nodes alone.
 
 ## What you see during a move
 
@@ -210,7 +198,3 @@ restore a volume without the mark that makes it wait for approval. See
 The controller patches Nodes to give them the labels of volumes. Another policy keeps it to
 that: of a Node, the controller changes only the labels with the prefix
 `volume.local-path-csi.domik.fi/`.
-
-Whoever may create events in a namespace can have the idle `Floating` volumes of that namespace
-let go, with an event that looks like one of the scheduler. This changes the labels only. A volume
-still moves only to the node of a pod of its claim, and is mounted only where its data is.

@@ -5,7 +5,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kube::api::{Patch, PatchParams};
 use tonic::{Request, Response, Status};
 
 use crate::csi::node_server;
@@ -31,17 +30,6 @@ impl NodeService {
     pub fn fenced(self, records: kube::Api<api::LocalPathVolume>) -> Self {
         Self { records: Some(records), ..self }
     }
-}
-
-/// What the kubelet tells of the pod it mounts a volume for, when the CSIDriver asks for it
-/// with `podInfoOnMount`.
-const POD_NAME: &str = "csi.storage.k8s.io/pod.name";
-const POD_UID: &str = "csi.storage.k8s.io/pod.uid";
-
-/// The pod a volume is mounted for, as the context of the request names it.
-pub fn mounting_pod(context: &HashMap<String, String>) -> Option<api::PodRef> {
-    let known = |key: &str| context.get(key).filter(|value| !value.is_empty()).cloned();
-    Some(api::PodRef { name: known(POD_NAME)?, uid: known(POD_UID)? })
 }
 
 /// The pool of the volume `name` when this node, `node`, may give it to a pod: the data of the
@@ -225,29 +213,17 @@ impl node_server::Node for NodeService {
             controller::check_access_type(capability)?;
         }
         let context = request.volume_context.get(controller::CONTEXT_POOL).cloned().unwrap_or_default();
-        let (pool, record) = match &self.records {
-            None => (context, None),
+        let pool = match &self.records {
+            None => context,
             Some(records) => {
                 // An API server that cannot be asked gives no permission: the kubelet asks again.
                 let read = records.get_opt(&request.volume_id).await;
                 let record = read.map_err(|e| Status::unavailable(format!("Kubernetes API: {e}")))?;
-                (fence(record.as_ref(), &request.volume_id, &self.node_name)?.to_string(), record)
+                fence(record.as_ref(), &request.volume_id, &self.node_name)?.to_string()
             }
         };
-        let pod = mounting_pod(&request.volume_context);
-        let volume_id = request.volume_id.clone();
         let (pools, node_name) = (self.pools.clone(), self.node_name.clone());
         crate::blocking(move || publish(&pools, &node_name, &pool, &request)).await?;
-        // The volume is mounted whether this is written or not: without it the controller knows
-        // less well which volume a pod waits for, and nothing else.
-        let known = record.as_ref().zip(pod.as_ref()).and_then(|(record, pod)| record.with_last_pod(pod));
-        if let Some((records, pods)) = self.records.as_ref().zip(known) {
-            let patch = serde_json::json!({"status": {"lastPods": pods}});
-            let written = records.patch_status(&volume_id, &PatchParams::default(), &Patch::Merge(&patch)).await;
-            if let Err(e) = written {
-                tracing::warn!(volume = %volume_id, error = %e, "cannot record the pod the volume is mounted for");
-            }
-        }
         Ok(Response::new(csi::NodePublishVolumeResponse {}))
     }
 
@@ -475,23 +451,5 @@ mod tests {
             .collect();
         assert!(declared.contains(&rpc::Type::SingleNodeMultiWriter), "{declared:?}");
         assert!(declared.contains(&rpc::Type::GetVolumeStats), "{declared:?}");
-    }
-
-    #[test]
-    fn pod_a_volume_is_mounted_for_is_the_one_the_kubelet_names() {
-        let context = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
-        };
-        let named = context(&[
-            ("pool", "default"),
-            ("csi.storage.k8s.io/pod.name", "db-0"),
-            ("csi.storage.k8s.io/pod.namespace", "shop"),
-            ("csi.storage.k8s.io/pod.uid", "7c1e"),
-        ]);
-        assert_eq!(mounting_pod(&named), Some(api::PodRef { name: "db-0".into(), uid: "7c1e".into() }));
-        // A CSIDriver of an earlier version of the chart does not ask the kubelet for the pod.
-        assert_eq!(mounting_pod(&context(&[("pool", "default")])), None);
-        let nameless = context(&[("csi.storage.k8s.io/pod.name", ""), ("csi.storage.k8s.io/pod.uid", "7c1e")]);
-        assert_eq!(mounting_pod(&nameless), None);
     }
 }
