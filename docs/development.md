@@ -4,7 +4,7 @@
 
 | Command | What it checks |
 |---|---|
-| `cargo test` | Unit tests: the controller against an in-memory store, the decisions of the agent, the webhook, parsing. Integration tests in `tests/`: leader election, the store of the controller and the registration of the webhook against a mock API server; custom names reaching everything built from them; a volume copied between two agents with a real rsync (needs `rsync` in `PATH`, or its path in `LOCAL_PATH_CSI_RSYNC`); the process the agent runs under, which cleans up after an abandoned copy. |
+| `cargo test` | Unit tests: the controller against an in-memory store, the labels of the nodes, the decisions of the agent, parsing. Integration tests in `tests/`: leader election and the store of the controller against a mock API server; custom names reaching everything built from them; a volume copied between two agents with a real rsync (needs `rsync` in `PATH`, or its path in `LOCAL_PATH_CSI_RSYNC`); the process the agent runs under, which cleans up after an abandoned copy. |
 | `e2e/xfs-quota.sh` | Quota and volume directories on a real XFS filesystem, on a loop device in a privileged container. |
 | `e2e/kind.sh` | The chart on a kind cluster with two storage nodes. See [End-to-end tests](#end-to-end-tests). |
 | `API_GROUP=example.com DRIVER_NAME=path.csi.example.com e2e/kind.sh` | The same, with the chart installed under names other than the defaults. |
@@ -21,9 +21,12 @@
 - a restored `Floating` volume that follows its pod to another node;
 - a node that leaves the cluster and returns;
 - metrics and events along the way;
-- `Floating` volumes: a move after `cordon`, the way back, the webhook, a node without room, a
-  cancelled move, an agent restarted and a node gone dark in the middle of a copy, the queue, and
-  a controller replica replaced.
+- `Floating` volumes: a move after `cordon`, the way back, a pod that cannot be scheduled, a node
+  without room, a cancelled move, an agent restarted and a node gone dark in the middle of a
+  copy, the queue, and a controller replica replaced;
+- the labels of the volumes on the nodes, and what the admission policies refuse to an agent and
+  to the controller;
+- migrations of `Pinned` and `Floating` volumes, and one that is called back.
 
 ## Design
 

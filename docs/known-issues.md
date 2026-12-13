@@ -24,6 +24,25 @@ See [Agent heartbeat](architecture.md#agent-heartbeat).
 - If the clock of a node is ahead and its agent died before the controller started, the
   controller treats the node as alive for up to `controller.agentTimeoutSeconds` after it starts.
 
+## Every volume is a label on its node
+
+A node carries a label for each volume whose pods may be scheduled to it. See
+[Node labels of volumes](architecture.md#node-labels-of-volumes). This suits tens of volumes on a
+node. With thousands, the Node objects grow large, and every change of a label wakes the pods
+that wait in the scheduler.
+
+## A `Floating` volume may stay on a node its pod cannot use
+
+A `Floating` volume leaves its node when the node is cordoned. When a pod cannot be scheduled
+there for another reason, the controller goes by the event of the scheduler. See
+[Where a pod is scheduled](floating-volumes.md#where-a-pod-is-scheduled).
+
+- If the event is lost, the pod waits. Cordon the node to move the volume.
+- The cluster autoscaler does not see that a new node would suit the pod: the node would get the
+  label of the volume only after it joined.
+- A drain of a node whose `Floating` volumes do not all fit on the other nodes moves them a few at
+  a time. The pods of the rest wait in `Pending` until there is room.
+
 ## A volume restored by v0.1.1 or earlier can be `Lost` after its first move
 
 Up to v0.1.1 a volume [restored from its directory](volume-lifecycle.md#approve-a-restored-volume)

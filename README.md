@@ -17,9 +17,10 @@ features that local-path-provisioner lacks:
 - **Capacity-aware scheduling.** A new volume is placed only on a node whose pool has room.
 - **fsGroup support.** The kubelet changes the group of the files when a pod sets a different
   `fsGroup`.
-- **Volumes that follow their pod.** With `mobility: Floating`, a pod can start on another storage
-  node. The driver copies the volume there first. `kubectl drain` moves the data together with
-  the pods. See [Floating volumes](docs/floating-volumes.md).
+- **Volumes that follow their pod.** With `mobility: Floating`, a pod whose node is cordoned or
+  cannot take it starts on another storage node. The driver copies the volume there first.
+  `kubectl drain` moves the data together with the pods. See
+  [Floating volumes](docs/floating-volumes.md).
 - **Data is kept when in doubt.** A deleted volume can wait in a trash for a while. A volume
   directory that has lost its Kubernetes objects comes back as a volume instead of being removed.
   See [Volume lifecycle](docs/volume-lifecycle.md).
@@ -90,10 +91,10 @@ values, the CRDs and the names you must choose at install, see the [chart README
 ## Documentation
 
 - [Chart](chart/README.md): what the chart installs, the names you choose at install, all values.
-- [Architecture](docs/architecture.md): components, custom resources, volume status, the layout
-  on disk, what the size limit does not stop.
-- [Floating volumes](docs/floating-volumes.md): how volumes move between nodes, and how the move
-  is secured.
+- [Architecture](docs/architecture.md): components, custom resources, volume status, the node
+  labels that place the pods, the layout on disk, what the size limit does not stop.
+- [Floating volumes](docs/floating-volumes.md): when a volume leaves its node, how it moves
+  between nodes, and how the move is secured.
 - [Migration](docs/migration.md): moving volumes and their pods to another node with
   `LocalVolumeMigration`, with the pods stopped only for the last pass of the copy.
 - [Volume lifecycle](docs/volume-lifecycle.md): deletion, the trash, and volumes that come back
