@@ -43,6 +43,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 json-patch = "4"
 zstd = { version = "0.13", default-features = false }
+# The hashes of the blocks of a volume on its way: the library TLS already brings.
+ring = "0.17"
 libc = "0.2"
 # The allocator of the program and of its C code: mallocng of musl kept growing the memory of an
 # idle agent, from 4 MiB to 19 MiB overnight, while the program held 0.5 MiB.

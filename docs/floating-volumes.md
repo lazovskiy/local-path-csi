@@ -94,6 +94,9 @@ What follows from this:
 
 ## How a move works
 
+The steps below are those of a directory pool. In a thin pool of LVM steps 4, 5 and 8 differ: the
+volume travels as blocks, see [Pools on thin LVM](thin-lvm.md#volumes-that-move).
+
 A move happens during the attach of the volume, the same way as for network disks:
 
 1. The old pod is gone, and its node has released the volume.

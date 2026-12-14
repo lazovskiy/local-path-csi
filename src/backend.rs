@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{api, config, mount, quota};
+use crate::{api, blocks, config, mount, quota};
 
 // A volume of any pool is created with these, and is put away as one of those.
 pub use crate::volumes::{Params, Trashed};
@@ -91,6 +91,13 @@ pub trait Backend: Send + Sync {
     /// Makes the mount of a volume at `target` read-only, or writable again.
     fn remount(&self, target: &Path, access: &Access) -> io::Result<()> {
         mount::set_read_only(target, access.read_only)
+    }
+
+    /// The pool as one whose volumes travel to another node as blocks: see [`blocks`]. `None`
+    /// for a pool whose volumes travel as trees of files, into the directory that
+    /// [`Backend::prepare_incoming`] gives.
+    fn blocks(&self) -> Option<&dyn blocks::Volumes> {
+        None
     }
 
     /// Prepares the place a copy of the volume is received into, and returns it. Safe to

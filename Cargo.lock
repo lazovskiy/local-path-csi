@@ -1324,6 +1324,7 @@ dependencies = [
  "prost-types",
  "protox",
  "rcgen",
+ "ring",
  "rustix",
  "rustls",
  "schemars",

@@ -4,6 +4,7 @@ use tonic::Status;
 
 use super::ControllerService;
 use super::provision;
+use crate::backend::thin_lvm;
 use crate::{api, store};
 
 /// Why a pool of a node takes no volumes.
@@ -21,6 +22,54 @@ pub enum Closed {
     NoPool { node: String, pool: String },
     #[error("pool {pool} on node {node} is {state:?}")]
     NotReady { node: String, pool: String, state: api::PoolState },
+    /// A volume travels between two pools of one kind: as files into a directory, or as blocks
+    /// into a logical volume.
+    #[error("pool {pool} on node {node} keeps its volumes as {there}, and the volume is {kept}")]
+    OtherBackend { node: String, pool: String, there: &'static str, kept: &'static str },
+    /// The volume groups of two nodes may have names of two lengths, and the name of a volume
+    /// is a part of the names of its logical volumes.
+    #[error(
+        "pool {pool} on node {node} is in volume group {group}, where the name of volume {volume} is too long for the names of its logical volumes"
+    )]
+    Name { node: String, pool: String, group: String, volume: String },
+}
+
+/// Whether the pool of `volume` on the node whose agent reports `local_node` keeps its volumes
+/// the way the volume is kept, and can keep a volume of that name: only then can the volume move
+/// there. `Ok` also when the node reports no such pool, which [`room_in_pool`] says in its own
+/// words.
+pub fn fits(local_node: Option<&api::LocalPathNode>, volume: &api::LocalPathVolume) -> Result<(), Closed> {
+    let pool = &volume.spec.pool;
+    let pools = local_node.and_then(|node| node.status.as_ref()).map(|status| status.pools.as_slice());
+    let Some(status) = pools.unwrap_or_default().iter().find(|status| status.name == *pool) else { return Ok(()) };
+    let there = match status.backend {
+        api::PoolBackend::Directory => "directories",
+        api::PoolBackend::ThinLvm => "thin logical volumes",
+        api::PoolBackend::Unknown => "something this controller does not know",
+    };
+    let (device, kept) = match volume.spec.is_device() {
+        true => (true, "a thin logical volume"),
+        false => (false, "a directory"),
+    };
+    let alike = match status.backend {
+        api::PoolBackend::Directory => !device,
+        api::PoolBackend::ThinLvm => device,
+        api::PoolBackend::Unknown => false,
+    };
+    let node = local_node.and_then(|node| node.metadata.name.clone()).unwrap_or_default();
+    if !alike {
+        return Err(Closed::OtherBackend { node, pool: pool.clone(), there, kept });
+    }
+    if status.backend == api::PoolBackend::ThinLvm {
+        // `<group>/<thin pool>`, as the agent of the node reports it.
+        let group = status.path.split_once('/').map(|(group, _)| group).unwrap_or_default();
+        let volume = volume.metadata.name.as_deref().unwrap_or_default();
+        if !thin_lvm::valid_name(group, volume) {
+            let (group, volume) = (group.to_string(), volume.to_string());
+            return Err(Closed::Name { node, pool: pool.clone(), group, volume });
+        }
+    }
+    Ok(())
 }
 
 /// [`room_in_pool`] with no operations: what is reserved for volumes in the middle of a copy is
@@ -115,6 +164,21 @@ impl<S: store::Store> ControllerService<S> {
         Ok(room_in_pool(local_node.as_ref(), &volumes, &operations, node, pool, now, timeout))
     }
 
+    /// What `volume` may take of its pool on `node`, a node it is to move to: [`free_bytes`] of
+    /// a pool that keeps its volumes the way the volume is kept.
+    ///
+    /// [`free_bytes`]: Self::free_bytes
+    pub(super) async fn room_for(
+        &self,
+        node: &str,
+        volume: &api::LocalPathVolume,
+    ) -> Result<Result<u64, Closed>, Status> {
+        if let Err(closed) = fits(self.store.node(node).await?.as_ref(), volume) {
+            return Ok(Err(closed));
+        }
+        self.free_bytes(node, &volume.spec.pool).await
+    }
+
     /// Makes `requested` the size of the volume, unless the volume is that large already.
     async fn grow(&self, name: &str, requested: u64) -> Result<(), Status> {
         // The size the volume has is read under the lock: what it grows by is taken of the pool.
@@ -205,6 +269,54 @@ mod tests {
         let synced = [complete, testing::reported(sync, api::TransferState::Copied, Some(3))];
         assert_eq!(taken(&moved, &synced, "b"), 11 * GIB);
         assert_eq!(taken(&moved, &synced, "a"), 0);
+    }
+
+    #[test]
+    fn volume_fits_a_pool_that_keeps_its_volumes_the_same_way() {
+        let node = |backend: api::PoolBackend| {
+            let pool = serde_json::json!({
+                "name": "default", "path": "/mnt/default", "state": "Ready", "quota": true,
+                "capacityBytes": GIB, "allocatableBytes": GIB, "availableBytes": GIB,
+            });
+            let pool = api::PoolStatus { backend, ..serde_json::from_value(pool).unwrap() };
+            let mut node = api::LocalPathNode::new("b", Default::default());
+            node.status = Some(api::LocalPathNodeStatus { pools: vec![pool], ..Default::default() });
+            node
+        };
+        let directory = volume("pv-1", "a", "a", GIB);
+        let mut device = directory.clone();
+        device.spec.fs_type = Some("ext4".into());
+        use api::PoolBackend::{Directory, ThinLvm, Unknown};
+        let fits = |backend, volume| fits(Some(&node(backend)), volume).map_err(|closed| closed.to_string());
+        assert_eq!(fits(Directory, &directory), Ok(()));
+        assert_eq!(fits(ThinLvm, &device), Ok(()));
+        let told = "pool default on node b keeps its volumes as thin logical volumes, and the volume is a directory";
+        assert_eq!(fits(ThinLvm, &directory), Err(told.to_string()));
+        let told = "pool default on node b keeps its volumes as directories, and the volume is a thin logical volume";
+        assert_eq!(fits(Directory, &device), Err(told.to_string()));
+        // A pool of a later version of the driver: what it keeps is not known here.
+        assert!(fits(Unknown, &directory).is_err() && fits(Unknown, &device).is_err());
+
+        // The group of another node has a longer name: the entry the volume would leave in the
+        // trash there has a name the kernel does not take for a device.
+        let long = |group: &str| {
+            let mut node = node(ThinLvm);
+            node.status.as_mut().unwrap().pools[0].path = format!("{group}/pool");
+            super::fits(Some(&node), &device).map_err(|closed| closed.to_string())
+        };
+        // trash.pv-1.<ten digits> is 21 characters, and one more for each of its hyphens.
+        assert_eq!(long(&"g".repeat(127 - 1 - 22)), Ok(()));
+        let group = "g".repeat(127 - 22);
+        let told = format!(
+            "pool default on node b is in volume group {group}, where the name of volume pv-1 is too long for the names of its logical volumes"
+        );
+        assert_eq!(long(&group), Err(told));
+
+        // A node that reports no such pool is told of by the count of its room.
+        let mut elsewhere = directory.clone();
+        elsewhere.spec.pool = "other".into();
+        assert_eq!(super::fits(Some(&node(ThinLvm)), &elsewhere), Ok(()));
+        assert_eq!(super::fits(None, &directory), Ok(()));
     }
 
     #[test]

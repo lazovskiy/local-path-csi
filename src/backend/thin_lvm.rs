@@ -2,9 +2,11 @@
 //!
 //! The administrator makes the volume group and the thin pool; the driver makes nothing in the
 //! group but its volumes, and touches no logical volume it did not name. What a logical volume
-//! is, its name says: `vol.<pv>` is a volume, `new.<pv>` one that is being made, and
-//! `trash.<pv>.<expiry>` one that is put away. The passport of a volume is in the tags of its
-//! logical volume. The contract is in `docs/design/thin-lvm.md`.
+//! is, its name says: `vol.<pv>` is a volume, `new.<pv>` one that is being made,
+//! `trash.<pv>.<expiry>` one that is put away, `incoming.<pv>` the copy of one that is moving
+//! here and `snap.<pv>.<time>` a snapshot that a copy on another node is made of. The passport
+//! of a volume is in the tags of its logical volume. The contract is in
+//! `docs/design/thin-lvm.md`.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -17,7 +19,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use super::{Access, Backend, Params, Trashed};
 use crate::tools::{self, LogicalVolume};
-use crate::{api, config, mount, pool, quota};
+use crate::{api, blocks, config, mount, pool, quota};
 
 /// Where the agent mounts a volume for itself: to set the mode of its root when the volume is
 /// made, and to grow its filesystem. Nothing there counts as a use of the volume.
@@ -29,6 +31,8 @@ pub const DEFAULT_FILESYSTEM: &str = "ext4";
 const VOLUME: &str = "vol.";
 const NEW: &str = "new.";
 const TRASH: &str = "trash.";
+const INCOMING: &str = "incoming.";
+const SNAPSHOT: &str = "snap.";
 
 /// The longest name device-mapper gives a device.
 const DEVICE_NAME: usize = 127;
@@ -56,6 +60,14 @@ const TAG_OPTIONS: &str = "options=";
 const TAG_MOVES: &str = "moves=";
 /// On an entry of the trash: the bytes it occupied when it was put away.
 const TAG_USED: &str = "used=";
+
+/// On the copy of a volume that is moving here: the copy is complete.
+const TAG_SEALED: &str = "sealed";
+/// On the copy of a volume that is moving here: the uuid of the snapshot it equals.
+const TAG_BASE: &str = "base=";
+
+/// The tags of a copy. On a volume they are what its arrival left, and go.
+const COPY_TAGS: [&str; 2] = [TAG_SEALED, TAG_BASE];
 
 /// The tags that make up a passport. The size comes last: it is what tells a volume whose
 /// expansion was completed.
@@ -177,9 +189,9 @@ pub fn read_passport(pool: &str, name: &str, volume: &LogicalVolume) -> Option<a
 }
 
 /// What it takes to make the tags `has` the tags `wanted` of a passport: the ones to add and
-/// the ones to remove. Tags that are not of a passport stay.
+/// the ones to remove. Tags that are neither of a passport nor of a copy stay.
 fn tag_changes(has: &[String], wanted: &[String]) -> (Vec<String>, Vec<String>) {
-    let of_passport = |tag: &&String| PASSPORT_TAGS.iter().any(|prefix| tag.starts_with(prefix));
+    let of_passport = |tag: &&String| PASSPORT_TAGS.iter().chain(&COPY_TAGS).any(|prefix| tag.starts_with(prefix));
     let add = wanted.iter().filter(|tag| !has.contains(tag)).cloned().collect();
     let remove = has.iter().filter(of_passport).filter(|tag| !wanted.contains(tag)).cloned().collect();
     (add, remove)
@@ -283,28 +295,33 @@ impl ThinLvm {
     /// The node of the device of an active logical volume, after it is checked to be that
     /// device: the node may have udev, and then the nodes in `/dev` have two makers.
     fn device(&self, volume: &LogicalVolume) -> io::Result<PathBuf> {
-        let numbers = volume
-            .device
-            .ok_or_else(|| io::Error::other(format!("logical volume {} is not active", self.path(&volume.name))))?;
+        self.node(&volume.name, volume.device, &volume.path)
+    }
+
+    /// [`ThinLvm::device`] for the logical volume `name` whose device has `numbers` and the
+    /// node `path`.
+    fn node(&self, name: &str, numbers: Option<(u32, u32)>, path: &Path) -> io::Result<PathBuf> {
+        let numbers =
+            numbers.ok_or_else(|| io::Error::other(format!("logical volume {} is not active", self.path(name))))?;
         let is_the_device = |path: &Path| -> io::Result<bool> {
             let metadata = std::fs::metadata(path)?;
             let found = (rustix::fs::major(metadata.rdev()), rustix::fs::minor(metadata.rdev()));
             Ok(metadata.file_type().is_block_device() && found == numbers)
         };
-        match is_the_device(&volume.path) {
-            Ok(true) => return Ok(volume.path.clone()),
+        match is_the_device(path) {
+            Ok(true) => return Ok(path.to_path_buf()),
             // Nobody has made the node, or it is the node of a device that is gone.
             Ok(false) | Err(_) => self.change("vgmknodes", &[self.group()])?,
         }
-        if is_the_device(&volume.path)? {
-            return Ok(volume.path.clone());
+        if is_the_device(path)? {
+            return Ok(path.to_path_buf());
         }
         Err(io::Error::other(format!(
             "{} is not the device {}:{} of logical volume {}",
-            volume.path.display(),
+            path.display(),
             numbers.0,
             numbers.1,
-            self.path(&volume.name)
+            self.path(name)
         )))
     }
 
@@ -389,14 +406,7 @@ impl ThinLvm {
             }
         }
         let (add, remove) = tag_changes(&current.tags, tags);
-        if add.is_empty() && remove.is_empty() {
-            return Ok(());
-        }
-        let path = self.path(name);
-        let mut args: Vec<&str> = remove.iter().flat_map(|tag| ["--deltag", tag.as_str()]).collect();
-        args.extend(add.iter().flat_map(|tag| ["--addtag", tag.as_str()]));
-        args.push(&path);
-        self.change("lvchange", &args)
+        self.retag(&self.path(name), &add, &remove)
     }
 
     /// Where the device with these numbers is mounted for pods.
@@ -443,11 +453,210 @@ impl ThinLvm {
         Ok(Some(thin_pool))
     }
 
-    fn not_yet(&self, what: &str) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("pool {}: a thin pool cannot {what} a copy of a volume", self.pool.name),
-        )
+    /// The snapshots of `volume` in `report`: `snap.<volume>.<time>`.
+    fn snapshots<'a>(&self, report: &'a tools::Report, volume: &str) -> Vec<&'a LogicalVolume> {
+        let prefix = format!("{SNAPSHOT}{volume}.");
+        let of_volume = |found: &&LogicalVolume| {
+            let time = found.name.strip_prefix(&prefix);
+            found.pool == self.settings.thin_pool
+                && time.is_some_and(|time| !time.is_empty() && time.bytes().all(|b| b.is_ascii_digit()))
+        };
+        report.volumes.iter().filter(of_volume).collect()
+    }
+
+    /// Removes the snapshots of `volume`. The caller holds the volume.
+    fn drop_snapshots(&self, volume: &str) -> io::Result<()> {
+        let report = tools::report(self.group(), true)?;
+        for snapshot in self.snapshots(&report, volume) {
+            // Fails while a stream still reads the snapshot: the next time it does not.
+            self.change("lvremove", &["-f", &self.path(&snapshot.name)])?;
+        }
+        Ok(())
+    }
+
+    /// The snapshot `name`, ready to be read, and what a copy lacks of it: one that equals
+    /// the snapshot with the uuid and the number `base`, or one that has nothing.
+    fn pass(&self, name: &str, base: Option<(String, u64)>) -> io::Result<blocks::Pass> {
+        let snapshot = self.active(name)?;
+        let device = self.device(&snapshot)?;
+        let identities = tools::identities(self.group())?;
+        let unknown = |what: &str| io::Error::other(format!("LVM does not say {what} of {}", self.path(name)));
+        let this = identities.get(name).ok_or_else(|| unknown("anything"))?;
+        let number = this.thin_id.ok_or_else(|| unknown("the number in its thin pool"))?;
+        // The metadata of the pool is a device of its own, which LVM keeps for itself.
+        let metadata_name = format!("{}_tmeta", self.settings.thin_pool);
+        let metadata = identities.get(&metadata_name).ok_or_else(|| {
+            io::Error::other(format!("thin pool {} has no metadata device", self.path(&self.settings.thin_pool)))
+        })?;
+        let metadata = self.node(&metadata_name, metadata.device, &metadata.path)?;
+        // With a thin volume active the pool itself is the device under the one of its name.
+        let pool_device = format!("{}-tpool", device_name(self.group(), &self.settings.thin_pool));
+        let (base_uuid, base_number) = base.unzip();
+        let changes = tools::thin_changes(&pool_device, &metadata, base_number, number, snapshot.size_bytes)?;
+        let described =
+            blocks::Described { token: this.uuid.clone(), base: base_uuid, size_bytes: snapshot.size_bytes };
+        Ok(blocks::Pass { described, device, changes })
+    }
+
+    /// Changes the tags of the logical volume `path`: `remove` go, `add` come.
+    fn retag(&self, path: &str, add: &[String], remove: &[String]) -> io::Result<()> {
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&str> = remove.iter().flat_map(|tag| ["--deltag", tag.as_str()]).collect();
+        args.extend(add.iter().flat_map(|tag| ["--addtag", tag.as_str()]));
+        args.push(path);
+        self.change("lvchange", &args)
+    }
+}
+
+impl blocks::Volumes for ThinLvm {
+    fn snapshot(&self, volume: &str, have: Option<&str>, at_rest: bool) -> io::Result<blocks::Pass> {
+        let _held = hold(self.group(), volume);
+        let name = format!("{VOLUME}{volume}");
+        let report = tools::report(self.group(), true)?;
+        let found = report.volume(&name).filter(|found| found.pool == self.settings.thin_pool);
+        let found = found.ok_or_else(|| not_found(format!("volume {volume} is not in the pool")))?;
+        if at_rest {
+            // Under the hold of the volume: a mount of it waits for the snapshot, or is seen here.
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+            let mounted = found.device.and_then(|device| self.mounts_of(&mountinfo, device).into_iter().next());
+            if let Some(at) = mounted {
+                let what = format!("volume {volume} is still mounted at {}", at.display());
+                return Err(io::Error::new(io::ErrorKind::ResourceBusy, what));
+            }
+        }
+        let identities = tools::identities(self.group())?;
+        let snapshots = self.snapshots(&report, volume);
+        let uuid_of = |snapshot: &LogicalVolume| identities.get(&snapshot.name).map(|identity| identity.uuid.as_str());
+        // The snapshot the copy equals stays until the copy says that it equals the next one.
+        // Any other is of a pass that never ended.
+        let base = have.and_then(|have| {
+            let equal = snapshots.iter().find(|snapshot| uuid_of(snapshot) == Some(have));
+            equal.map(|snapshot| (have, *snapshot))
+        });
+        for stale in snapshots.iter().filter(|snapshot| base.is_none_or(|(_, base)| base.name != snapshot.name)) {
+            self.change("lvremove", &["-f", &self.path(&stale.name)])?;
+        }
+        let time_of = |snapshot: &LogicalVolume| {
+            snapshot.name.rsplit_once('.').and_then(|(_, time)| time.parse::<u64>().ok()).unwrap_or(0)
+        };
+        // Two snapshots of one second have two names.
+        let time = crate::unix_now().max(base.map(|(_, base)| time_of(base) + 1).unwrap_or(0));
+        let made = format!("{SNAPSHOT}{volume}.{time}");
+        let base = match base {
+            Some((have, base)) => {
+                let number = identities.get(&base.name).and_then(|identity| identity.thin_id).ok_or_else(|| {
+                    let what = format!("LVM does not say the number of {} in its thin pool", self.path(&base.name));
+                    io::Error::other(what)
+                })?;
+                Some((have.to_string(), number))
+            }
+            None => None,
+        };
+        // LVM marks a snapshot of a thin volume as one to skip when volumes are activated: the
+        // node does not activate it by itself, and `pass` does.
+        self.change("lvcreate", &["--yes", "-s", "-n", &made, &self.path(&name)])?;
+        let pass = self.pass(&made, base);
+        if pass.is_err() {
+            let _ = self.change("lvremove", &["-f", &self.path(&made)]);
+        }
+        pass
+    }
+
+    fn kept(&self, volume: &str, token: &str) -> io::Result<blocks::Pass> {
+        let _held = hold(self.group(), volume);
+        let report = tools::report(self.group(), true)?;
+        let identities = tools::identities(self.group())?;
+        let is_it = |snapshot: &&&LogicalVolume| identities.get(&snapshot.name).is_some_and(|i| i.uuid == token);
+        let snapshots = self.snapshots(&report, volume);
+        let snapshot = snapshots.iter().find(is_it).ok_or_else(|| {
+            not_found(format!("volume {volume} has no snapshot {token}: the copy is not a copy of what is kept here"))
+        })?;
+        let mut pass = self.pass(&snapshot.name, None)?;
+        pass.described.base = Some(token.to_string());
+        Ok(pass)
+    }
+
+    fn rest(&self, volume: &str) {
+        let _held = hold(self.group(), volume);
+        let Ok(report) = tools::report(self.group(), true) else { return };
+        for snapshot in self.snapshots(&report, volume).into_iter().filter(|snapshot| snapshot.active) {
+            if let Err(error) = self.change("lvchange", &["-an", &self.path(&snapshot.name)]) {
+                tracing::warn!(volume, snapshot = %snapshot.name, %error, "cannot deactivate the snapshot");
+            }
+        }
+    }
+
+    fn snapshotted(&self) -> io::Result<Vec<String>> {
+        let report = tools::report(self.group(), false)?;
+        let volume = |found: &LogicalVolume| {
+            let (volume, time) = found.name.strip_prefix(SNAPSHOT)?.rsplit_once('.')?;
+            let mine = found.pool == self.settings.thin_pool && time.bytes().all(|b| b.is_ascii_digit());
+            (mine && !time.is_empty()).then(|| volume.to_string())
+        };
+        let volumes: BTreeSet<String> = report.volumes.iter().filter_map(volume).collect();
+        Ok(volumes.into_iter().collect())
+    }
+
+    fn forget(&self, volume: &str) -> io::Result<()> {
+        let _held = hold(self.group(), volume);
+        self.drop_snapshots(volume)
+    }
+
+    fn base(&self, volume: &str) -> io::Result<Option<String>> {
+        let found = self.fresh(&format!("{INCOMING}{volume}"))?;
+        Ok(found.and_then(|found| tagged(&found.tags, TAG_BASE).map(str::to_string)))
+    }
+
+    fn open(&self, volume: &str, size_bytes: u64, whole: bool) -> io::Result<PathBuf> {
+        let _held = hold(self.group(), volume);
+        let name = format!("{INCOMING}{volume}");
+        let path = self.path(&name);
+        // LVM takes sizes in sectors.
+        let size = format!("{}b", size_bytes.div_ceil(512) * 512);
+        let mut found = self.fresh(&name)?;
+        if whole && found.is_some() {
+            // What the copy has is of no snapshot the other node knows: it starts empty.
+            self.change("lvremove", &["-f", &path])?;
+            found = None;
+        }
+        match found {
+            None => {
+                let pool = &self.settings.thin_pool;
+                self.change(
+                    "lvcreate",
+                    &["--yes", "--type", "thin", "-V", &size, "--thinpool", pool, "-n", &name, self.group()],
+                )?;
+            }
+            Some(found) => {
+                // From here on the copy is in between two snapshots, and equal to neither.
+                let stale: Vec<String> = found
+                    .tags
+                    .iter()
+                    .filter(|tag| COPY_TAGS.iter().any(|prefix| tag.starts_with(prefix)))
+                    .cloned()
+                    .collect();
+                self.retag(&path, &[], &stale)?;
+                if found.size_bytes < size_bytes {
+                    self.change("lvextend", &["-L", &size, &path])?;
+                }
+            }
+        }
+        let copy = self.active(&name)?;
+        self.device(&copy)
+    }
+
+    fn confirm(&self, volume: &str, token: &str) -> io::Result<()> {
+        let _held = hold(self.group(), volume);
+        self.retag(&self.path(&format!("{INCOMING}{volume}")), &[format!("{TAG_BASE}{token}")], &[])
+    }
+
+    fn copy(&self, volume: &str) -> io::Result<blocks::Copy> {
+        let _held = hold(self.group(), volume);
+        let pass = self.pass(&format!("{INCOMING}{volume}"), None)?;
+        let mapped = blocks::written(&pass.changes);
+        Ok(blocks::Copy { device: pass.device, size_bytes: pass.described.size_bytes, mapped })
     }
 }
 
@@ -536,6 +745,8 @@ impl Backend for ThinLvm {
     fn remove(&self, volume: &str) -> io::Result<()> {
         let _held = hold(self.group(), volume);
         self.drop_unfinished(volume)?;
+        // A snapshot outlives the volume it was made of.
+        self.drop_snapshots(volume)?;
         let name = format!("{VOLUME}{volume}");
         match self.fresh(&name)? {
             // Fails while something has the volume open: the next pass tries again.
@@ -547,6 +758,7 @@ impl Backend for ThinLvm {
     fn trash(&self, volume: &str, expires: u64) -> io::Result<()> {
         let _held = hold(self.group(), volume);
         self.drop_unfinished(volume)?;
+        self.drop_snapshots(volume)?;
         let name = format!("{VOLUME}{volume}");
         let report = tools::report(self.group(), true)?;
         let Some(found) = report.volume(&name).filter(|found| found.pool == self.settings.thin_pool) else {
@@ -658,32 +870,69 @@ impl Backend for ThinLvm {
         mount::protect(target, mount_options(access.options)?.flags, access.read_only)
     }
 
+    fn blocks(&self) -> Option<&dyn blocks::Volumes> {
+        Some(self)
+    }
+
     fn prepare_incoming(&self, _volume: &str, _mode: u32) -> io::Result<PathBuf> {
-        Err(self.not_yet("receive"))
+        let what = format!("pool {}: the copy of a volume of a thin pool is no directory", self.pool.name);
+        Err(io::Error::new(io::ErrorKind::Unsupported, what))
     }
 
-    fn seal_incoming(&self, _volume: &str, _passport: &str) -> io::Result<()> {
-        Err(self.not_yet("receive"))
+    fn seal_incoming(&self, volume: &str, passport: &str) -> io::Result<()> {
+        let passport = api::Passport::parse(passport).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("volume {volume}: its passport is not one"))
+        })?;
+        let _held = hold(self.group(), volume);
+        let name = format!("{INCOMING}{volume}");
+        let found = self.fresh(&name)?.ok_or_else(|| not_found(format!("volume {volume} has no copy in the pool")))?;
+        // The passport, as the volume will have it, and what tells a complete copy. What the
+        // copy equals stays: a copy that has to be gone over again starts from there.
+        let mut tags = passport_tags(&passport);
+        tags.push(TAG_SEALED.to_string());
+        tags.extend(found.tags.iter().filter(|tag| tag.starts_with(TAG_BASE)).cloned());
+        let (add, remove) = tag_changes(&found.tags, &tags);
+        self.retag(&self.path(&name), &add, &remove)
     }
 
-    fn arrived(&self, _volume: &str) -> io::Result<bool> {
-        Ok(false)
+    fn arrived(&self, volume: &str) -> io::Result<bool> {
+        let found = self.recent(&format!("{INCOMING}{volume}"))?;
+        Ok(found.is_some_and(|found| found.tags.iter().any(|tag| tag == TAG_SEALED)))
     }
 
-    fn accept(&self, _volume: &str) -> io::Result<()> {
-        Err(self.not_yet("take over"))
+    fn accept(&self, volume: &str) -> io::Result<()> {
+        let _held = hold(self.group(), volume);
+        let (copy, name) = (format!("{INCOMING}{volume}"), format!("{VOLUME}{volume}"));
+        if self.fresh(&copy)?.is_none() {
+            // An earlier call got that far.
+            return match self.fresh(&name)? {
+                Some(_) => Ok(()),
+                None => Err(not_found(format!("volume {volume} has no copy in the pool"))),
+            };
+        }
+        // The tags of the copy go with the next pass over the volume.
+        self.change("lvrename", &[self.group(), &copy, &name])
     }
 
-    fn discard_incoming(&self, _volume: &str) -> io::Result<()> {
-        Ok(())
+    fn discard_incoming(&self, volume: &str) -> io::Result<()> {
+        let _held = hold(self.group(), volume);
+        let name = format!("{INCOMING}{volume}");
+        match self.fresh(&name)? {
+            Some(_) => self.change("lvremove", &["-f", &self.path(&name)]),
+            None => Ok(()),
+        }
     }
 
     fn incoming(&self) -> io::Result<Vec<String>> {
-        Ok(Vec::new())
+        let report = tools::report(self.group(), false)?;
+        let mine = report.volumes.iter().filter(|volume| volume.pool == self.settings.thin_pool);
+        Ok(mine.filter_map(|volume| volume.name.strip_prefix(INCOMING)).map(str::to_string).collect())
     }
 
-    fn received_bytes(&self, _volume: &str) -> io::Result<Option<u64>> {
-        Ok(None)
+    fn received_bytes(&self, volume: &str) -> io::Result<Option<u64>> {
+        let report = tools::report(self.group(), false)?;
+        let found = report.volume(&format!("{INCOMING}{volume}"));
+        Ok(found.filter(|found| found.pool == self.settings.thin_pool).and_then(|found| report.mapped_bytes(found)))
     }
 }
 

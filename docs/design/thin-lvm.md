@@ -82,7 +82,7 @@ Every volume is a thin logical volume of the pool. The name says what it is:
 | `new.<pv>` | A volume that is being created: it has no complete filesystem yet. |
 | `incoming.<pv>` | The copy of a volume that is moving to this node. Never mounted. |
 | `trash.<pv>.<expiry>` | A deleted volume, or the copy a volume left behind when it moved. Kept until `<expiry>`, in Unix seconds. Not active. |
-| `snap.<pv>.<time>` | A snapshot of the volume that a copy to another node reads. |
+| `snap.<pv>.<time>` | A snapshot of the volume that a copy to another node reads. Activated for a pass, and deactivated when the pass ends. |
 
 A logical volume of another name is not the driver's and is left alone. What it occupies in the
 thin pool is not known to the controller, so the pool should be the driver's alone.
@@ -280,33 +280,87 @@ out of `/dev`, where the container runtime would make its file on the node.
 
 A volume of a thin pool travels only as a stream of blocks, and only to a thin pool. The
 operations, their chains, the fence and the handover are those of the
-[migration design](migration.md); what differs is what a pass is. The receiving node picks the
-way before it connects, by the backends of the pools in both `LocalPathNode` objects.
+[migration design](migration.md); what differs is what a pass is.
 
-- **Every pass reads a snapshot**, the last one too. The source makes `snap.<pv>.<time>`, and sends
-  the blocks that differ between the snapshot the receiver confirmed and the new one. The first
-  pass sends every block the snapshot has mapped.
-- **What differs** is read from the metadata of the thin pool: reserve a metadata snapshot, run
-  `thin_delta` on it, release it. A metadata snapshot a dead agent left is released at start.
-- **The token** of a copy is the uuid of the snapshot the copy equals. The receiver keeps it in
-  the tag `base` of `incoming.<pv>` and reports it in the status of the operation. The source
-  keeps the confirmed snapshot until the next one is confirmed, and removes the snapshots of a
-  volume when its chain is closed and when the volume goes to the trash.
-- **The receiver** writes with `O_DIRECT`, syncs, reads the ranges of the pass back and compares
-  their hash with the sender's, then replaces the tag. A range the source has not mapped is
-  discarded on the copy, its unaligned edges written with zeros.
-- **A `Copy`** makes two passes while the pods run, and then both nodes hash every mapped block
-  of the last snapshot and compare (`verifiedAt`). That catches a block `thin_delta` did not
-  name, which reading back cannot.
-- **A `Sync`** makes its pass when nothing on the source has the volume mounted, seals the copy
-  (the tag `sealed` and the passport) and reports `Copied`. With `incoming.<pv>` and its `base`
-  it sends the difference; without them, the whole volume.
+A node whose pool of that name keeps directories is no target for the volume, and a thin pool is
+none for a volume that is a directory. Neither is a thin pool in a volume group whose name is too
+long for the [names](#volumes-on-disk) the volume gets there. The controller goes by the backend
+and the place the agent reports for the pool: when a pod is attached on another node, when a
+migration is admitted, and when a volume that is let go is offered to other nodes. The receiver asks for blocks when its pool
+keeps logical volumes, and a source whose pool keeps the volume another way refuses.
+
+### A pass
+
+1. The receiver asks the source for the volume and names the snapshot its copy equals, when it
+   has a copy: the uuid in the tag `base` of `incoming.<pv>`.
+2. The source keeps that snapshot and removes every other snapshot of the volume: those are of
+   passes that never ended. It makes `snap.<pv>.<time>`, a thin snapshot of the volume.
+3. The source reads what differs from the metadata of the thin pool: it reserves a metadata
+   snapshot (`reserve_metadata_snap`), runs `thin_delta` on the two snapshots of the volume, and
+   releases it. Without a snapshot the copy equals it runs `thin_dump` on the new one instead:
+   everything the snapshot has mapped is to be written. A thin pool has one metadata snapshot at
+   a time, so the passes of a node take turns for this step. A metadata snapshot that is still
+   reserved when the turn comes - an agent died in the middle - is released first.
+4. The source answers with the uuid of the new snapshot, the snapshot the difference starts
+   from, and the size of the volume. Then it sends the stream.
+5. The receiver removes the tag `base` and extends `incoming.<pv>` to the size of the volume.
+   When the source starts from nothing, the receiver removes the copy and creates it empty.
+6. The receiver applies the stream. When the stream has ended and is checked, it sets
+   `base=<uuid of the new snapshot>`.
+7. The source deactivates the snapshot. It keeps it for the next pass.
+
+A pass that was cut short leaves a copy without `base`, and the next pass sends the whole
+volume. Going on from the last snapshot would not do: a block that the pass wrote, and that the
+volume lets go before the next snapshot, is named by no later difference.
+
+A difference of more than about a million ranges is cut there, and the rest of the volume is
+sent as one range.
+
+### The stream
+
+The stream is a row of records. Each has a kind, an offset and a length:
+
+| Record | What the receiver does |
+|---|---|
+| `WRITE`, with up to 1 MiB of data | Writes the data at the offset. |
+| `DISCARD` | Lets the range go (`BLKDISCARD`), reads it back, and writes zeros where it does not read as zeros. |
+| `CHECK`, with a SHA-256, every 64 MiB | Syncs the device, reads back what was written since the last check, and compares the hash. |
+| `SAME` | In a comparison: reads the range of the copy into the hash, see below. |
+| `END`, with a SHA-256 | The last check. A stream without it was cut short. |
+
+Both sides open their device with `O_DIRECT`. A thin pool lets go only the whole chunks of a
+discard, and two pools need not have chunks of one size: hence the zeros. The stream is
+compressed and paced as a copy of files is (`transfer.compression`,
+`transfer.bandwidthLimitKiB`).
+
+### Copy and Sync
+
+- **A `Copy`** makes two passes while the pods run. Then it asks the source for a comparison
+  with the snapshot the copy equals. The source sends the hash of everything that snapshot has
+  mapped, 64 MiB at a time, and no data. The receiver hashes the same ranges of the copy, and
+  checks that whatever else the copy has mapped reads as zeros. The operation reports the uuid
+  of the snapshot (`token`) and the time (`verifiedAt`). That catches a block `thin_delta` did
+  not name, which reading back cannot. A copy that differs is removed, and the next attempt
+  starts from nothing.
+- **A `Sync`** makes one pass, of a snapshot made while nothing on the source has the volume
+  mounted. The source looks for mounts under the lock that `NodePublishVolume` holds from the
+  moment it reads the volume until the mount is made. With `incoming.<pv>` and its `base` the
+  pass sends the difference; without them, the whole volume. Then the receiver seals the copy
+  (the tag `sealed` and the passport) and reports `Copied` with the `token`.
 - **The handover** renames `incoming.<pv>` to `vol.<pv>`.
 
 `verify: Checksum` asks nothing more of this backend: the difference comes from the metadata of
 the pool, not from the times of files.
 
-A snapshot freezes the filesystem of a running pod for a moment, twice in a migration. The copy
+### Snapshots on the source
+
+A snapshot is of use while a copy is made of it: while a `Sync` that takes the volume from this
+node is not done, or while a `Copy` from this node is neither called off nor closed, and its copy
+is kept or the volume is sent to its node. The agent asks the API server for the operations of
+every volume that has snapshots, on every pass over its pool, and removes the snapshots that are
+of no use any more. They also go when the volume is removed or moved to the trash.
+
+A snapshot freezes the filesystem of a running pod for a moment: twice in a `Copy`. The copy
 a volume left in the trash is not the start of the next copy: a volume that returns is copied
 whole.
 
@@ -330,11 +384,13 @@ The metrics have both figures, and the alerts go by them.
 - `tests/thin_lvm.rs`, ignored by `cargo test`, and `e2e/thin-lvm.sh`, which runs it in a
   privileged container on a loop device, as `e2e/xfs-quota.sh` does: the lifecycle, expansion
   mounted and not, the trash, a creation interrupted at every step, `Block`, the stream whole and
-  as a difference, a receiver that dies in the middle of a pass, a block changed behind the
-  stream.
-- `e2e/kind-thin-lvm.sh`: a cluster of its own with a thin pool on a loop device, LVM run from
-  the image of the driver. The nodes of kind share the kernel of the host, and a device-mapper
-  name is unique in a kernel, so the group is named after the node: `volumeGroup: vg-{node}`.
+  as a difference between two pools with chunks of two sizes, a pass that is cut short, a block
+  changed behind the stream.
+- `tests/block_stream.rs`: the stream between two agents over TLS, with files for devices.
+- `e2e/kind-thin-lvm.sh`: a cluster of its own with two storage nodes, each with a thin pool on
+  a loop device, LVM run from the image of the driver. The nodes of kind share the kernel of the
+  host, and a device-mapper name is unique in a kernel, so the group is named after the node:
+  `volumeGroup: vg-{node}`.
 - The machine that runs either needs `dm_thin_pool`; both scripts load it when it is missing.
 
 ## Assumptions checked
@@ -397,25 +453,46 @@ udev in the container and the `--config` above:
     runs systemd-udevd (LVM 2.03.31 in the container, kernel 7.0): every test passes, and
     nothing of the group is left in `/dev/mapper` afterwards.
 
+22. **What differs between two snapshots.** `thin_delta --metadata-snap` (thin-provisioning-tools
+    1.3.2) names ranges of blocks as `same`, `different`, `left_only` and `right_only`, in blocks
+    of `data_block_size` sectors of the pool. `thin_dump --metadata-snap --dev-id` names what one
+    volume has mapped as `single_mapping` and `range_mapping`. The number of a volume in its
+    pool and its uuid come from `lvs -o thin_id,lv_uuid`.
+23. **A metadata snapshot.** A second `reserve_metadata_snap` fails while one is reserved, and
+    `release_metadata_snap` fails when none is.
+24. **A discard of a part of a chunk is ignored** by a thin volume; whole chunks are unmapped.
+    `BLKZEROOUT` leaves the chunks mapped.
+25. **What a thin volume has not mapped** reads as zeros, at about 14 GB a second with
+    `O_DIRECT`.
+26. **A snapshot of a mounted XFS under write** took 80 ms.
+27. **A snapshot outlives its volume**, and keeps its size when the volume is extended.
+28. **Snapshots and activation.** LVM 2.03.31 refuses `--setautoactivation` for a snapshot;
+    2.03.35 takes it. Either marks a thin snapshot to be skipped at activation, and activates it
+    with `-K`.
+29. **Two pools with chunks of 64 KiB and of 256 KiB**: a volume with files written, removed and
+    written again went from one to the other in three passes, and the comparison after the
+    second found the copy equal (`tests/thin_lvm.rs`).
+30. **Two kubelets** (kind, two workers, a group for each): a `Floating` volume on ext4 follows
+    its pod to the other node and back, and a migration takes a `Pinned` volume on XFS there
+    under a pod that writes.
+
 Not tried yet:
 
 - a node that sees the device of the group by several paths (multipath);
-- a pool that fills while a copy is received.
+- a pool that fills while a copy is received;
+- two nodes with kernels of two versions.
 
 ## What is implemented
 
-The pool, the lifecycle of a volume with a filesystem, and giving it to pods
-(`src/backend/thin_lvm.rs`, `src/tools.rs`). The rest of this document is not built:
+The pool, the lifecycle of a volume with a filesystem, giving it to pods, and copies between two
+thin pools (`src/backend/thin_lvm.rs`, `src/tools.rs`, `src/blocks.rs`). The rest of this
+document is not built:
 
 - **`volumeMode: Block`.** `CreateVolume` refuses it for a thin pool as for a directory pool.
-- **Copies between two thin pools.** The backend makes no `incoming.<pv>` and no `snap.<pv>.<time>`.
-  Nothing sends a volume of a thin pool to another node: `CreateVolume` refuses
-  `mobility: Floating` in a thin pool, and a `LocalVolumeMigration` of a volume of a thin pool
-  is refused at admission.
+- **The trial mount of a copy.** Nothing mounts a copy on the node that receives it before the
+  handover: a filesystem that the kernel of that node refuses is found by the pod.
 - **Room of a thin pool.** The agent empties the trash by what the data of the thin pool has
-  left, as it does for a directory pool with quota. It does not look at the metadata of the
-  pool and does not report `allocatableBytes: 0` for a pool that fills. There are no metrics of
-  the fill of the metadata and no alerts for a thin pool.
-- **Tests.** `tests/thin_lvm.rs` covers the pool, the lifecycle on ext4 and on XFS, a creation
-  that was interrupted, what a volume frees, a mount that cannot be made as asked, and logical
-  volumes that are not the driver's.
+  left, as it does for a directory pool with quota. It does not remove the snapshots of copies
+  for room, does not look at the metadata of the pool, and does not report `allocatableBytes: 0`
+  for a pool that fills. There are no metrics of the fill of the metadata and no alerts for a
+  thin pool.

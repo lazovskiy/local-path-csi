@@ -62,7 +62,7 @@ projectIdBase: 1000000
 #   Of a pool that is a thin pool of LVM only:
 #     fsType: ext4                # filesystem of the volumes: ext4 or xfs
 #     mountOptions: [noatime]     # mount options of the volumes; discard is always among them
-#   mobility: Floating and inodesPerGiB are not for such a pool; dirMode is of the root of the filesystem.
+#   inodesPerGiB is not for such a pool; dirMode is of the root of the filesystem.
 storageClasses:
   - name: local-path-pinned
     pool: default

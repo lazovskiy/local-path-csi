@@ -451,17 +451,11 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             if volume.data_node() == target {
                 continue;
             }
-            if volume.spec.is_device() {
-                return refuse(&format!(
-                    "is a thin logical volume of pool {}: such a volume does not move between nodes",
-                    volume.spec.pool
-                ));
-            }
             let source = volume.data_node().to_string();
             if let Some(why) = self.unable(&source).await? {
                 return Ok(Err(why));
             }
-            match self.free_bytes(target, &volume.spec.pool).await? {
+            match self.room_for(target, &volume).await? {
                 Err(closed) => return Ok(Err(closed.to_string())),
                 Ok(free) => {
                     let pool = volume.spec.pool.as_str();
@@ -1466,19 +1460,58 @@ mod tests {
         assert!(store.pod("default", "app-1").is_some(), "the pod waiting for the volume is not evicted");
     }
 
-    #[tokio::test]
-    async fn volume_that_is_a_thin_logical_volume_is_refused() {
-        // Nothing carries a logical volume to another node.
-        let (service, store) = cluster(&["data"]).await;
+    /// Makes pool default of these nodes a thin pool, and the volume of claim data a thin
+    /// logical volume with ext4 in it.
+    fn thin(store: &memory::MemoryStore, nodes: &[&str]) {
+        for node in nodes {
+            let mut reported = store.nodes.lock().unwrap();
+            let pool = &mut reported.get_mut(*node).unwrap().status.as_mut().unwrap().pools[0];
+            (pool.backend, pool.fs_type) = (api::PoolBackend::ThinLvm, None);
+        }
         store.change("pv-data", |volume| volume.spec.fs_type = Some("ext4".into()));
+    }
+
+    #[tokio::test]
+    async fn thin_logical_volume_moves_between_two_thin_pools() {
+        let (service, store) = cluster(&["data"]).await;
+        thin(&store, &["a", "b"]);
+        store.add_migration(migration(&["data"], None));
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::Finishing).await;
+        assert!(operation_named(&store, "pv-data-copy-uid-of-m").is_some(), "after a warm copy");
+        assert_eq!(store.get("pv-data").unwrap().data_node(), "b");
+        store.report_ready("pv-data", "b");
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::Succeeded).await;
+    }
+
+    #[tokio::test]
+    async fn volume_is_refused_a_target_whose_pool_is_of_another_kind() {
+        // A logical volume to a pool of directories.
+        let (service, store) = cluster(&["data"]).await;
+        thin(&store, &["a"]);
         store.add_migration(migration(&["data"], None));
         service.migrate_once(NOW).await;
-        let status = status(&store);
-        assert_eq!(status.phase, Some(api::MigrationPhase::Failed), "{status:?}");
-        let message = status.message.unwrap_or_default();
-        assert!(message.contains("thin logical volume"), "{message}");
+        let status_now = status(&store);
+        assert_eq!(status_now.phase, Some(api::MigrationPhase::Failed), "{status_now:?}");
+        let message = status_now.message.unwrap_or_default();
+        let expected =
+            "pool default on node b keeps its volumes as directories, and the volume is a thin logical volume";
+        assert!(message.contains(expected), "{message}");
         assert!(store.operations.lock().unwrap().is_empty());
         assert_eq!(store.get("pv-data").unwrap().spec.node, "a");
+
+        // A directory to a thin pool.
+        let (service, store) = cluster(&["data"]).await;
+        store.nodes.lock().unwrap().get_mut("b").unwrap().status.as_mut().unwrap().pools[0].backend =
+            api::PoolBackend::ThinLvm;
+        store.add_migration(migration(&["data"], None));
+        service.migrate_once(NOW).await;
+        let status_now = status(&store);
+        assert_eq!(status_now.phase, Some(api::MigrationPhase::Failed), "{status_now:?}");
+        let message = status_now.message.unwrap_or_default();
+        let expected =
+            "pool default on node b keeps its volumes as thin logical volumes, and the volume is a directory";
+        assert!(message.contains(expected), "{message}");
+        assert!(store.operations.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -23,7 +23,7 @@ mod publish;
 mod relocation;
 mod request;
 
-pub use self::capacity::{Closed, allocated_in_pool, copied_to, free_in_pool, room_in_pool, taken_in_pool};
+pub use self::capacity::{Closed, allocated_in_pool, copied_to, fits, free_in_pool, room_in_pool, taken_in_pool};
 pub use self::migration::DEFAULT_CUTOVER_TIMEOUT;
 pub use self::placement::{Cause, Change, Picture, Wanted, changes, follows_label, node_affinity, wanted};
 // The in-memory store plays the agents, and asks for copies as the controller does.
@@ -531,6 +531,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn volume_of_a_thin_pool_may_follow_its_pods() {
+        let (service, store) = service_with_a_thin_pool();
+        store.add_thin_pool("b", "thin", "vg/pool", 100 * GIB);
+        service
+            .create_volume(Request::new(create_thin("pv-1", mounted(&[]), &[("mobility", "Floating")])))
+            .await
+            .unwrap();
+        let spec = store.get("pv-1").unwrap().spec;
+        assert_eq!(spec.mobility, api::Mobility::Floating);
+        assert!(spec.is_device());
+
+        service.controller_publish_volume(publish("pv-1", "a")).await.unwrap();
+        service.controller_unpublish_volume(unpublish("pv-1", "a")).await.unwrap();
+        service.controller_publish_volume(publish("pv-1", "b")).await.unwrap();
+        let volume = store.get("pv-1").unwrap();
+        assert_eq!((volume.spec.node.as_str(), volume.data_node()), ("b", "b"));
+    }
+
+    #[tokio::test]
+    async fn volume_does_not_move_to_a_pool_of_another_kind() {
+        // Pool thin is a thin pool on node a, and a directory on node b.
+        let (service, store) = service_with_a_thin_pool();
+        store.add_pool("b", "thin", 100 * GIB);
+        service
+            .create_volume(Request::new(create_thin("pv-1", mounted(&[]), &[("mobility", "Floating")])))
+            .await
+            .unwrap();
+        let error = service.controller_publish_volume(publish("pv-1", "b")).await.unwrap_err();
+        assert_eq!(error.code(), Code::ResourceExhausted, "{}", error.message());
+        let expected = "pool thin on node b keeps its volumes as directories, and the volume is a thin logical volume";
+        assert!(error.message().contains(expected), "{}", error.message());
+        let volume = store.get("pv-1").unwrap();
+        assert_eq!((volume.spec.node.as_str(), volume.data_node()), ("a", "a"), "the volume is sent nowhere");
+        assert!(store.operations.lock().unwrap().is_empty(), "and nothing is asked of an agent");
+
+        // The other way round: a directory does not become a logical volume.
+        let (other, store) = self::service();
+        store.add_thin_pool("c", "default", "vg/pool", 100 * GIB);
+        other.create_volume(create("pv-2", "a", GIB, &[("mobility", "Floating")])).await.unwrap();
+        let error = other.controller_publish_volume(publish("pv-2", "c")).await.unwrap_err();
+        let expected =
+            "pool default on node c keeps its volumes as thin logical volumes, and the volume is a directory";
+        assert!(error.message().contains(expected), "{}", error.message());
+        assert_eq!(store.get("pv-2").unwrap().spec.node, "a");
+    }
+
+    #[tokio::test]
     async fn what_a_thin_pool_cannot_give_is_refused_with_a_reason() {
         let (service, store) = service_with_a_thin_pool();
         let long_option = format!("context={}", "x".repeat(1024));
@@ -544,7 +591,6 @@ mod tests {
             (create_thin("pv-1", filesystem("btrfs", &[]), &[]), "btrfs"),
             // A filesystem of its own has inodes of its own.
             (create_thin("pv-1", mounted(&[]), &[("inodesPerGiB", "1000")]), "inodesPerGiB"),
-            (create_thin("pv-1", mounted(&[]), &[("mobility", "Floating")]), "mobility"),
             (create_thin("pv-1", block(), &[]), "Block"),
             // The name of the device of the entry in the trash would be longer than the kernel takes.
             (create_thin(&long_name, mounted(&[]), &[]), "volume group vg"),

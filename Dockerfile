@@ -104,7 +104,8 @@ RUN set -eux; \
 
 # ---- the programs of the target architecture, with musl and the libraries they link ----
 # rsync copies volumes between the nodes. The rest is for the pools that are thin pools of LVM:
-# lvm and dmsetup, thin_check that LVM runs before it activates a thin pool, mkfs.ext4, mkfs.xfs.
+# lvm and dmsetup, thin_check that LVM runs before it activates a thin pool, thin_delta and
+# thin_dump that tell what a copy of a volume lacks, mkfs.ext4, mkfs.xfs.
 # Of xfsprogs-extra only the configurations of mkfs.xfs for older kernels are taken: the package
 # depends on Python, and the one program of it that would be of use, xfs_growfs, is not needed -
 # a filesystem is grown through the kernel.
@@ -122,7 +123,8 @@ RUN set -eux; \
       rsync lvm2 device-mapper thin-provisioning-tools e2fsprogs xfsprogs; \
     apk fetch --no-cache --arch "$arch" --keys-dir "/usr/share/apk/keys/$arch" --output /tmp xfsprogs-extra; \
     tar -xzf /tmp/xfsprogs-extra-*.apk -C /rootfs usr/share/xfsprogs/mkfs; \
-    for program in usr/bin/rsync sbin/lvm sbin/dmsetup usr/sbin/thin_check sbin/mkfs.ext4 sbin/mkfs.xfs; do \
+    for program in usr/bin/rsync sbin/lvm sbin/dmsetup usr/sbin/thin_check usr/sbin/thin_delta usr/sbin/thin_dump \
+        sbin/mkfs.ext4 sbin/mkfs.xfs; do \
       test -x "/rootfs/$program"; \
     done; \
     ls /rootfs/usr/share/xfsprogs/mkfs/lts_*.conf >/dev/null
@@ -132,6 +134,6 @@ FROM scratch
 COPY --from=programs /rootfs /
 COPY --from=build /local-path-csi /usr/bin/
 # The agent finds the programs by their names.
-ENV PATH=/usr/bin:/sbin
+ENV PATH=/usr/bin:/sbin:/usr/sbin
 USER 65532:65532
 ENTRYPOINT ["/usr/bin/local-path-csi"]

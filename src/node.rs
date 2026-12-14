@@ -240,6 +240,9 @@ impl node_server::Node for NodeService {
             controller::check_access_type(capability)?;
         }
         let context = request.volume_context.get(controller::CONTEXT_POOL).cloned().unwrap_or_default();
+        // From before the volume is read until it is mounted: the node that is sent the volume
+        // reads its last copy under the same lock, and so either sees this mount or is seen here.
+        let _giving_out_waits = crate::locks::volume(&request.volume_id).await;
         let pool = match &self.records {
             None => context,
             Some(records) => {

@@ -14,7 +14,7 @@ use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kube::ResourceExt;
-use kube::api::{Api, Patch, PatchParams, PostParams};
+use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
 use kube::runtime::{WatchStreamExt, reflector, watcher};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -113,6 +113,32 @@ pub fn kept_copy(
             && operation.copies(volume)
             && operation.retained(unix_now)
             && !operation.cancelled(all())
+    })
+}
+
+/// Whether a copy of `volume` on another node is still made of what this node, `node`, has of
+/// it: `operations`, the ones of the volume, have a `Sync` that takes the volume from here and
+/// is not done, or a `Copy` from here whose chain is neither closed nor called off, and whose
+/// copy is kept or about to be completed by the `Sync` the volume is sent away for. The
+/// snapshots a pool keeps for such copies are of use for that long.
+pub fn copied_from(
+    volume: Option<&api::LocalPathVolume>,
+    node: &str,
+    operations: &[api::LocalCSIAgentOperation],
+    unix_now: u64,
+) -> bool {
+    let Some(volume) = volume.filter(|volume| volume.data_node() == node) else { return false };
+    let name = volume.metadata.name.as_deref();
+    operations.iter().any(|operation| match operation.spec.kind {
+        api::OperationType::Sync => operation.syncs(volume) && operation.state() != Some(api::TransferState::Copied),
+        api::OperationType::Copy => {
+            Some(operation.spec.volume.as_str()) == name
+                && operation.source_node() == Some(node)
+                && !operation.cancelled(operations)
+                && operation.chain_open(operations)
+                && (operation.retained(unix_now) || volume.destination() == Some(operation.spec.node.as_str()))
+        }
+        api::OperationType::Cancel | api::OperationType::Unknown => false,
     })
 }
 
@@ -645,6 +671,10 @@ impl Agent {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot remove the copies nobody waits for");
                 }
+                if let Err(e) = self.forget_snapshots(backend).await {
+                    metrics::count(&self.counters.reconcile_errors);
+                    tracing::warn!(pool = %pool.name, error = %e, "cannot remove the snapshots no copy is made of");
+                }
                 // Room for the volumes that live here, for the ones on their way here, and for the
                 // copies kept here.
                 let mine = all.iter().filter(|v| v.spec.pool == pool.name);
@@ -964,6 +994,44 @@ impl Agent {
         Ok(())
     }
 
+    /// Removes the snapshots of the volumes of a pool that keeps its volumes as block devices,
+    /// once no copy on another node is made of them: see [`copied_from`]. A snapshot holds on to
+    /// every block the volume has changed since.
+    async fn forget_snapshots(&self, backend: &Arc<dyn backend::Backend>) -> Result<(), Error> {
+        if backend.blocks().is_none() {
+            return Ok(());
+        }
+        let snapshotted = |b: &dyn backend::Backend| b.blocks().map(|volumes| volumes.snapshotted()).transpose();
+        let operations: Api<api::LocalCSIAgentOperation> = Api::all(self.client.clone());
+        for name in on_disk(backend, snapshotted).await?.unwrap_or_default() {
+            // The operations of other nodes are not what this agent follows, and the volume may
+            // have changed a moment ago: both are asked of the API server. Only a volume that
+            // has snapshots gets here.
+            let of_volume = ListParams::default().labels(&format!("{}={name}", crate::volume_label()));
+            let asked = operations.list(&of_volume).await?.items;
+            let volume = self.volumes.get_opt(&name).await?;
+            if copied_from(volume.as_ref(), &self.node, &asked, crate::unix_now()) {
+                continue;
+            }
+            let forget = |b: &dyn backend::Backend, name: &str| match b.blocks() {
+                Some(volumes) => volumes.forget(name),
+                None => Ok(()),
+            };
+            let pool = &backend.pool().name;
+            // A snapshot that a stream has not closed yet is not removed: the next pass tries
+            // again, and the snapshots of the other volumes do not wait for it.
+            match on_disk(backend, with(&name, forget)).await {
+                Ok(()) => {
+                    tracing::info!(volume = %name, %pool, "no copy is made of the snapshots of the volume any more: they are removed")
+                }
+                Err(error) => {
+                    tracing::warn!(volume = %name, %pool, %error, "cannot remove the snapshots of the volume")
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Removes what has expired in the trash of the pool, and more when the volumes need the room.
     async fn empty_trash(
         &self,
@@ -1021,6 +1089,64 @@ mod tests {
         let mut volume = api::LocalPathVolume::new("pv-1", spec);
         volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), phase, ..Default::default() });
         volume
+    }
+
+    #[test]
+    fn snapshots_of_a_volume_are_of_use_while_a_copy_is_made_of_them() {
+        use api::OperationType::{Cancel, Copy, Sync};
+        use api::TransferState::{Completed, Copied, Copying};
+        use api::testing::{operation, reported};
+        // The volume on node a, where this agent runs; `sent` is the same sent to node b.
+        let mut here = volume(Some(api::Phase::Ready));
+        here.metadata.generation = Some(1);
+        let mut sent = here.clone();
+        (sent.spec.node, sent.metadata.generation) = ("b".into(), Some(2));
+        let copied = |volume: &api::LocalPathVolume, operations: &[api::LocalCSIAgentOperation], now: u64| {
+            copied_from(Some(volume), "a", operations, now)
+        };
+        assert!(!copied(&here, &[], 0), "nobody copies the volume");
+
+        // A migration copies it to node b while its pod runs.
+        let copy = operation("copy", Copy, "b", "m-1", "pv-1", 1, "a");
+        assert!(copied(&here, std::slice::from_ref(&copy), 0));
+        assert!(copied(&here, &[reported(copy.clone(), Copying, None)], 0));
+        assert!(!copied_from(None, "a", std::slice::from_ref(&copy), 0), "the volume is gone");
+        // The copy is complete, and kept for the 600 seconds its operation names.
+        let complete = reported(copy.clone(), Copied, Some(100));
+        assert!(copied(&here, std::slice::from_ref(&complete), 699));
+        assert!(!copied(&here, std::slice::from_ref(&complete), 700), "the node that has the copy removes it");
+        // Longer when the volume was sent there meanwhile: the last pass starts from the copy.
+        assert!(copied(&sent, std::slice::from_ref(&complete), 700));
+        let sync = operation("sync", Sync, "b", "m-1", "pv-1", 2, "a");
+        assert!(copied(&sent, &[complete.clone(), sync.clone()], 700));
+        // The last pass is done: the chain is closed, whether the volume is handed over or not.
+        let chain = [complete.clone(), reported(sync, Copied, Some(800))];
+        assert!(!copied(&sent, &chain, 800));
+        let mut moved = sent.clone();
+        moved.status.as_mut().unwrap().node = Some("b".into());
+        assert!(!copied(&moved, &chain, 800));
+
+        // The migration is called off, done or not.
+        let cancel = operation("cancel", Cancel, "b", "m-1", "pv-1", 1, "");
+        assert!(!copied(&here, &[copy.clone(), cancel.clone()], 0));
+        assert!(!copied(&here, &[copy.clone(), reported(cancel, Completed, Some(1))], 0));
+        // The `Cancel` of another client leaves the copy alone.
+        let other = operation("cancel", Cancel, "b", "m-2", "pv-1", 1, "");
+        assert!(copied(&here, &[copy.clone(), other], 0));
+        // A copy that another node gives out is made of the snapshots there.
+        let elsewhere = operation("copy", Copy, "b", "m-1", "pv-1", 1, "c");
+        assert!(!copied(&here, &[elsewhere], 0));
+        let unrelated = operation("copy", Copy, "b", "m-1", "pv-2", 1, "a");
+        assert!(!copied(&here, &[unrelated], 0));
+
+        // A volume that follows its pod: one `Sync`, of the volume as it is now.
+        let sync = operation("sync", Sync, "b", "pv-1", "pv-1", 2, "a");
+        assert!(copied(&sent, std::slice::from_ref(&sync), 0));
+        assert!(copied(&sent, &[reported(sync.clone(), Copying, None)], 0));
+        assert!(!copied(&sent, &[reported(sync.clone(), Copied, Some(1))], 1));
+        assert!(!copied(&here, std::slice::from_ref(&sync), 0), "the volume was called back");
+        let earlier = operation("sync", Sync, "b", "pv-1", "pv-1", 1, "a");
+        assert!(!copied(&sent, &[earlier], 0), "the volume has changed since");
     }
 
     fn deleted(mut volume: api::LocalPathVolume) -> api::LocalPathVolume {
