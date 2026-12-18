@@ -14,7 +14,8 @@ With `reclaimPolicy: Delete`, deleting the claim removes the data:
 The trash does not count as used capacity. If the filesystem has less free space than the volumes
 may still write, trash entries are removed early, starting with the ones that expire first. A
 pool without quota cannot know how much its volumes have written, so there the trash is kept
-until it expires.
+until it expires. In a thin pool of LVM the trash also goes when the pool itself runs short: see
+[A pool that fills](thin-lvm.md#a-pool-that-fills).
 
 Before an agent removes a volume or moves it to the trash, it reads the volume from the API server
 again. So a volume that was released while the node was out of the cluster is not removed because

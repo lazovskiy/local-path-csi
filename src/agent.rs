@@ -99,6 +99,26 @@ pub fn room_owed<'a>(pool: &config::Pool, volumes: impl IntoIterator<Item = &'a 
     if pool.quota { unclaimed_bytes(volumes) } else { 0 }
 }
 
+/// Bytes the trash of a pool has to leave free: `owed`, what its volumes may still write, and
+/// for a pool that says how full it is (see [`backend::Fill`]) what keeps it from being short of
+/// data. With the metadata short the whole trash goes: nothing says what an entry holds of it.
+pub fn room_kept(fill: Option<&backend::Fill>, capacity_bytes: u64, owed: u64) -> u64 {
+    let Some(fill) = fill else { return owed };
+    if fill.short() == Some(backend::Lack::Metadata) {
+        return u64::MAX;
+    }
+    let reserve = (100.0 - backend::Fill::SHORT_OF_DATA) / 100.0;
+    owed.max((capacity_bytes as f64 * reserve).ceil() as u64)
+}
+
+/// Whether the snapshots of a volume stay in its pool: while a copy is made of them (see
+/// [`copied_from`]), unless the pool is full and the volume in use. A snapshot of such a volume
+/// takes a block of the pool for every block the volume writes over; one of a volume that
+/// nothing has mounted takes no more than it has.
+pub fn snapshots_stay(copied: bool, pool_is_full: bool, in_use: bool) -> bool {
+    copied && !(pool_is_full && in_use)
+}
+
 /// Whether a `Copy` keeps a copy of `volume` on `node`: one of the volume as it is now, not
 /// called off, and either not complete or completed less than its `retainForSeconds` ago.
 pub fn kept_copy(
@@ -314,6 +334,11 @@ pub fn pool_event(pool: &api::PoolStatus) -> events::Notice {
     let (name, path) = (&pool.name, &pool.path);
     let not_ready = |note: String| events::Notice::warning("PoolNotReady", note);
     match pool.state {
+        // Ready, and nothing may be allocated in it: it holds its volumes and takes no more.
+        api::PoolState::Ready if pool.allocatable_bytes == 0 => {
+            let why = pool.message.as_deref().unwrap_or("it takes no more volumes");
+            events::Notice::warning("PoolFull", format!("pool {name}: {why}"))
+        }
         api::PoolState::Ready => events::Notice::normal("PoolReady", format!("pool {name} at {path} holds volumes")),
         api::PoolState::Missing => not_ready(format!("pool {name}: {path} does not exist on the node")),
         api::PoolState::NotMountpoint => not_ready(format!(
@@ -361,6 +386,23 @@ pub fn samples(
         });
     }
     (statuses, volume_samples, trash_samples)
+}
+
+/// How full the pools of the node are that say it, and how many of their volumes have
+/// snapshots, for the metrics page.
+pub fn fill_samples(config: &config::Config) -> Vec<metrics::FillSample> {
+    let backends = backend::Pools::new(config);
+    let sample = |backend: &Arc<dyn backend::Backend>| {
+        let fill = backend.fill().ok().flatten()?;
+        let snapshotted = backend.blocks().and_then(|volumes| volumes.snapshotted().ok());
+        Some(metrics::FillSample {
+            pool: backend.pool().name.clone(),
+            metadata_bytes: fill.metadata_bytes,
+            metadata_available_bytes: fill.metadata_available_bytes(),
+            snapshotted_volumes: snapshotted.map(|volumes| volumes.len() as u64),
+        })
+    };
+    backends.iter().filter_map(sample).collect()
 }
 
 fn pools(backends: &backend::Pools) -> Vec<api::PoolStatus> {
@@ -671,19 +713,28 @@ impl Agent {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot remove the copies nobody waits for");
                 }
-                if let Err(e) = self.forget_snapshots(backend).await {
-                    metrics::count(&self.counters.reconcile_errors);
-                    tracing::warn!(pool = %pool.name, error = %e, "cannot remove the snapshots no copy is made of");
-                }
                 // Room for the volumes that live here, for the ones on their way here, and for the
                 // copies kept here.
                 let mine = all.iter().filter(|v| v.spec.pool == pool.name);
                 let mine =
                     mine.filter(|v| v.data_node() == self.node || moving::wanted(v, &self.node).is_some() || kept(v));
                 let owed = room_owed(pool, mine.map(|v| v.as_ref()));
-                if let Err(e) = self.empty_trash(backend, status.available_bytes, owed).await {
+                let fill = on_disk(backend, |b| b.fill()).await.unwrap_or_else(|error| {
+                    tracing::warn!(pool = %pool.name, %error, "cannot tell how full the pool is");
+                    None
+                });
+                let room = room_kept(fill.as_ref(), status.capacity_bytes, owed);
+                // What the pool says now, when it says: the volumes were gone over since the
+                // pools were examined.
+                let available = fill.map(|fill| fill.data_available_bytes(status.capacity_bytes));
+                if let Err(e) = self.empty_trash(backend, available.unwrap_or(status.available_bytes), room).await {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot empty the trash");
+                }
+                // After the trash: a pool that is still full then gives up snapshots too.
+                if let Err(e) = self.forget_snapshots(backend).await {
+                    metrics::count(&self.counters.reconcile_errors);
+                    tracing::warn!(pool = %pool.name, error = %e, "cannot remove the snapshots no copy is made of");
                 }
             }
             // The node reports on a task of its own: a pass that does not end shows only here.
@@ -996,31 +1047,55 @@ impl Agent {
 
     /// Removes the snapshots of the volumes of a pool that keeps its volumes as block devices,
     /// once no copy on another node is made of them: see [`copied_from`]. A snapshot holds on to
-    /// every block the volume has changed since.
+    /// every block the volume has changed since, so in a pool that is full the ones of the
+    /// volumes in use go too, and the copies that were made of them start anew: see
+    /// [`snapshots_stay`].
     async fn forget_snapshots(&self, backend: &Arc<dyn backend::Backend>) -> Result<(), Error> {
         if backend.blocks().is_none() {
             return Ok(());
         }
         let snapshotted = |b: &dyn backend::Backend| b.blocks().map(|volumes| volumes.snapshotted()).transpose();
+        let snapshotted = on_disk(backend, snapshotted).await?.unwrap_or_default();
+        if snapshotted.is_empty() {
+            return Ok(());
+        }
+        let pool = &backend.pool().name;
+        // Asked now, not at the start of the pass: the trash has been emptied since. A pool that
+        // cannot be asked is not taken for full.
+        let full = on_disk(backend, |b| b.fill()).await.unwrap_or_else(|error| {
+            tracing::warn!(%pool, %error, "cannot tell how full the pool is");
+            None
+        });
+        let full = full.and_then(|fill| fill.full());
         let operations: Api<api::LocalCSIAgentOperation> = Api::all(self.client.clone());
-        for name in on_disk(backend, snapshotted).await?.unwrap_or_default() {
+        for name in snapshotted {
+            let in_use = |b: &dyn backend::Backend, name: &str| {
+                let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+                std::io::Result::Ok(!b.mounted_at(&mountinfo, name).is_empty())
+            };
+            let squeezed = full.is_some() && on_disk(backend, with(&name, in_use)).await?;
             // The operations of other nodes are not what this agent follows, and the volume may
             // have changed a moment ago: both are asked of the API server. Only a volume that
             // has snapshots gets here.
-            let of_volume = ListParams::default().labels(&format!("{}={name}", crate::volume_label()));
-            let asked = operations.list(&of_volume).await?.items;
-            let volume = self.volumes.get_opt(&name).await?;
-            if copied_from(volume.as_ref(), &self.node, &asked, crate::unix_now()) {
+            let copied = !squeezed && {
+                let of_volume = ListParams::default().labels(&format!("{}={name}", crate::volume_label()));
+                let asked = operations.list(&of_volume).await?.items;
+                let volume = self.volumes.get_opt(&name).await?;
+                copied_from(volume.as_ref(), &self.node, &asked, crate::unix_now())
+            };
+            if snapshots_stay(copied, full.is_some(), squeezed) {
                 continue;
             }
             let forget = |b: &dyn backend::Backend, name: &str| match b.blocks() {
                 Some(volumes) => volumes.forget(name),
                 None => Ok(()),
             };
-            let pool = &backend.pool().name;
             // A snapshot that a stream has not closed yet is not removed: the next pass tries
             // again, and the snapshots of the other volumes do not wait for it.
             match on_disk(backend, with(&name, forget)).await {
+                Ok(()) if squeezed => {
+                    tracing::warn!(volume = %name, %pool, short_of = ?full, "the pool is full: the snapshots of the volume, which is in use, are removed, and a copy that was made of them starts anew")
+                }
                 Ok(()) => {
                     tracing::info!(volume = %name, %pool, "no copy is made of the snapshots of the volume any more: they are removed")
                 }
@@ -1416,6 +1491,56 @@ mod tests {
         let trash = [(entry("pv-old", 100), None), (entry("pv-kept", 5000), None)];
         let purged = |room| volumes::purge_candidates(&trash, 1000, GIB, room);
         assert_eq!(purged(room_owed(&plain, &unmeasured)), [entry("pv-old", 100)]);
+    }
+
+    #[test]
+    fn trash_of_a_pool_that_runs_short_gives_way_before_the_pool_is_full() {
+        let fill = |data_percent, metadata_percent| backend::Fill { data_percent, metadata_percent, metadata_bytes: 0 };
+        let entry = |volume: &str, expires| volumes::Trashed {
+            path: PathBuf::from(format!("vg/trash.{volume}.{expires}")),
+            volume: volume.into(),
+            expires,
+        };
+        // A pool of 100 GiB, none of the trash expired: 30 GiB and 20 GiB put away.
+        let trash = [(entry("pv-old", 5000), Some(30 * GIB)), (entry("pv-new", 6000), Some(20 * GIB))];
+        let purged = |available, room| volumes::purge_candidates(&trash, 1000, available, room);
+
+        // A pool that does not say how full it is leaves what its volumes may still write.
+        assert_eq!(room_kept(None, 100 * GIB, 3 * GIB), 3 * GIB);
+        // A thin pool leaves a tenth of itself free, whatever its volumes are owed.
+        assert_eq!(room_kept(Some(&fill(50.0, 10.0)), 100 * GIB, 0), 10 * GIB);
+        assert_eq!(room_kept(Some(&fill(50.0, 10.0)), 100 * GIB, 40 * GIB), 40 * GIB);
+        // With a tenth free nothing goes, and with less the oldest entry does.
+        assert_eq!(purged(10 * GIB, room_kept(Some(&fill(90.0, 10.0)), 100 * GIB, 0)), []);
+        assert_eq!(purged(8 * GIB, room_kept(Some(&fill(92.0, 10.0)), 100 * GIB, 0)), [entry("pv-old", 5000)]);
+        // Nothing says what an entry holds of the metadata: all of the trash goes.
+        let all = [entry("pv-old", 5000), entry("pv-new", 6000)];
+        assert_eq!(purged(80 * GIB, room_kept(Some(&fill(20.0, 60.0)), 100 * GIB, 0)), all);
+    }
+
+    #[test]
+    fn snapshots_of_a_volume_in_use_go_when_its_pool_is_full() {
+        // While a copy is made of them they stay, and without one they go.
+        assert!(snapshots_stay(true, false, false) && snapshots_stay(true, false, true));
+        assert!(!snapshots_stay(false, false, false) && !snapshots_stay(false, true, true));
+        // In a pool that is full the ones of a volume in use go, whatever is copied.
+        assert!(!snapshots_stay(true, true, true));
+        // The ones of a volume at rest hold nothing more, and the volume is leaving.
+        assert!(snapshots_stay(true, true, false));
+    }
+
+    #[test]
+    fn pool_event_of_a_pool_that_is_full_says_so_and_what_to_do() {
+        let mut full = pool(api::PoolState::Ready);
+        full.allocatable_bytes = 0;
+        full.message = Some("thin pool vg/pool is short of data: lvextend -L +<size> vg/pool".into());
+        let notice = pool_event(&full);
+        let (warning, reason, note) = (notice.is_warning(), notice.reason, notice.note);
+        assert!(warning && reason == "PoolFull", "{reason}: {note}");
+        assert!(note.contains("pool default") && note.contains("lvextend -L +<size> vg/pool"), "{note}");
+        // The pool that has room again is one that holds volumes, as before.
+        let notice = pool_event(&pool(api::PoolState::Ready));
+        assert!(!notice.is_warning() && notice.reason == "PoolReady");
     }
 
     #[test]

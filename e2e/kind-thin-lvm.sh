@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test of a pool that is a thin pool of LVM, on a kind cluster: two workers, each with
 # a volume group of its own on a loop device, the chart installed with plain helm. The second
-# worker is a storage node only for the last part, where volumes move between the two.
+# worker is a storage node only for the last part, where volumes move between the two and a
+# small thin pool is filled.
 #
 #   e2e/kind-thin-lvm.sh             # build the image, create the cluster, test, delete the cluster
 #   KEEP=1 e2e/kind-thin-lvm.sh      # leave the cluster for a look around (kubeconfig path is printed)
@@ -518,6 +519,120 @@ kubectl delete pvc mover roam --wait >/dev/null
 check "the volumes that moved are removed with their claims" eventually 120 sh -c "! kubectl get localpathvolume $MOVER_PV $ROAM_PV 2>/dev/null | grep -q pvc-"
 no_volume_of() { lacks "$A" "vol\.($1|$2)" && lacks "$B" "vol\.($1|$2)"; }
 check "and their logical volumes from the groups of both nodes" eventually 90 no_volume_of "$MOVER_PV" "$ROAM_PV"
+
+echo "== small thin pools"
+# A thin pool of 512 MiB in each group, with twice its size to allocate: one that a volume can
+# fill. The driver learns of it with an upgrade, so the checks above ran with the pools they
+# were written for.
+# small_pool <node>: made with LVM of the agent of the node, which then waits for its turn at
+# the group as any command of the agent does. Up to three times, as the pools above.
+small_pool() {
+  local agent
+  agent="$(agent_of "$1")"
+  for _ in 1 2 3; do
+    kubectl -n local-path-csi exec "$agent" -c local-path-csi -- /sbin/lvm lvcreate --config "$LVM_CONFIG" -qq --type thin-pool --zero y -L 512M -n small "vg-$1" && return 0
+    kubectl -n local-path-csi exec "$agent" -c local-path-csi -- /sbin/lvm lvremove --config "$LVM_CONFIG" -ff "vg-$1/small" || true
+  done
+  return 1
+}
+small_pools() { small_pool "$A" && small_pool "$B"; }
+check "the administrator makes a small thin pool in the group of each node" small_pools
+cat >"$WORK/room.yaml" <<YAML
+pools:
+  - {name: thin, backend: thinLvm, volumeGroup: "vg-{node}", thinPool: pool}
+  - {name: nowhere, backend: thinLvm, volumeGroup: "vg-{node}", thinPool: no-such-pool}
+  - {name: small, backend: thinLvm, volumeGroup: "vg-{node}", thinPool: small, overcommit: 2}
+storageClasses:
+  - {name: thin, pool: thin}
+  - {name: thin-xfs, pool: thin, fsType: xfs, mountOptions: [noatime]}
+  - {name: thin-kept, pool: thin, fsType: xfs, mountOptions: [noatime], deleteGracePeriod: 1h}
+  - {name: thin-floating, pool: thin, mobility: Floating}
+  - {name: thin-nodiscard, pool: thin, mountOptions: [nodiscard]}
+  - {name: thin-small, pool: small}
+YAML
+helm upgrade local-path-csi chart --namespace local-path-csi -f "$WORK/values.yaml" -f "$WORK/room.yaml" >/dev/null || true
+kubectl -n local-path-csi rollout status daemonset/local-path-csi-agent --timeout=240s >/dev/null || true
+kubectl -n local-path-csi rollout status deployment/local-path-csi-controller --timeout=240s >/dev/null || true
+# small_field <node> <field>: a field of what the node reports of its small pool.
+small_field() { jp "{.status.pools[?(@.name==\"small\")].$2}" localpathnode "$1"; }
+check "the small pool of node A is Ready, with twice its size to allocate" eventually 120 is = "Ready 1073741824" jp '{.status.pools[?(@.name=="small")].state} {.status.pools[?(@.name=="small")].allocatableBytes}' localpathnode "$A"
+check "and so is the one of node B" eventually 120 is = "Ready 1073741824" jp '{.status.pools[?(@.name=="small")].state} {.status.pools[?(@.name=="small")].allocatableBytes}' localpathnode "$B"
+# metric_of <node> <series>: the value of a series of the agent of the node.
+metric_of() {
+  kubectl get --raw "/api/v1/namespaces/local-path-csi/pods/$(agent_of "$1"):9753/proxy/metrics" | awk -v series="$2" 'index($0, series " ") == 1 {print $2}'
+}
+check "the agent exports the size of the metadata of the pool" is = "$(lvs_on "$A" lv_metadata_size small)" metric_of "$A" "local_path_csi_pool_metadata_capacity_bytes{node=\"$A\",pool=\"small\"}"
+# metadata_left <node>: the agent of the node exports less than the whole of the metadata of its
+# small pool as not written, and more than nothing.
+metadata_left() {
+  local left
+  left="$(metric_of "$1" "local_path_csi_pool_metadata_available_bytes{node=\"$1\",pool=\"small\"}")"
+  test "$left" -gt 0 && test "$left" -lt "$(lvs_on "$1" lv_metadata_size small)"
+}
+check "and what of it is not written" metadata_left "$A"
+# megabytes_short_of <node> <percent>: megabytes to write for the data of the small pool of the
+# node to be that full.
+megabytes_short_of() {
+  local size written
+  size="$(lvs_on "$1" lv_size small)"; written="$(lvs_on "$1" data_percent small)"
+  awk -v size="$size" -v written="$written" -v wanted="$2" 'BEGIN { printf "%d", size * (wanted - written) / 100 / 1048576 }'
+}
+
+echo "== migration from a thin pool that fills"
+# The pod takes two and a half minutes to stop: for that long the migration waits for it, and
+# node A keeps the snapshot that the last pass is to start from.
+claim mover thin-small 450Mi
+kubectl cordon "$B" >/dev/null
+mover 150
+check "a pod of a Deployment writes to a volume of the small pool of node A" eventually 180 mover_ready_on "$A"
+kubectl uncordon "$B" >/dev/null
+SQUEEZED_PV="$(jp '{.spec.volumeName}' pvc mover)"
+mover_sh 'dd if=/dev/urandom of=/data/big bs=1M count=200 2>/dev/null && sync' || true
+SQUEEZED_POD="$(kubectl get pods -l app=mover -o jsonpath='{.items[0].metadata.name}')" || true
+migrate squeeze "$B"
+SQUEEZE="$SQUEEZED_PV-copy-$(lvmig '{.metadata.uid}' squeeze | cut -c1-8)"
+check "a migration copies the volume to node B while the pod writes" eventually 180 is = Copied jp '{.status.state}' localcsiagentoperation "$SQUEEZE"
+check "node A keeps the snapshot the copy equals" has "$A" "snap\.$SQUEEZED_PV\.[0-9]+"
+# Written over what the snapshot holds: every block written takes a new one of the pool.
+OVER="$(megabytes_short_of "$A" 96.5)" || OVER=0
+check "the pod can write over enough of its file to fill the pool" test "$OVER" -gt 0 -a "$OVER" -le 200
+kubectl exec "$SQUEEZED_POD" -- sh -c "dd if=/dev/urandom of=/data/big bs=1M count=$OVER conv=notrunc 2>/dev/null && sync" || true
+BIG="$(kubectl exec "$SQUEEZED_POD" -- sh -c 'md5sum < /data/big')" || true
+check "with less than a twentieth of the pool left, node A gives up the snapshot of the volume in use" eventually 90 lacks "$A" "snap\.$SQUEEZED_PV\..*"
+check "while the migration still waits for the pod to stop" is = CuttingOver lvmig '{.status.phase}' squeeze
+check "the pool has room again" eventually 60 is = 1073741824 small_field "$A" allocatableBytes
+check "the migration succeeds: its last pass brings the whole volume" eventually 420 is = Succeeded lvmig '{.status.phase}' squeeze
+check "the volume is on node B" is = "$B/$B/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$SQUEEZED_PV"
+check "and so is the pod" eventually 180 mover_ready_on "$B"
+check "with what was written over, whole" is = "$BIG" mover_sh 'md5sum < /data/big'
+check "neither node keeps anything half-done" eventually 90 clean "$SQUEEZED_PV" "$A" "$B"
+kubectl delete localvolumemigration squeeze --wait >/dev/null
+kubectl delete deployment mover --wait >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=240s >/dev/null 2>&1 || true
+kubectl delete pvc mover --wait >/dev/null
+check "the volume is removed with its claim" eventually 120 gone localpathvolume "$SQUEEZED_PV"
+
+echo "== thin pool that is full"
+claim fill thin-small 600Mi
+pod_on fill fill "$A"
+check "a pod with a volume larger than the small pool of node A starts" running fill
+FILL="$(megabytes_short_of "$A" 96.5)" || FILL=0
+pod_sh fill "dd if=/dev/urandom of=/data/big bs=1M count=$FILL 2>/dev/null && sync" || true
+check "a thin pool with less than a twentieth of its data left takes no more volumes" eventually 60 is = 0 small_field "$A" allocatableBytes
+check "it holds the volumes it has" is = Ready small_field "$A" state
+check "its node says what is short, and what to do" sh -c "kubectl get localpathnode $A -o jsonpath='{.status.pools[?(@.name==\"small\")].message}' | grep -q 'is short of data.*lvextend -L +<size> $GROUP/small'"
+check "and so does an event" eventually 30 sh -c "kubectl get events -A --field-selector reason=PoolFull,involvedObject.name=$A -o name | grep -q ."
+check "the agent exports that nothing may be allocated in the pool" eventually 30 is = 0 metric_of "$A" "local_path_csi_pool_allocatable_bytes{node=\"$A\",pool=\"small\"}"
+claim late thin-small 100Mi
+pod_on late late "$A"
+check "a new claim gets no volume in the pool" sh -c "sleep 20; test \"\$(kubectl get pvc late -o jsonpath='{.status.phase}')\" = Pending"
+check "the pod of the volume that filled the pool still writes" pod_sh fill 'echo more > /data/more && sync'
+pod_sh fill 'rm /data/big && sync' || true
+check "with what the volume freed back in the pool, the pool takes volumes again" eventually 120 is = 1073741824 small_field "$A" allocatableBytes
+check "and has nothing more to say" eventually 30 is = "" small_field "$A" message
+check "the claim that waited gets its volume" kubectl wait pod/late --for=condition=Ready --timeout=360s
+kubectl delete pod fill late --wait >/dev/null
+kubectl delete pvc fill late --wait >/dev/null
 
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"

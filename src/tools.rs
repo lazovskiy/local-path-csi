@@ -25,12 +25,21 @@ const LVM_CONFIG: &str = "activation{udev_sync=0 udev_rules=0 monitoring=0} back
 const REPORT_AGE: Duration = Duration::from_secs(2);
 
 /// What a report says of a logical volume.
-const LV_FIELDS: &str = "lv_name,lv_size,lv_tags,lv_attr,pool_lv,data_percent,lv_active,lv_kernel_major,lv_kernel_minor,zero,discards,lv_dm_path";
+const LV_FIELDS: &str = "lv_name,lv_size,lv_tags,lv_attr,pool_lv,data_percent,lv_active,lv_kernel_major,lv_kernel_minor,zero,discards,lv_dm_path,metadata_percent,lv_metadata_size";
 
-/// One LVM command at a time on a node, and the reports of the groups the last ones gave.
+/// What LVM said of a group the last time it was asked.
+#[derive(Clone)]
+struct Known {
+    at: Instant,
+    report: Arc<Report>,
+    /// The metadata of the thin pools of the group, by the name of the pool.
+    metadata: Arc<HashMap<String, Metadata>>,
+}
+
+/// One LVM command at a time on a node, and what the last ones said of the groups.
 #[derive(Default)]
 struct Lvm {
-    reports: HashMap<String, (Instant, Arc<Report>)>,
+    groups: HashMap<String, Known>,
 }
 
 static LVM: Mutex<Option<Lvm>> = Mutex::new(None);
@@ -67,6 +76,14 @@ impl LogicalVolume {
     pub fn is_thin_pool(&self) -> bool {
         self.attr.starts_with('t')
     }
+}
+
+/// The metadata of a thin pool: where it keeps which block belongs to which volume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metadata {
+    pub size_bytes: u64,
+    /// What of it is written.
+    pub percent: f64,
 }
 
 /// The logical volumes of a group, and what the kernel has mapped for the thin ones.
@@ -164,6 +181,17 @@ pub fn parse_volumes(json: &str) -> io::Result<Vec<LogicalVolume>> {
     Ok(rows(json)?.into_iter().map(volume).collect())
 }
 
+/// Reads the metadata of the thin pools from a report of `lvs` with [`LV_FIELDS`], by the name of
+/// the pool. A pool that is not active says nothing of its metadata, and is not there.
+pub fn parse_metadata(json: &str) -> io::Result<HashMap<String, Metadata>> {
+    let metadata = |row: serde_json::Map<String, serde_json::Value>| {
+        let size_bytes = text(&row, "lv_metadata_size").parse().ok()?;
+        let percent = text(&row, "metadata_percent").parse().ok()?;
+        Some((text(&row, "lv_name"), Metadata { size_bytes, percent }))
+    };
+    Ok(rows(json)?.into_iter().filter_map(metadata).collect())
+}
+
 /// Reads `dmsetup status --target thin`: `<device>: <start> <length> thin <mapped sectors> ...`.
 pub fn parse_mapped(status: &str) -> HashMap<String, u64> {
     const SECTOR: u64 = 512;
@@ -184,21 +212,34 @@ pub fn group_exists(group: &str) -> io::Result<bool> {
     Ok(rows(&json)?.iter().any(|row| text(row, "vg_name") == group))
 }
 
+/// What LVM says of `group`. With `fresh` it is asked now; without it what it said in the last
+/// moments will do.
+fn known(group: &str, fresh: bool) -> io::Result<Known> {
+    let mut lvm_state = locked();
+    let state = lvm_state.get_or_insert_with(Lvm::default);
+    if !fresh && let Some(known) = state.groups.get(group).filter(|known| known.at.elapsed() < REPORT_AGE) {
+        return Ok(known.clone());
+    }
+    state.groups.remove(group);
+    let json = lvm("lvs", &["--reportformat", "json", "--units", "b", "--nosuffix", "-o", LV_FIELDS, group])?;
+    let volumes = parse_volumes(&json)?;
+    let metadata = Arc::new(parse_metadata(&json)?);
+    let mapped = parse_mapped(&run("dmsetup", &["status", "--target", "thin"])?);
+    let known = Known { at: Instant::now(), report: Arc::new(Report { volumes, mapped }), metadata };
+    state.groups.insert(group.to_string(), known.clone());
+    Ok(known)
+}
+
 /// The logical volumes of `group`. With `fresh` LVM is asked now; without it a report of the
 /// last moments will do.
 pub fn report(group: &str, fresh: bool) -> io::Result<Arc<Report>> {
-    let mut lvm_state = locked();
-    let state = lvm_state.get_or_insert_with(Lvm::default);
-    if !fresh && let Some((_, report)) = state.reports.get(group).filter(|(at, _)| at.elapsed() < REPORT_AGE) {
-        return Ok(report.clone());
-    }
-    state.reports.remove(group);
-    let json = lvm("lvs", &["--reportformat", "json", "--units", "b", "--nosuffix", "-o", LV_FIELDS, group])?;
-    let volumes = parse_volumes(&json)?;
-    let mapped = parse_mapped(&run("dmsetup", &["status", "--target", "thin"])?);
-    let report = Arc::new(Report { volumes, mapped });
-    state.reports.insert(group.to_string(), (Instant::now(), report.clone()));
-    Ok(report)
+    known(group, fresh).map(|known| known.report)
+}
+
+/// The metadata of the thin pool `thin_pool` of `group`, as a report of the last moments has it.
+/// `None` when LVM does not say: the pool is not there, or not active.
+pub fn thin_pool_metadata(group: &str, thin_pool: &str) -> io::Result<Option<Metadata>> {
+    known(group, false).map(|known| known.metadata.get(thin_pool).copied())
 }
 
 /// What tells a logical volume from every other, and from one that had its name before.
@@ -316,7 +357,7 @@ fn read_thin_changes(
 pub fn change(group: &str, command: &str, args: &[&str]) -> io::Result<()> {
     let mut lvm_state = locked();
     if let Some(state) = lvm_state.as_mut() {
-        state.reports.remove(group);
+        state.groups.remove(group);
     }
     lvm(command, args).map(drop)
 }
@@ -601,6 +642,30 @@ mod tests {
         assert_eq!((metadata.thin_id, metadata.device), (None, Some((252, 0))));
         assert_eq!(metadata.path, Path::new("/dev/mapper/lpcsi-pool_tmeta"));
         assert_eq!(identities["pool"].thin_id, None);
+    }
+
+    /// What LVM 2.03.31 printed of the metadata of a thin pool, of a volume in it, and of a thin
+    /// pool that is not active.
+    const METADATA: &str = r#"  {
+      "report": [
+          {
+              "lv": [
+                  {"lv_name":"pool", "lv_size":"3221225472", "lv_attr":"twi-aotz--", "pool_lv":"", "data_percent":"0.00", "lv_active":"active", "metadata_percent":"10.33", "lv_metadata_size":"16777216"},
+                  {"lv_name":"vol.pv-1", "lv_size":"1073741824", "lv_attr":"Vwi-a-tz--", "pool_lv":"pool", "data_percent":"0.00", "lv_active":"active", "metadata_percent":"", "lv_metadata_size":""},
+                  {"lv_name":"asleep", "lv_size":"3221225472", "lv_attr":"twi---tz--", "pool_lv":"", "data_percent":"", "lv_active":"", "metadata_percent":"", "lv_metadata_size":"16777216"}
+              ]
+          }
+      ]
+  }"#;
+
+    #[test]
+    fn metadata_of_a_thin_pool_is_read_when_the_pool_says_how_full_it_is() {
+        let metadata = parse_metadata(METADATA).unwrap();
+        assert_eq!(metadata.get("pool"), Some(&Metadata { size_bytes: 16 << 20, percent: 10.33 }));
+        // A volume has none, and a pool that is not active does not say what of its is written.
+        assert_eq!(metadata.len(), 1);
+        // A report without these columns is one without metadata, not an error.
+        assert!(parse_metadata(REPORT).unwrap().is_empty());
     }
 
     #[test]

@@ -26,6 +26,96 @@ pub struct Access<'a> {
     pub options: &'a [String],
 }
 
+/// How full a pool is that gives its volumes their blocks as they write. Such a pool fails the
+/// writes of every volume once it has no block left, and one whose metadata is full has to be
+/// repaired with all its volumes stopped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fill {
+    /// Percent of the data of the pool that is written.
+    pub data_percent: f64,
+    /// Percent of the metadata of the pool that is written.
+    pub metadata_percent: f64,
+    /// Size of the metadata of the pool.
+    pub metadata_bytes: u64,
+}
+
+// A pool is closed before LVM refuses to make a snapshot in it, and its trash goes before that.
+const _: () = assert!(Fill::FULL_OF_METADATA < 75.0 && Fill::FULL_OF_DATA < 100.0);
+const _: () = assert!(Fill::SHORT_OF_METADATA < Fill::FULL_OF_METADATA && Fill::SHORT_OF_DATA < Fill::FULL_OF_DATA);
+
+/// What a pool is short of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lack {
+    Data,
+    Metadata,
+}
+
+impl Fill {
+    /// From here on the trash of a pool gives way, and no snapshot is made of a volume in use.
+    pub const SHORT_OF_DATA: f64 = 90.0;
+    pub const SHORT_OF_METADATA: f64 = 60.0;
+    /// From here on a pool takes no more volumes, until it is short of nothing, and keeps no
+    /// snapshot of a volume in use.
+    pub const FULL_OF_DATA: f64 = 95.0;
+    /// LVM itself makes no thin volume and no snapshot in a pool with less than a quarter of
+    /// its metadata left, or less than 4 MiB when that is less: LVM 2.03.31 refused at 75% of
+    /// 4 MiB, and with all the data written. A pool is closed before that: the last pass over
+    /// a volume that leaves the node needs a snapshot.
+    pub const FULL_OF_METADATA: f64 = 70.0;
+
+    fn over(&self, data: f64, metadata: f64) -> Option<Lack> {
+        // Metadata first: it is what cannot be mended while the volumes run.
+        if self.metadata_percent >= metadata {
+            Some(Lack::Metadata)
+        } else if self.data_percent >= data {
+            Some(Lack::Data)
+        } else {
+            None
+        }
+    }
+
+    /// What the pool runs short of, when what is put away in it has to go and nothing more is
+    /// kept in it for a copy.
+    pub fn short(&self) -> Option<Lack> {
+        self.over(Self::SHORT_OF_DATA, Self::SHORT_OF_METADATA)
+    }
+
+    /// What the pool has next to nothing left of, when it is closed and gives up the snapshots
+    /// of the volumes in use.
+    pub fn full(&self) -> Option<Lack> {
+        self.over(Self::FULL_OF_DATA, Self::FULL_OF_METADATA)
+    }
+
+    /// What a pool lacks that was closed for `was` and is now this full; `None` for a pool that
+    /// takes volumes. A pool is closed when it is full, and opened when it is short of nothing
+    /// any more: one that stays about where it closes does not open and close with every write.
+    /// It is closed for what it was closed for, while it is short of that. A pool that does not
+    /// say how full it is stays as it was.
+    pub fn closed(was: Option<Lack>, now: Option<&Fill>) -> Option<Lack> {
+        let Some(now) = now else { return was };
+        let still = |was: Lack| match was {
+            Lack::Data => now.data_percent >= Self::SHORT_OF_DATA,
+            Lack::Metadata => now.metadata_percent >= Self::SHORT_OF_METADATA,
+        };
+        now.full().or_else(|| {
+            let was = was?;
+            if still(was) { Some(was) } else { now.short() }
+        })
+    }
+
+    /// Bytes of the data that are not written, in a pool with `capacity_bytes` of data.
+    pub fn data_available_bytes(&self, capacity_bytes: u64) -> u64 {
+        let free = (100.0 - self.data_percent).clamp(0.0, 100.0) / 100.0;
+        (capacity_bytes as f64 * free) as u64
+    }
+
+    /// Bytes of the metadata that are not written.
+    pub fn metadata_available_bytes(&self) -> u64 {
+        let free = (100.0 - self.metadata_percent).clamp(0.0, 100.0) / 100.0;
+        (self.metadata_bytes as f64 * free) as u64
+    }
+}
+
 /// One pool of the node and the way it keeps its volumes.
 pub trait Backend: Send + Sync {
     /// The pool as it is configured.
@@ -34,6 +124,12 @@ pub trait Backend: Send + Sync {
     /// The state of the pool, its size and its free space. `mountinfo` is what
     /// `/proc/self/mountinfo` said a moment ago.
     fn examine(&self, mountinfo: &str) -> api::PoolStatus;
+
+    /// How full the pool is, when it is one that fails all its volumes once it is full: see
+    /// [`Fill`]. `None` for a pool whose free space says it all, and for one that does not say.
+    fn fill(&self) -> io::Result<Option<Fill>> {
+        Ok(None)
+    }
 
     /// Whether the pool can keep a volume of this name.
     fn valid_name(&self, volume: &str) -> bool;
@@ -152,5 +248,56 @@ impl Pools {
 
     pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Backend>> {
         self.0.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill(data_percent: f64, metadata_percent: f64) -> Fill {
+        Fill { data_percent, metadata_percent, metadata_bytes: 16 << 20 }
+    }
+
+    #[test]
+    fn pool_is_short_of_room_before_it_is_full_of_data_or_of_metadata() {
+        assert_eq!((fill(89.99, 59.99).short(), fill(89.99, 59.99).full()), (None, None));
+        assert_eq!((fill(90.0, 20.0).short(), fill(90.0, 20.0).full()), (Some(Lack::Data), None));
+        assert_eq!((fill(30.0, 60.0).short(), fill(30.0, 60.0).full()), (Some(Lack::Metadata), None));
+        assert_eq!(fill(95.0, 20.0).full(), Some(Lack::Data));
+        assert_eq!(fill(30.0, 70.0).full(), Some(Lack::Metadata));
+        // The metadata is told first: it is what cannot be mended with the volumes running.
+        assert_eq!((fill(100.0, 65.0).short(), fill(100.0, 65.0).full()), (Some(Lack::Metadata), Some(Lack::Data)));
+        assert_eq!(fill(100.0, 100.0).full(), Some(Lack::Metadata));
+    }
+
+    #[test]
+    fn what_is_left_is_counted_in_bytes() {
+        assert_eq!(fill(0.0, 25.0).metadata_available_bytes(), 12 << 20);
+        assert_eq!(fill(0.0, 100.0).metadata_available_bytes(), 0);
+        assert_eq!(fill(75.0, 0.0).data_available_bytes(100 << 30), 25 << 30);
+        assert_eq!(fill(100.0, 0.0).data_available_bytes(100 << 30), 0);
+    }
+
+    #[test]
+    fn pool_that_was_closed_opens_when_it_is_short_of_nothing() {
+        // Closed when full, of data or of metadata.
+        assert_eq!(Fill::closed(None, Some(&fill(94.9, 10.0))), None);
+        assert_eq!(Fill::closed(None, Some(&fill(95.0, 10.0))), Some(Lack::Data));
+        assert_eq!(Fill::closed(None, Some(&fill(10.0, 70.0))), Some(Lack::Metadata));
+        // Between the two levels it stays as it was: closed for what it was closed for, while
+        // it is short of that, and else for what it is short of now.
+        assert_eq!(Fill::closed(Some(Lack::Data), Some(&fill(92.0, 10.0))), Some(Lack::Data));
+        assert_eq!(Fill::closed(Some(Lack::Data), Some(&fill(92.0, 65.0))), Some(Lack::Data));
+        assert_eq!(Fill::closed(Some(Lack::Data), Some(&fill(50.0, 65.0))), Some(Lack::Metadata));
+        assert_eq!(Fill::closed(Some(Lack::Metadata), Some(&fill(92.0, 65.0))), Some(Lack::Metadata));
+        assert_eq!(Fill::closed(None, Some(&fill(92.0, 65.0))), None);
+        // What it is full of now is told before what it was closed for.
+        assert_eq!(Fill::closed(Some(Lack::Data), Some(&fill(92.0, 70.0))), Some(Lack::Metadata));
+        // Open with a tenth of the data and four tenths of the metadata free.
+        assert_eq!(Fill::closed(Some(Lack::Data), Some(&fill(89.9, 59.9))), None);
+        // A pool that does not say how full it is stays as it was.
+        assert_eq!(Fill::closed(Some(Lack::Metadata), None), Some(Lack::Metadata));
+        assert_eq!(Fill::closed(None, None), None);
     }
 }

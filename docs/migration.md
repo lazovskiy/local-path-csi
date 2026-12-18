@@ -56,6 +56,10 @@ all selected pods have to run on one node.
 | `Succeeded` | The target has the volumes. `downtimeSeconds` is the time from the cutover to the handover: how long no node could mount the volumes. The pods need a few more seconds to start. |
 | `RollingBack`, `Failed` | The move is called back: the copies on the target are removed, and the volumes stay on their old node. |
 
+A volume of a [thin pool of LVM](thin-lvm.md#a-pool-that-fills) that is short of room is not
+copied while a pod uses it. The migration stays in `Precopying`, and `status.message` of the
+`LocalCSIAgentOperation` of the copy says why.
+
 ## Where the pods go
 
 A pod of a volume is scheduled to a node that carries the label of the volume: see

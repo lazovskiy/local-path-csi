@@ -829,13 +829,15 @@ pub struct PoolStatus {
     /// Size of the filesystem.
     pub capacity_bytes: u64,
     /// What volume sizes may add up to: the size of the filesystem times the overcommit ratio.
+    /// Zero for a thin pool of LVM that is full: it takes no more volumes.
     pub allocatable_bytes: u64,
     /// Free space of the filesystem right now.
     pub available_bytes: u64,
     /// How the pool keeps its volumes; not written for a pool of directories.
     #[serde(default, skip_serializing_if = "PoolBackend::is_directory")]
     pub backend: PoolBackend,
-    /// Why the pool is not `Ready`, when the state does not say it all.
+    /// Why the pool is not `Ready`, when the state does not say it all, or why a pool that is
+    /// `Ready` takes no more volumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }

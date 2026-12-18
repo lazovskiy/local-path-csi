@@ -46,7 +46,8 @@ What a thin pool does not have:
 
 The agent activates the thin pool if it is not active. It does not create, extend or repair it.
 A thin pool that is full fails the writes of every volume in it, and the driver does not extend
-it: keep `overcommit` at `1.0` unless you watch the pool yourself.
+it: keep `overcommit` at `1.0` unless you watch the pool yourself. For what the driver does
+before the pool is full, see [A pool that fills](#a-pool-that-fills).
 
 ## Configure
 
@@ -77,11 +78,12 @@ kubectl get localpathnodes -o yaml
 
 | `state` | Meaning |
 |---|---|
-| `Ready` | The pool holds volumes. |
+| `Ready` | The pool holds volumes. With `allocatableBytes: 0` and a `message` it is full and takes no more: see [A pool that fills](#a-pool-that-fills). |
 | `Missing` | The node has no such volume group, or the group has no such logical volume. |
 | `Unusable` | The thin pool is there and cannot hold volumes. `message` says why: it is not a thin pool, it cannot be activated, it does not zero new blocks, or it ignores discards. |
 
-A pool that is not `Ready` also gets the `PoolNotReady` event.
+A pool that is not `Ready` also gets the `PoolNotReady` event, and one that is full the
+`PoolFull` event.
 
 ## What differs from a directory pool
 
@@ -120,12 +122,65 @@ with a [`LocalVolumeMigration`](migration.md). What differs:
 - **Snapshots take room on the source.** While a volume is copied, its node keeps a snapshot of
   it. Blocks that the pod overwrites meanwhile are held twice in the thin pool, and the
   controller does not count them. The snapshot is removed when the move is over or called back,
-  or when the copy of a migration that has not gone on is no longer kept.
+  when the copy of a migration that has not gone on is no longer kept, or when the pool is
+  full and a pod uses the volume: see [A pool that fills](#a-pool-that-fills).
 - **A volume that returns is copied whole.** The copy that a volume leaves in the trash of a node
   is not the start of the next copy to that node.
 - **The kernels of the nodes.** The driver makes the filesystem of a volume for the kernel of the
   node where the volume is created. It does not check that the kernel of another node mounts
   that filesystem.
+
+## A pool that fills
+
+A thin pool gives a volume its blocks as the volume writes them. The controller keeps the sizes
+of the volumes within the size of the pool times `overcommit`. It does not count:
+
+- the trash;
+- the snapshots of volumes that are copied to other nodes. While a volume has a snapshot, every
+  block that its pod writes over takes a new block of the pool, also in a volume that is full;
+- logical volumes that are not of the driver.
+
+A thin pool with no block left holds the writes of all its volumes and then fails them. A thin
+pool whose metadata is full has to be repaired with its volumes stopped. So the agent looks at
+both every time it goes over its volumes, which is at least every 30 seconds:
+
+| The pool has left | What happens |
+|---|---|
+| Less than 10% of its data, or less than 40% of its metadata | The agent removes entries of the trash before they expire. With the data short, the ones that expire first go first, until a tenth of the pool is free. With the metadata short, all of them go. No copy is started of a volume that a pod uses. |
+| Less than 5% of its data, or less than 30% of its metadata | The pool is full. The agent reports it with `allocatableBytes: 0` and a `message`, and removes the snapshots of the volumes that pods use. |
+
+A pool that is full:
+
+- **Takes no more volumes.** No volume is created in it, and no volume moves to it. Its volumes
+  stay mounted and writable. The `LocalPathNode` gets the `PoolFull` event, and the
+  `LocalPathCsiPoolFull` alert fires.
+- **Stays closed until it is short of nothing:** until more than 10% of its data and more than
+  40% of its metadata are free. It then takes volumes again by itself.
+- **Loses the snapshots of the volumes in use.** A copy that was made of such a snapshot starts
+  anew. A migration that waits for its pod to stop goes on, and its last pass brings the whole
+  volume with the pod stopped.
+
+A pool that is short of room or full **does not let a volume in use be copied**: a migration of a
+volume with a running pod stays in `Precopying`, and its `LocalCSIAgentOperation` says why in
+`status.message`. A volume that no pod uses still leaves the node: with a `Floating` move, with
+a migration that is started after its pods were stopped, or with the last pass of a migration
+whose copy was made earlier.
+
+To give the pool room:
+
+- free space in the volumes: what a filesystem frees goes back to the pool;
+- stop the pods of a volume and move it to another node;
+- extend the pool. Both commands work with the volumes in use:
+
+  ```sh
+  lvextend -L +<size> <volume group>/<thin pool>
+  lvextend --poolmetadatasize +<size> <volume group>/<thin pool>
+  ```
+
+The agent acts once per pass, so volumes that write fast can use up the last twentieth of the
+pool before the snapshots are removed. The pool then holds their writes, and lets them through
+when it has room again. A volume whose pod writes over more than the pool has room for cannot be
+copied while the pod runs: its snapshot is removed again and again.
 
 ## The trash
 

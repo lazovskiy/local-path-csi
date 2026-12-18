@@ -50,6 +50,17 @@ pub struct TrashSample {
     pub bytes: Option<u64>,
 }
 
+/// A pool that says how full its metadata is: a thin pool of LVM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillSample {
+    pub pool: String,
+    pub metadata_bytes: u64,
+    pub metadata_available_bytes: u64,
+    /// Volumes that have snapshots, which are made for copies to other nodes; `None` when the
+    /// pool could not be asked.
+    pub snapshotted_volumes: Option<u64>,
+}
+
 /// When the agent last went over its volumes to the end; when it started, until it has.
 pub struct LastPass(Mutex<Instant>);
 
@@ -158,7 +169,7 @@ pub fn agent(
     page.family(
         "local_path_csi_pool_allocatable_bytes",
         "gauge",
-        "What volume sizes may add up to: the size of the filesystem times the overcommit ratio.",
+        "What volume sizes may add up to: the size of the filesystem times the overcommit ratio; 0 for a thin pool of LVM that is full.",
         pools.iter().map(|p| (pool(p), p.allocatable_bytes)),
     );
     page.family(
@@ -422,6 +433,31 @@ pub fn controller(
     page.0
 }
 
+/// The part of the metrics page of an agent about the pools that say how full their metadata is.
+pub fn fills(node: &str, fills: &[FillSample]) -> String {
+    let mut page = Page::default();
+    let pool = |f: &FillSample| -> Labels { vec![("node", node.to_string()), ("pool", f.pool.clone())] };
+    page.family(
+        "local_path_csi_pool_metadata_capacity_bytes",
+        "gauge",
+        "Size of the metadata of a thin pool of LVM.",
+        fills.iter().map(|f| (pool(f), f.metadata_bytes)),
+    );
+    page.family(
+        "local_path_csi_pool_metadata_available_bytes",
+        "gauge",
+        "What of the metadata of a thin pool of LVM is not written.",
+        fills.iter().map(|f| (pool(f), f.metadata_available_bytes)),
+    );
+    page.family(
+        "local_path_csi_pool_snapshotted_volumes",
+        "gauge",
+        "Volumes of a thin pool of LVM that have snapshots, which are made for copies to other nodes.",
+        fills.iter().filter_map(|f| Some((pool(f), f.snapshotted_volumes?))),
+    );
+    page.0
+}
+
 /// The part of the metrics page of the controller about migrations.
 pub fn migrations(migrations: &[api::LocalVolumeMigration]) -> String {
     let mut page = Page::default();
@@ -567,6 +603,30 @@ mod tests {
         has(&page, r#"local_path_csi_agent_volumes_total{node="a",action="trashed"} 2"#);
         has(&page, "# TYPE local_path_csi_agent_volumes_total counter");
         has(&page, "# TYPE local_path_csi_volume_used_bytes gauge");
+    }
+
+    #[test]
+    fn agent_page_tells_the_metadata_and_the_snapshots_of_a_thin_pool() {
+        let samples = [
+            FillSample {
+                pool: "thin".into(),
+                metadata_bytes: 16 << 20,
+                metadata_available_bytes: 12 << 20,
+                snapshotted_volumes: Some(2),
+            },
+            FillSample {
+                pool: "asked-in-vain".into(),
+                metadata_bytes: 4 << 20,
+                metadata_available_bytes: 0,
+                snapshotted_volumes: None,
+            },
+        ];
+        let page = fills("a", &samples);
+        has(&page, r#"local_path_csi_pool_metadata_capacity_bytes{node="a",pool="thin"} 16777216"#);
+        has(&page, r#"local_path_csi_pool_metadata_available_bytes{node="a",pool="thin"} 12582912"#);
+        has(&page, r#"local_path_csi_pool_snapshotted_volumes{node="a",pool="thin"} 2"#);
+        has(&page, r#"local_path_csi_pool_metadata_available_bytes{node="a",pool="asked-in-vain"} 0"#);
+        lacks(&page, r#"local_path_csi_pool_snapshotted_volumes{node="a",pool="asked-in-vain"}"#);
     }
 
     /// The node reports apart from the passes, so that a long removal does not make it look dead:

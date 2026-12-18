@@ -51,10 +51,10 @@ The agent examines the pool on every report and writes what it finds into the `L
 | `backend` | `ThinLvm`. Not written for a directory pool. A value a newer agent writes is read as `Unknown`, and the controller makes no volume in such a pool. |
 | `path` | `<volumeGroup>/<thinPool>`. |
 | `state` | `Ready`; `Missing` when the group or the pool is not there; `Unusable` when it is there and cannot hold volumes. |
-| `message` | Why the pool is not `Ready`. |
+| `message` | Why the pool is not `Ready`, or why a pool that is `Ready` takes no more volumes. |
 | `quota` | `true`: a volume cannot grow past its size. |
 | `capacityBytes` | The size of the data of the thin pool. |
-| `allocatableBytes` | `capacityBytes` times `overcommit`. |
+| `allocatableBytes` | `capacityBytes` times `overcommit`; `0` for a pool that is full: see [Room of a thin pool](#room-of-a-thin-pool). |
 | `availableBytes` | What of the data of the thin pool is not written yet. |
 
 A pool is `Unusable` when:
@@ -368,16 +368,73 @@ whole.
 
 The controller accounts a thin pool as any other: `allocatableBytes` minus the sizes of the
 volumes. With `overcommit: 1.0` the volumes cannot fill the pool between them. What the
-controller does not see is the trash and the snapshots of copies, and a thin pool that is full
-fails the writes of every volume in it; one whose metadata is full needs a repair offline.
+controller does not see is the trash, the snapshots of copies, and what a snapshot makes a
+volume take: a block that is written over while a snapshot holds it takes a new block of the
+pool, also in a volume that is full. A thin pool with no block left holds the writes of all its
+volumes and then fails them; one whose metadata is full needs a repair with its volumes stopped.
 
-The agent goes by the fill of the data and of the metadata of the pool:
+The agent reads `data_percent`, `metadata_percent` and `lv_metadata_size` of the thin pool with
+every report of the group (`Backend::fill`), and goes by two levels of each (`backend::Fill`):
 
-1. it empties the trash, as it does when a filesystem runs out of room;
-2. it removes the snapshots of copies: the copy starts anew;
-3. it reports `allocatableBytes: 0`: the pool takes no more volumes.
+| The pool is | Data written | Metadata written |
+|---|---|---|
+| short of room | 90% | 60% |
+| full | 95% | 70% |
 
-The metrics have both figures, and the alerts go by them.
+LVM itself makes no thin volume and no snapshot in a pool with all its data written, or with
+less than a quarter of its metadata left (less than 4 MiB when the metadata is larger than
+16 MiB). A pool is full before that: the last pass over a volume that leaves the node needs a
+snapshot, and the node that receives a volume needs a logical volume.
+
+What a snapshot costs depends on whether the volume is in use, and that is asked of the mounts
+of the node, not of the operation: a snapshot of a volume that a pod has mounted takes a block
+of the pool for every block the pod writes over; one of a volume that nothing has mounted takes
+no more than it has.
+
+**A pool that is short of room:**
+
+- **Its trash gives way** (`agent::room_kept`), on every pass over the volumes of the pool. The
+  trash leaves free what the volumes of the pool may still write, as in a directory pool with
+  quota, and no less than a tenth of the pool: the entries that expire first go first. With the
+  metadata short all of the trash goes: nothing says what an entry holds of it.
+- **No snapshot is made of a volume in use** (`blocks::Volumes::snapshot`). The refusal crosses
+  the wire in its words, the node that asked reports it in the status of its operation and asks
+  again. A snapshot of a volume that nothing has mounted is made, for a `Copy` as for a `Sync`:
+  a volume can leave a pool that is full.
+
+**A pool that is full:**
+
+- **Gives up the snapshots of the volumes in use** (`Agent::forget_snapshots`,
+  `agent::snapshots_stay`), on the same pass, after the trash, whatever copy is made of them. A
+  snapshot that a stream reads is not removed, and the next pass tries again. The copy starts
+  anew: its next pass finds no snapshot that the copy equals and brings the whole volume; a
+  comparison is refused, the attempt fails, and the next one starts with a whole pass, once
+  the pool is not short of room. The snapshots of a volume at rest stay.
+- **Takes no more volumes** (`ThinLvm::examine`, `Fill::closed`). It is reported `Ready`, with
+  `allocatableBytes: 0` and a `message` that names what is short and the command that extends
+  it. The controller creates no volume there and sends none there, as in any pool without room.
+  The `LocalPathNode` gets the `PoolFull` event.
+
+A pool that was closed opens when it is short of nothing any more, not when it is full no more:
+one whose volumes write and free about where it closes would open and close with every report.
+What is closed is kept in the process of the agent: an agent that starts anew finds a pool that
+is short of room and not full open. The message names what the pool was closed for, for as long
+as it is short of that, in the same words: the report of the node changes when the pool closes
+and when it opens, not with every percent.
+
+The agent acts once per pass. Volumes that write faster than that use up the last blocks of
+the pool; the pool holds their writes and lets them through when the snapshots are removed.
+A volume whose pod writes over more blocks than the pool has left, in the time a copy takes,
+is not copied while the pod runs: its snapshot goes every time.
+
+A pool that fills while it receives a copy is not treated apart: the copy is a volume on its way
+there, which the controller has counted, and the trash gives way to it as to any volume.
+
+The metrics have the size of the metadata and what of it is not written, next to the size and
+the free space of the data that every pool has, and the number of volumes with snapshots. The
+alerts: `LocalPathCsiPoolLowOnSpace` (less than a tenth of the data free), `LocalPathCsiPoolFull`
+(nothing may be allocated in a pool that is ready) and `LocalPathCsiPoolMetadataAlmostFull`
+(half of the metadata written).
 
 ## Tests
 
@@ -385,7 +442,7 @@ The metrics have both figures, and the alerts go by them.
   privileged container on a loop device, as `e2e/xfs-quota.sh` does: the lifecycle, expansion
   mounted and not, the trash, a creation interrupted at every step, `Block`, the stream whole and
   as a difference between two pools with chunks of two sizes, a pass that is cut short, a block
-  changed behind the stream.
+  changed behind the stream, a pool that is filled and emptied.
 - `tests/block_stream.rs`: the stream between two agents over TLS, with files for devices.
 - `e2e/kind-thin-lvm.sh`: a cluster of its own with two storage nodes, each with a thin pool on
   a loop device, LVM run from the image of the driver. The nodes of kind share the kernel of the
@@ -476,23 +533,42 @@ udev in the container and the `--config` above:
     its pod to the other node and back, and a migration takes a `Pinned` volume on XFS there
     under a pod that writes.
 
+31. **Metadata of a thin pool that fills** (LVM 2.03.31, kernel 7.0): a pool of 2 GiB, made
+    with the 4 MiB of metadata that LVM gives it, had 11% of them written when empty, 24% with
+    95% of its data written, in order or at random, and 36% after a snapshot and every 60th
+    chunk written again.
+32. **Where LVM stops**: with 77% of 4 MiB of metadata written, and with all the data written,
+    `lvcreate` of a thin volume and of a snapshot fails with "free space in thin pool reached
+    threshold"; its source (`thin_pool_metadata_min_threshold`) has the lesser of a quarter and
+    4 MiB as what has to be free. Tags, `lvextend` of a thin volume and `lvremove` work there,
+    and `lvremove` of a snapshot gives the metadata back.
+33. **A pool with no data left**: the kernel holds the writes that need a block ("switching pool
+    to out-of-data-space (queue IO) mode"). A writer that waited went on, without an error,
+    when a snapshot was removed, and in another run when the pool was extended with
+    `lvextend -L`. `lvextend --poolmetadatasize` extended the metadata of a pool in use.
+34. **A pool that is filled** (`tests/thin_lvm.rs`, a pool of 600 MiB): with 90% of its data
+    written it gives no snapshot of the volume that is mounted; with 95% it is reported `Ready`
+    with nothing to allocate, and stays so with 94%; it gives a snapshot of the volume
+    unmounted; with the files removed it is open again.
+35. **A migration from a pool that fills** (kind, a pool of 512 MiB on each node): the pod
+    writes over its file after the copy is made, the agent removes the snapshot while the
+    migration waits for the pod to stop, and the migration succeeds with the file whole. A
+    volume written up to 96% of the pool closes it for a new claim, and the claim gets its
+    volume when the file is removed.
+
 Not tried yet:
 
 - a node that sees the device of the group by several paths (multipath);
 - a pool that fills while a copy is received;
+- a pool whose metadata fills: the levels of the metadata are tried as numbers only;
 - two nodes with kernels of two versions.
 
 ## What is implemented
 
-The pool, the lifecycle of a volume with a filesystem, giving it to pods, and copies between two
-thin pools (`src/backend/thin_lvm.rs`, `src/tools.rs`, `src/blocks.rs`). The rest of this
-document is not built:
+The pool and its room, the lifecycle of a volume with a filesystem, giving it to pods, and copies
+between two thin pools (`src/backend/thin_lvm.rs`, `src/tools.rs`, `src/blocks.rs`). The rest of
+this document is not built:
 
 - **`volumeMode: Block`.** `CreateVolume` refuses it for a thin pool as for a directory pool.
 - **The trial mount of a copy.** Nothing mounts a copy on the node that receives it before the
   handover: a filesystem that the kernel of that node refuses is found by the pod.
-- **Room of a thin pool.** The agent empties the trash by what the data of the thin pool has
-  left, as it does for a directory pool with quota. It does not remove the snapshots of copies
-  for room, does not look at the metadata of the pool, and does not report `allocatableBytes: 0`
-  for a pool that fills. There are no metrics of the fill of the metadata and no alerts for a
-  thin pool.

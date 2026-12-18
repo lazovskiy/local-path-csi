@@ -40,7 +40,9 @@
 - what such a pool refuses: the mount option `nodiscard` and a volume too small for XFS;
 - deletion, the trash, and a volume put back from the trash;
 - a `Floating` volume that follows its pod to the thin pool of a second node, and back;
-- a migration under a pod that writes, and one that is called back.
+- a migration under a pod that writes, and one that is called back;
+- a small thin pool that fills: a migration whose snapshot is removed for room, and a pool that
+  takes no more volumes until it has room again.
 
 The nodes of kind share the kernel of the host, so the volume groups and their loop devices are
 those of the host. The script removes them at the end; with `KEEP=1` it prints what to remove.

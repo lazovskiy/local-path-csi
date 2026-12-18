@@ -8,7 +8,7 @@
 //! of a volume is in the tags of its logical volume. The contract is in
 //! `docs/design/thin-lvm.md`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use super::{Access, Backend, Params, Trashed};
+use super::{Access, Backend, Fill, Lack, Params, Trashed};
 use crate::tools::{self, LogicalVolume};
 use crate::{api, blocks, config, mount, pool, quota};
 
@@ -240,6 +240,11 @@ impl Drop for Held {
     }
 }
 
+/// The thin pools that are closed, `<group>/<pool>`, and what each was short of when it was last
+/// looked at: see [`Fill::closed`]. For the whole process: whoever examines a pool finds it as
+/// the one before left it. An agent that starts anew finds every pool open that is not full.
+static CLOSED: Mutex<BTreeMap<String, Lack>> = Mutex::new(BTreeMap::new());
+
 fn not_found(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, what)
 }
@@ -453,6 +458,56 @@ impl ThinLvm {
         Ok(Some(thin_pool))
     }
 
+    /// What the thin pool lacks when it takes no more volumes: full now, or full before and not
+    /// yet short of nothing.
+    fn closed(&self) -> Option<Lack> {
+        let now = self.fill().ok().flatten();
+        let key = self.path(&self.settings.thin_pool);
+        let mut closed = CLOSED.lock().unwrap_or_else(PoisonError::into_inner);
+        let lack = Fill::closed(closed.get(&key).copied(), now.as_ref());
+        match lack {
+            Some(lack) => closed.insert(key, lack),
+            None => closed.remove(&key),
+        };
+        lack
+    }
+
+    /// What is said of the thin pool while it is closed for what it `lack`s. The same words for
+    /// as long as that is so: the report of the node changes when the pool closes and when it
+    /// opens, not with every percent.
+    fn closed_message(&self, lack: Lack) -> String {
+        let path = self.path(&self.settings.thin_pool);
+        let (what, short, way_out) = match lack {
+            Lack::Data => (
+                "data",
+                Fill::SHORT_OF_DATA,
+                format!("free some of it, or extend the pool with lvextend -L +<size> {path}"),
+            ),
+            Lack::Metadata => (
+                "metadata",
+                Fill::SHORT_OF_METADATA,
+                format!("extend it with lvextend --poolmetadatasize +<size> {path}"),
+            ),
+        };
+        format!(
+            "thin pool {path} is short of {what}: it was full, and takes no more volumes until more than {}% of its {what} is free; {way_out}",
+            100.0 - short
+        )
+    }
+
+    /// Why no snapshot is made of a volume in use, in a pool that is short of what it `lack`s.
+    fn no_snapshot(&self, lack: Lack) -> String {
+        let (what, short) = match lack {
+            Lack::Data => ("data", Fill::SHORT_OF_DATA),
+            Lack::Metadata => ("metadata", Fill::SHORT_OF_METADATA),
+        };
+        format!(
+            "thin pool {} has less than {}% of its {what} left: no copy is made of a volume in use until it has room",
+            self.path(&self.settings.thin_pool),
+            100.0 - short
+        )
+    }
+
     /// The snapshots of `volume` in `report`: `snap.<volume>.<time>`.
     fn snapshots<'a>(&self, report: &'a tools::Report, volume: &str) -> Vec<&'a LogicalVolume> {
         let prefix = format!("{SNAPSHOT}{volume}.");
@@ -517,13 +572,18 @@ impl blocks::Volumes for ThinLvm {
         let report = tools::report(self.group(), true)?;
         let found = report.volume(&name).filter(|found| found.pool == self.settings.thin_pool);
         let found = found.ok_or_else(|| not_found(format!("volume {volume} is not in the pool")))?;
-        if at_rest {
-            // Under the hold of the volume: a mount of it waits for the snapshot, or is seen here.
-            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
-            let mounted = found.device.and_then(|device| self.mounts_of(&mountinfo, device).into_iter().next());
-            if let Some(at) = mounted {
+        // Under the hold of the volume: a mount of it waits for the snapshot, or is seen here.
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let mounted = found.device.and_then(|device| self.mounts_of(&mountinfo, device).into_iter().next());
+        if let Some(at) = mounted {
+            if at_rest {
                 let what = format!("volume {volume} is still mounted at {}", at.display());
                 return Err(io::Error::new(io::ErrorKind::ResourceBusy, what));
+            }
+            // A snapshot of a volume in use keeps every block the volume writes over from then
+            // on. One of a volume that nothing has mounted keeps nothing more.
+            if let Some(lack) = self.fill()?.and_then(|fill| fill.short()) {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, self.no_snapshot(lack)));
             }
         }
         let identities = tools::identities(self.group())?;
@@ -687,6 +747,10 @@ impl Backend for ThinLvm {
                 status.capacity_bytes = thin_pool.size_bytes;
                 status.available_bytes = (thin_pool.size_bytes as f64 * free) as u64;
                 status.allocatable_bytes = (thin_pool.size_bytes as f64 * self.pool.overcommit) as u64;
+                if let Some(lack) = self.closed() {
+                    status.allocatable_bytes = 0;
+                    status.message = Some(self.closed_message(lack));
+                }
             }
             Err(reason) => {
                 status.state = api::PoolState::Unusable;
@@ -694,6 +758,17 @@ impl Backend for ThinLvm {
             }
         }
         status
+    }
+
+    fn fill(&self) -> io::Result<Option<Fill>> {
+        let report = tools::report(self.group(), false)?;
+        let data_percent = report.volume(&self.settings.thin_pool).and_then(|thin_pool| thin_pool.data_percent);
+        let metadata = tools::thin_pool_metadata(self.group(), &self.settings.thin_pool)?;
+        Ok(data_percent.zip(metadata).map(|(data_percent, metadata)| Fill {
+            data_percent,
+            metadata_percent: metadata.percent,
+            metadata_bytes: metadata.size_bytes,
+        }))
     }
 
     fn valid_name(&self, volume: &str) -> bool {

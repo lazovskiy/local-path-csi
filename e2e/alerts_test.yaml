@@ -206,3 +206,85 @@ tests:
                 and the node still takes new ones: it reports apart from the passes. Removing a very
                 large volume takes this long as well. Otherwise look at the log of the agent pod on
                 a and restart it.
+
+  # A pool that runs out of free space, next to one that has plenty.
+  - interval: 1m
+    input_series:
+      - series: 'local_path_csi_pool_available_bytes{node="a", pool="default"}'
+        values: '5x20'
+      - series: 'local_path_csi_pool_capacity_bytes{node="a", pool="default"}'
+        values: '100x20'
+      - series: 'local_path_csi_pool_ready{node="a", pool="default", state="Ready"}'
+        values: '1x20'
+      - series: 'local_path_csi_pool_available_bytes{node="b", pool="default"}'
+        values: '50x20'
+      - series: 'local_path_csi_pool_capacity_bytes{node="b", pool="default"}'
+        values: '100x20'
+      - series: 'local_path_csi_pool_ready{node="b", pool="default", state="Ready"}'
+        values: '1x20'
+    promql_expr_test:
+      - expr: ALERTS{alertname="LocalPathCsiPoolLowOnSpace", alertstate="firing"}
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LocalPathCsiPoolLowOnSpace", alertstate="firing", severity="warning", node="a", pool="default"}'
+            value: 1
+
+  # A thin pool that is full reports that nothing may be allocated in it, and stays Ready. A pool
+  # that is not ready reports the same, and has an alert of its own.
+  - interval: 1m
+    input_series:
+      - series: 'local_path_csi_pool_allocatable_bytes{node="a", pool="thin"}'
+        values: '100 100 0x20'
+      - series: 'local_path_csi_pool_ready{node="a", pool="thin", state="Ready"}'
+        values: '1x22'
+      - series: 'local_path_csi_pool_allocatable_bytes{node="b", pool="thin"}'
+        values: '0x22'
+      - series: 'local_path_csi_pool_ready{node="b", pool="thin", state="Missing"}'
+        values: '0x22'
+      - series: 'local_path_csi_pool_allocatable_bytes{node="c", pool="thin"}'
+        values: '100x22'
+      - series: 'local_path_csi_pool_ready{node="c", pool="thin", state="Ready"}'
+        values: '1x22'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LocalPathCsiPoolFull
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: LocalPathCsiPoolFull
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              node: a
+              pool: thin
+            exp_annotations:
+              summary: Pool thin on node a is full and takes no more volumes.
+              description: >-
+                The thin pool of LVM ran down to less than 5% of its data or less than 30% of its
+                metadata. The agent has emptied the trash of the pool and removed the snapshots of
+                the volumes in use; no volume is created on a or moved to it, and no
+                volume in use is copied from it. A thin pool with no data left fails the writes of
+                all its volumes, and one with no metadata left has to be repaired with its volumes
+                stopped. Free space in the volumes, stop the pods of some and move them away, or
+                extend the pool: status.pools of LocalPathNode a says which of the two
+                is short, and how.
+
+  # The metadata of a thin pool fills; the one of another does not.
+  - interval: 1m
+    input_series:
+      - series: 'local_path_csi_pool_metadata_available_bytes{node="a", pool="thin"}'
+        values: '45x20'
+      - series: 'local_path_csi_pool_metadata_capacity_bytes{node="a", pool="thin"}'
+        values: '100x20'
+      - series: 'local_path_csi_pool_metadata_available_bytes{node="b", pool="thin"}'
+        values: '75x20'
+      - series: 'local_path_csi_pool_metadata_capacity_bytes{node="b", pool="thin"}'
+        values: '100x20'
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="LocalPathCsiPoolMetadataAlmostFull", alertstate="firing"})
+        eval_time: 14m
+        exp_samples: []
+      - expr: ALERTS{alertname="LocalPathCsiPoolMetadataAlmostFull", alertstate="firing"}
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="LocalPathCsiPoolMetadataAlmostFull", alertstate="firing", severity="warning", node="a", pool="thin"}'
+            value: 1

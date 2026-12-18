@@ -226,7 +226,8 @@ async fn run(command: Command) -> Result<(), Error> {
                         // The values are read from the disk and the quota when the page is asked for.
                         let read = tokio::task::spawn_blocking(move || {
                             let (pools, volumes, trash) = agent::samples(&config);
-                            metrics::agent(&node_name, &pools, &volumes, &trash, &counters)
+                            let page = metrics::agent(&node_name, &pools, &volumes, &trash, &counters);
+                            page + &metrics::fills(&node_name, &agent::fill_samples(&config))
                         });
                         read.await.unwrap_or_default()
                     })
