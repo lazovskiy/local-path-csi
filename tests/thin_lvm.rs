@@ -945,3 +945,105 @@ fn block_volume_is_given_as_its_device_and_travels_as_any_other() {
     target.remove(volume).unwrap();
     remove_pool("pool-block");
 }
+
+fn tags_of_copy(volume: &str) -> String {
+    reported(&format!("incoming.{volume}"), "lv_tags").expect("the volume has a copy")
+}
+
+/// The copy of a volume with `filesystem`, made of a snapshot that was taken under a pod, is
+/// mounted once where it arrives, and is the same copy after that.
+fn copy_is_tried(filesystem: &str) {
+    let pool = format!("pool-tried-{filesystem}");
+    let (source, target) = (backend(), other_pool(&pool));
+    let volume = format!("pv-tried-{filesystem}");
+    let volume = volume.as_str();
+    // XFS is made no smaller than 300 MiB.
+    ensure(&source, &passport(volume, filesystem, 320 * MIB, &[])).unwrap();
+    let at = self::target(&format!("tried-{filesystem}"));
+    publish(&source, volume, &at, false, &[]).unwrap();
+    write_file(&at.join("first"), &noise(11, 4 * MIB as usize));
+    // A file that is deleted while a process has it open: ext4 removes such a file the next
+    // time it is mounted, read-only too, when its device takes writes.
+    write_file(&at.join("held"), &noise(13, MIB as usize));
+    let held = fs::File::open(at.join("held")).unwrap();
+    fs::remove_file(at.join("held")).unwrap();
+    assert!(Command::new("sync").status().unwrap().success());
+
+    // Nothing to try before there is a copy that equals a snapshot.
+    assert!(target.try_mount(volume, filesystem).unwrap().is_none());
+    assert_eq!(target.incoming().unwrap(), Vec::<String>::new(), "a trial makes no copy");
+
+    pass(&source, &target, volume, false).unwrap();
+    assert!(!tags_of_copy(volume).contains("mounts"), "{}", tags_of_copy(volume));
+    assert!(target.try_mount(volume, filesystem).unwrap().is_none());
+    assert!(tags_of_copy(volume).contains("mounts"), "{}", tags_of_copy(volume));
+    let attr = reported(&format!("incoming.{volume}"), "lv_attr").unwrap();
+    assert_eq!(attr.chars().nth(1), Some('w'), "the copy takes writes again: {attr}");
+    let mounted = mountinfo();
+    assert!(!mounted.contains(&format!("incoming.{}", volume.replace('-', "--"))), "the copy stays mounted: {mounted}");
+    // The mount has written nothing: the copy is the snapshot still, block for block.
+    compare(&source, &target, volume).unwrap();
+
+    // A pass that brings what has changed leaves the copy tried.
+    write_file(&at.join("second"), &noise(12, MIB as usize));
+    let (delta, _) = pass(&source, &target, volume, false).unwrap();
+    assert!(delta.base.is_some(), "{delta:?}");
+    assert!(tags_of_copy(volume).contains("mounts"), "{}", tags_of_copy(volume));
+
+    drop(held);
+    unpublish(&at);
+    target.discard_incoming(volume).unwrap();
+    source.remove(volume).unwrap();
+    remove_pool(&pool);
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn copy_of_ext4_is_mounted_once_where_it_arrives_and_is_not_changed_by_it() {
+    copy_is_tried("ext4");
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn copy_of_xfs_is_mounted_once_where_it_arrives_and_is_not_changed_by_it() {
+    copy_is_tried("xfs");
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn copy_that_the_kernel_does_not_mount_is_told_before_it_is_the_volume() {
+    use std::os::unix::fs::FileExt;
+    let (source, target) = (backend(), other_pool("pool-refused"));
+    let volume = "pv-refused";
+    ensure(&source, &passport(volume, "ext4", 64 * MIB, &[])).unwrap();
+    // A superblock no kernel takes, as an older kernel does not take the one of a newer: a bit
+    // is set among the incompatible features of ext4, and the checksum of the superblock is
+    // left as it was.
+    let device = source.source(volume).unwrap().expect("the volume is there");
+    let superblock = fs::OpenOptions::new().write(true).open(&device).unwrap();
+    superblock.write_all_at(&[0x80], 1024 + 0x60 + 3).unwrap();
+    superblock.sync_all().unwrap();
+    drop(superblock);
+
+    pass(&source, &target, volume, true).unwrap();
+    let refused = target.try_mount(volume, "ext4").unwrap().expect("the kernel refuses the filesystem");
+    assert!(refused.to_string().contains("cannot mount"), "{refused}");
+    let attr = reported(&format!("incoming.{volume}"), "lv_attr").unwrap();
+    assert_eq!(attr.chars().nth(1), Some('w'), "the copy takes writes again: {attr}");
+    assert!(!tags_of_copy(volume).contains("mounts"), "{}", tags_of_copy(volume));
+    assert!(target.base(volume).unwrap().is_some(), "the copy is kept as it is");
+    assert!(!target.arrived(volume).unwrap());
+
+    // The next attempt learns the same, also after an agent that was stopped in the middle of
+    // a trial and left the copy taking no writes.
+    lvm(&["lvchange", "-qq", "-pr", &format!("{}/incoming.{volume}", group())]);
+    assert!(target.try_mount(volume, "ext4").unwrap().is_some());
+    let attr = reported(&format!("incoming.{volume}"), "lv_attr").unwrap();
+    assert_eq!(attr.chars().nth(1), Some('w'), "the copy takes writes again: {attr}");
+    let mounted = mountinfo();
+    assert!(!mounted.contains("incoming.pv--refused"), "the copy stays mounted: {mounted}");
+
+    target.discard_incoming(volume).unwrap();
+    source.remove(volume).unwrap();
+    remove_pool("pool-refused");
+}

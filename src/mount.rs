@@ -111,7 +111,8 @@ pub fn options<S: AsRef<str>>(options: &[S]) -> Options {
     sorted
 }
 
-/// Mounts the filesystem of `device` at directory `target`, writable. The filesystem may be
+/// Mounts the filesystem of `device` at directory `target`, writable unless the flags of
+/// `options` say otherwise. The filesystem may be
 /// mounted elsewhere already: the mount then shows the same one, and `options.data` is not
 /// looked at by the kernel.
 pub fn filesystem(device: &Path, target: &Path, fs_type: &str, options: &Options) -> io::Result<()> {

@@ -165,6 +165,12 @@ pub trait Volumes: Send + Sync {
     /// Records that the copy equals the snapshot `token`.
     fn confirm(&self, volume: &str, token: &str) -> io::Result<()>;
 
+    /// Mounts the filesystem `filesystem` of the copy once, read-only and without a write to its
+    /// device, and remembers that it mounts. Returns what the kernel of this node said when it
+    /// refused the filesystem. A copy that equals no snapshot, or that has mounted before, is
+    /// left alone.
+    fn try_mount(&self, volume: &str, filesystem: &str) -> io::Result<Option<io::Error>>;
+
     /// The copy as it is, for a comparison.
     fn copy(&self, volume: &str) -> io::Result<Copy>;
 }

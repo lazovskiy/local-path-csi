@@ -825,6 +825,8 @@ enum CopyError {
     OtherBase { node: String, sent: Option<String>, have: Option<String> },
     #[error("node {node}: {source}")]
     Pull { node: String, source: transfer::PullError },
+    #[error("node {node} does not mount the copy read-only: {source}")]
+    Trial { node: String, source: std::io::Error },
     #[error("cannot flush the copy to the disk: {0}")]
     Seal(#[source] std::io::Error),
     #[error("volume without a name")]
@@ -966,7 +968,7 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         match pool.blocks() {
             Some(_) => {
                 report(context, fetch, generation, copying(received().await)).await?;
-                fetch_blocks(context, fetch, pool, &from).await
+                fetch_blocks(context, fetch, pool, &from, filesystem_of(&volume.spec)).await
             }
             None => {
                 let mode = volume.spec.mode().ok_or_else(|| CopyError::DirMode(volume.spec.dir_mode.clone()))?;
@@ -1057,29 +1059,52 @@ async fn fetch_files(
 /// [`WARM_PASSES`] passes, each over a snapshot of the volume in use, and then compares the
 /// whole of the copy with the last snapshot: a block that the pool of the other node did not
 /// name among the changed ones would otherwise never be noticed.
+///
+/// A copy with `filesystem` is mounted once on this node, as soon as it equals a snapshot: a
+/// filesystem that the kernel of this node refuses is found while the volume is where it was.
+/// That is before a pass, when an earlier attempt left such a copy: the node with the data is
+/// then not asked for one more snapshot.
 async fn fetch_blocks(
     context: &Context,
     fetch: &Fetch,
     pool: &Arc<dyn backend::Backend>,
     from: &transfer::Source,
+    filesystem: Option<String>,
 ) -> Result<Proof, CopyError> {
+    let try_mount = || async {
+        let Some(filesystem) = filesystem.clone() else { return Ok(()) };
+        let name = fetch.name.clone();
+        match of_copy(pool, move |volumes| volumes.try_mount(&name, &filesystem)).await? {
+            Some(refused) => Err(CopyError::Trial { node: context.node.clone(), source: refused }),
+            None => Ok(()),
+        }
+    };
     let passes = match fetch.work {
         Work::Sync { .. } => 1,
         Work::Copy => WARM_PASSES,
     };
     let mut proof = Proof::default();
     for number in 1..=passes {
+        try_mount().await?;
         let (token, received) = block_pass(context, fetch, pool, from).await?;
         let (written, discarded) = (received.written_bytes, received.discarded_bytes);
         tracing::info!(volume = %fetch.name, pass = number, %token, written, discarded, "pass over the blocks of the volume");
         proof.token = Some(token);
     }
+    try_mount().await?;
     if fetch.work == Work::Copy {
         let compared = compare_blocks(context, fetch, pool, from).await?;
         tracing::info!(volume = %fetch.name, compared, "the copy holds what the snapshot of the volume holds");
         proof.verified_at = Some(api::time(crate::unix_now()));
     }
     Ok(proof)
+}
+
+/// The filesystem the driver made on a volume of a thin pool, when it made one: a volume that is
+/// given as a device has whatever its pod wrote there.
+fn filesystem_of(spec: &api::LocalPathVolumeSpec) -> Option<String> {
+    let made = spec.volume_mode == api::VolumeMode::Filesystem;
+    made.then(|| spec.fs_type.clone().unwrap_or_else(|| backend::thin_lvm::DEFAULT_FILESYSTEM.to_string()))
 }
 
 /// What the pool of the copy needs to be asked, on a thread that may wait for a disk.
@@ -1213,6 +1238,16 @@ mod tests {
         let mut volume = api::LocalPathVolume::new("pv-1", spec);
         volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
         volume
+    }
+
+    #[test]
+    fn only_a_filesystem_the_driver_made_is_tried_on_the_node_that_receives_it() {
+        let mut spec = volume(api::Mobility::Floating, "b").spec;
+        assert_eq!(filesystem_of(&spec).as_deref(), Some("ext4"), "what the driver makes when none is asked for");
+        spec.fs_type = Some("xfs".into());
+        assert_eq!(filesystem_of(&spec).as_deref(), Some("xfs"));
+        spec.volume_mode = api::VolumeMode::Block;
+        assert_eq!(filesystem_of(&spec), None, "what a pod keeps on a device is its own");
     }
 
     #[test]

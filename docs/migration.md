@@ -60,6 +60,10 @@ A volume of a [thin pool of LVM](thin-lvm.md#a-pool-that-fills) that is short of
 copied while a pod uses it. The migration stays in `Precopying`, and `status.message` of the
 `LocalCSIAgentOperation` of the copy says why.
 
+The same holds for a volume of a thin pool whose filesystem the kernel of the target does not
+mount: the target [tries the copy](thin-lvm.md#volumes-that-move) before the cutover, and the
+pods keep running where they are.
+
 ## Where the pods go
 
 A pod of a volume is scheduled to a node that carries the label of the volume: see

@@ -177,8 +177,13 @@ with a [`LocalVolumeMigration`](migration.md). What differs:
 - **A volume that returns is copied whole.** The copy that a volume leaves in the trash of a node
   is not the start of the next copy to that node.
 - **The kernels of the nodes.** The driver makes the filesystem of a volume for the kernel of the
-  node where the volume is created. It does not check that the kernel of another node mounts
-  that filesystem.
+  node where the volume is created. A node that receives a copy mounts it once, read-only, before
+  the volume is handed over. When its kernel refuses the filesystem, the volume stays on its
+  node, and `status.message` of the `LocalCSIAgentOperation` of the copy says `does not mount the
+  copy read-only` with the error of the kernel. A migration then stays in `Precopying` until it
+  is deleted. The mount replays no journal and writes nothing to the copy, whose device takes no
+  writes meanwhile: it tells that the kernel takes the filesystem, not that the filesystem is
+  sound. A [block volume](#block-volumes) has no filesystem of the driver and is not tried.
 
 ## A pool that fills
 
