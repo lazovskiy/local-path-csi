@@ -6,7 +6,7 @@
 |---|---|
 | `cargo test` | Unit tests: the controller against an in-memory store, the labels of the nodes, the decisions of the agent, parsing. Integration tests in `tests/`: leader election and the store of the controller against a mock API server; custom names reaching everything built from them; a volume copied between two agents with a real rsync (needs `rsync` in `PATH`, or its path in `LOCAL_PATH_CSI_RSYNC`); the blocks of a volume sent between two agents, with files for devices; the process the agent runs under, which cleans up after an abandoned copy. |
 | `e2e/xfs-quota.sh` | Quota and volume directories on a real XFS filesystem, on a loop device in a privileged container. |
-| `e2e/thin-lvm.sh` | Volumes of a thin pool of LVM (`tests/thin_lvm.rs`) on a real volume group, on a loop device in a privileged container. It loads the kernel module `dm_thin_pool` with `sudo` when it is missing. |
+| `e2e/thin-lvm.sh` | Volumes of a thin pool of LVM (`tests/thin_lvm.rs`) on a real volume group, on a loop device in a privileged container. It loads the kernel modules `dm_thin_pool` and `dm_snapshot` with `sudo` when they are missing. |
 | `e2e/kind.sh` | The chart on a kind cluster with two storage nodes. See [End-to-end tests](#end-to-end-tests). |
 | `API_GROUP=example.com DRIVER_NAME=path.csi.example.com e2e/kind.sh` | The same, with the chart installed under names other than the defaults. |
 | `e2e/kind-thin-lvm.sh` | The chart on a kind cluster with two storage nodes whose pools are thin pools of LVM. See [End-to-end tests](#end-to-end-tests). |
@@ -40,7 +40,9 @@
 - what such a pool refuses: the mount option `nodiscard` and a volume too small for XFS;
 - deletion, the trash, and a volume put back from the trash;
 - a `Floating` volume that follows its pod to the thin pool of a second node, and back;
-- a migration under a pod that writes, and one that is called back.
+- a migration under a pod that writes, and one that is called back;
+- a small thin pool that fills: a migration whose snapshot is removed for room, and a pool that
+  takes no more volumes until it has room again.
 
 The nodes of kind share the kernel of the host, so the volume groups and their loop devices are
 those of the host. The script removes them at the end; with `KEEP=1` it prints what to remove.

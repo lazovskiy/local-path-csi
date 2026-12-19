@@ -61,16 +61,51 @@ groups:
             no such thin pool. Unusable: the thin pool of LVM cannot hold volumes, and the
             LocalPathNode of the node says why.
       - alert: LocalPathCsiPoolLowOnSpace
-        expr: local_path_csi_pool_available_bytes / local_path_csi_pool_capacity_bytes < 0.1 and local_path_csi_pool_ready == 1
+        # The series of a ready pool has the label state, which the others have not.
+        expr: |
+          local_path_csi_pool_available_bytes / local_path_csi_pool_capacity_bytes < 0.1
+          and on (node, pool) local_path_csi_pool_ready == 1
         for: 15m
         labels:
           severity: warning
         annotations:
-          summary: The filesystem of pool {{ $labels.pool }} on node {{ $labels.node }} has {{ $value | humanizePercentage }} free.
+          summary: Pool {{ $labels.pool }} on node {{ $labels.node }} has {{ $value | humanizePercentage }} of its space free.
           description: >-
             Volumes may run out of space before they reach their sizes. This happens with an
             overcommit ratio above 1, with a pool without quota, or when something else than
-            volumes fills the filesystem.
+            volumes fills the filesystem or the thin pool. A thin pool of LVM gives up its trash
+            at this point and lets no volume in use be copied, and takes no more volumes with
+            less than 5% free.
+      - alert: LocalPathCsiPoolFull
+        # Only a thin pool of LVM reports that nothing may be allocated in a pool that is ready.
+        expr: local_path_csi_pool_allocatable_bytes == 0 and on (node, pool) local_path_csi_pool_ready == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Pool {{ $labels.pool }} on node {{ $labels.node }} is full and takes no more volumes.
+          description: >-
+            The thin pool of LVM ran down to less than 5% of its data or less than 30% of its
+            metadata. The agent has emptied the trash of the pool and removed the snapshots of
+            the volumes in use; no volume is created on {{ $labels.node }} or moved to it, and no
+            volume in use is copied from it. A thin pool with no data left fails the writes of
+            all its volumes, and one with no metadata left has to be repaired with its volumes
+            stopped. Free space in the volumes, stop the pods of some and move them away, or
+            extend the pool: status.pools of LocalPathNode {{ $labels.node }} says which of the two
+            is short, and how.
+      - alert: LocalPathCsiPoolMetadataAlmostFull
+        expr: local_path_csi_pool_metadata_available_bytes / local_path_csi_pool_metadata_capacity_bytes < 0.5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: The metadata of thin pool {{ $labels.pool }} on node {{ $labels.node }} has {{ $value | humanizePercentage }} left.
+          description: >-
+            With less than 40% left the agent empties the trash of the pool and no volume in
+            use is copied from it; with less than 30% the pool takes no more volumes and loses
+            the snapshots of the volumes in use. A thin pool with no metadata left has to be
+            repaired with its volumes stopped. Extend the metadata:
+            lvextend --poolmetadatasize +<size> <group>/<thin pool>.
       - alert: LocalPathCsiPoolAlmostAllocated
         expr: |
           max by (node, pool) (local_path_csi_pool_free_bytes)

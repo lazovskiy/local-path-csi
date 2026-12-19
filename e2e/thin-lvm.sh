@@ -5,8 +5,9 @@
 #
 #   e2e/thin-lvm.sh
 #
-# The kernel is the one of the host, and it needs the thin-provisioning target: the script
-# loads dm_thin_pool when it is not there, which takes root.
+# The kernel is the one of the host, and it needs the thin-provisioning target and the snapshot
+# target, which LVM asks for before a snapshot of a thin volume too: the script loads
+# dm_thin_pool and dm_snapshot when they are not there, which takes root.
 #
 # Env: IMAGE (must have the same libc as the build host), CARGO_TARGET_DIR.
 set -Eeuo pipefail
@@ -14,9 +15,11 @@ set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 IMAGE="${IMAGE:-docker.io/library/ubuntu:26.04}"
 
-if ! grep -q '^dm_thin_pool ' /proc/modules; then
-  sudo modprobe dm_thin_pool || { echo "the kernel has no dm_thin_pool module: modprobe dm_thin_pool failed" >&2; exit 1; }
-fi
+for module in dm_thin_pool dm_snapshot; do
+  if ! grep -q "^$module " /proc/modules; then
+    sudo modprobe "$module" || { echo "the kernel has no $module module: modprobe $module failed" >&2; exit 1; }
+  fi
+done
 
 binary="$(cargo test --locked --no-run --test thin_lvm --message-format=json \
   | python3 -I -c 'import json,sys

@@ -1,6 +1,6 @@
 //! The thin-LVM backend against a real volume group.
 //!
-//! Needs root, the programs of LVM and of the filesystems, the `dm_thin_pool` module and a
+//! Needs root, the programs of LVM and of the filesystems, the `dm_thin_pool` and `dm_snapshot` modules and a
 //! volume group named in `$LOCAL_PATH_CSI_TEST_GROUP` with the thin pool `pool` in it, so the
 //! tests are ignored by default; `e2e/thin-lvm.sh` prepares a loop device and runs them.
 
@@ -13,7 +13,7 @@ use std::process::Command;
 use local_path_csi as app;
 
 use app::backend::thin_lvm::ThinLvm;
-use app::backend::{Access, Backend, Params};
+use app::backend::{Access, Backend, Fill, Lack, Params};
 use app::blocks::{self, Volumes};
 use app::{api, config, pool, quota};
 
@@ -708,4 +708,115 @@ fn pass_that_was_cut_short_leaves_a_copy_that_starts_anew() {
         source.purge(&entry).unwrap();
     }
     remove_pool("pool-cut");
+}
+
+/// How full the pool is now, and not a moment ago.
+fn fill_of(pool: &ThinLvm) -> Fill {
+    app::tools::report(&group(), true).unwrap();
+    pool.fill().unwrap().expect("a thin pool that is active says how full it is")
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn pool_that_fills_gives_no_snapshot_of_a_volume_in_use_and_then_takes_no_more_volumes() {
+    // A pool of its own of 600 MiB: the volumes of the other tests are not failed with it.
+    let name = "pool-fills";
+    let pool = other_pool(name);
+    let volume = "pv-fills";
+
+    let empty = fill_of(&pool);
+    let metadata: u64 = reported(name, "lv_metadata_size").unwrap().parse().unwrap();
+    assert_eq!(empty.metadata_bytes, metadata);
+    assert!(empty.metadata_percent > 0.0 && empty.metadata_percent < Fill::SHORT_OF_METADATA, "{empty:?}");
+    assert!(empty.metadata_available_bytes() > 0 && empty.metadata_available_bytes() < metadata, "{empty:?}");
+    assert_eq!((empty.short(), empty.full()), (None, None), "{empty:?}");
+    let size: u64 = reported(name, "lv_size").unwrap().parse().unwrap();
+    let open = pool.examine("");
+    assert_eq!((open.state, open.allocatable_bytes, open.message), (api::PoolState::Ready, size * 2, None));
+
+    // With an overcommit of two a volume may be larger than what the pool has.
+    ensure(&pool, &passport(volume, "ext4", 1024 * MIB, &[])).unwrap();
+    let at = target(volume);
+    publish(&pool, volume, &at, false, &[]).unwrap();
+    // Written a little at a time: a pool with no block left holds every write for a minute.
+    let mut files = 0;
+    let mut write = |megabytes: u64| {
+        files += 1;
+        write_file(&at.join(format!("file-{files}")), &vec![0xA5_u8; (megabytes * MIB) as usize]);
+        rustix::fs::sync();
+    };
+    while fill_of(&pool).data_percent < Fill::SHORT_OF_DATA - 2.0 {
+        write(16);
+    }
+    assert_eq!(fill_of(&pool).full(), None);
+    while fill_of(&pool).data_percent < Fill::SHORT_OF_DATA {
+        write(2);
+    }
+    let short = fill_of(&pool);
+    assert_eq!((short.short(), short.full()), (Some(Lack::Data), None), "{short:?}");
+    let still_open = pool.examine("");
+    assert_eq!((still_open.allocatable_bytes, still_open.message), (size * 2, None), "a pool that is short is open");
+    // A snapshot of a volume in use would keep every block the volume writes over.
+    let Err(refused) = pool.snapshot(volume, None, false) else {
+        panic!("a snapshot of a volume in use was made in a pool that is short of room");
+    };
+    assert_eq!(refused.kind(), ErrorKind::StorageFull, "{refused}");
+    let refused = refused.to_string();
+    assert!(refused.contains("less than 10% of its data left") && refused.contains("volume in use"), "{refused}");
+    assert!(snapshots_of(volume).is_empty(), "{:?}", snapshots_of(volume));
+
+    while fill_of(&pool).data_percent < Fill::FULL_OF_DATA {
+        write(2);
+    }
+    let full = fill_of(&pool);
+    assert_eq!(full.full(), Some(Lack::Data), "{full:?}");
+    assert!(full.data_percent < 99.0, "the pool was to be filled short of its end: {full:?}");
+
+    // The pool holds its volumes, and takes no more.
+    let closed = pool.examine("");
+    assert_eq!((closed.state, closed.allocatable_bytes), (api::PoolState::Ready, 0));
+    let message = closed.message.unwrap_or_default();
+    assert!(message.contains("is short of data") && message.contains("lvextend -L"), "{message}");
+    assert!(closed.available_bytes > 0 && closed.available_bytes <= size / 20, "{}", closed.available_bytes);
+
+    // A little room does not open it: it would close again with the next write.
+    while fill_of(&pool).data_percent >= Fill::FULL_OF_DATA - 1.0 {
+        fs::remove_file(at.join(format!("file-{files}"))).unwrap();
+        files -= 1;
+        rustix::fs::sync();
+    }
+    let eased = fill_of(&pool);
+    assert_eq!((eased.short(), eased.full()), (Some(Lack::Data), None), "{eased:?}");
+    let still_closed = pool.examine("");
+    assert_eq!(still_closed.allocatable_bytes, 0, "{eased:?}");
+    assert!(still_closed.message.is_some());
+
+    // A snapshot of a volume that nothing has mounted keeps nothing more: the volume can leave
+    // the pool, with the pass of a copy or with the last one.
+    unpublish(&at);
+    for at_rest in [false, true] {
+        let leaving = pool.snapshot(volume, None, at_rest).map(|pass| pass.described.size_bytes);
+        assert_eq!(leaving.unwrap(), 1024 * MIB, "at rest: {at_rest}");
+        pool.rest(volume);
+        assert_eq!(snapshots_of(volume).len(), 1);
+    }
+    pool.forget(volume).unwrap();
+
+    // What the volume frees comes back, and the pool is open again.
+    publish(&pool, volume, &at, false, &[]).unwrap();
+    for file in 1..=files {
+        fs::remove_file(at.join(format!("file-{file}"))).unwrap();
+    }
+    rustix::fs::sync();
+    let freed = fill_of(&pool);
+    assert_eq!((freed.short(), freed.full()), (None, None), "{freed:?}");
+    let reopened = pool.examine("");
+    assert_eq!((reopened.allocatable_bytes, reopened.message), (size * 2, None));
+    assert!(pool.snapshot(volume, None, false).is_ok(), "a pool with room gives a snapshot of a volume in use");
+    pool.rest(volume);
+
+    unpublish(&at);
+    pool.remove(volume).unwrap();
+    assert!(snapshots_of(volume).is_empty());
+    remove_pool(name);
 }

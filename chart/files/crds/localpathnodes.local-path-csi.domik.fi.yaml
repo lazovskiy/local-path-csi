@@ -66,7 +66,7 @@
                     "items": {
                       "properties": {
                         "allocatableBytes": {
-                          "description": "What volume sizes may add up to: the size of the filesystem times the overcommit ratio.",
+                          "description": "What volume sizes may add up to: the size of the filesystem times the overcommit ratio.\nZero for a thin pool of LVM that is full: it takes no more volumes.",
                           "format": "uint64",
                           "minimum": 0.0,
                           "type": "integer"
@@ -97,7 +97,7 @@
                           "type": "string"
                         },
                         "message": {
-                          "description": "Why the pool is not `Ready`, when the state does not say it all.",
+                          "description": "Why the pool is not `Ready`, when the state does not say it all, or why a pool that is\n`Ready` takes no more volumes.",
                           "nullable": true,
                           "type": "string"
                         },

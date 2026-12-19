@@ -27,7 +27,9 @@ Every agent metric has the `node` label.
 | `local_path_csi_volume_size_bytes`, `local_path_csi_volume_used_bytes` | Size and usage of a volume. Labels: `node`, `pool`, `persistentvolume`, `namespace`, `persistentvolumeclaim`. Usage is absent in a pool without quota. |
 | `local_path_csi_volume_inodes_used`, `local_path_csi_volume_inodes_limit` | Files of a volume, and their limit if there is one. |
 | `local_path_csi_pool_ready` | `1` for a pool that can hold volumes. The `state` label is `Ready`, `Missing` (no such path, or no such thin pool), `NotMountpoint`, `NoQuota` or `Unusable` (a thin pool of LVM that cannot hold volumes). |
-| `local_path_csi_pool_capacity_bytes`, `local_path_csi_pool_allocatable_bytes`, `local_path_csi_pool_available_bytes` | The filesystem of a pool: its size, the total size that volumes may add up to, and its free space. |
+| `local_path_csi_pool_capacity_bytes`, `local_path_csi_pool_allocatable_bytes`, `local_path_csi_pool_available_bytes` | The filesystem of a pool, or the data of a thin pool of LVM: its size, the total size that volumes may add up to, and its free space. The total is `0` for a thin pool that is [full](thin-lvm.md#a-pool-that-fills). |
+| `local_path_csi_pool_metadata_capacity_bytes`, `local_path_csi_pool_metadata_available_bytes` | The metadata of a thin pool of LVM: its size, and what of it is not written. Absent for a directory pool. |
+| `local_path_csi_pool_snapshotted_volumes` | Volumes of a thin pool of LVM that have snapshots, which are made for copies to other nodes. |
 | `local_path_csi_pool_trash_volumes`, `local_path_csi_pool_trash_bytes` | The trash of a pool. |
 | `local_path_csi_agent_errors_total` | Failures of the agent, by `operation`: `reconcile` or `report`. |
 | `local_path_csi_agent_volumes_total` | Directories the agent handled, by `action`: `removed`, `trashed`, `purged`, `restored` or `received`. |
@@ -60,6 +62,7 @@ file. They fire when:
 - a node has volumes but no agent;
 - a volume is lost or stays pending;
 - a pool is not ready, almost fully allocated or low on space;
+- a thin pool of LVM is full and takes no more volumes, or its metadata is half written;
 - a volume is almost full, in bytes or in files;
 - an agent keeps failing or does not finish a pass;
 - a volume does not get to the node of its pod.
@@ -72,6 +75,7 @@ Events are written on the `LocalPathVolume` and its claim, on the `LocalPathNode
 | Reason | When |
 |---|---|
 | `PoolNotReady`, `PoolReady` | The state of a pool changes. The event says what to do. |
+| `PoolFull` | A thin pool of LVM is [full](thin-lvm.md#a-pool-that-fills) and takes no more volumes. The event says what is short and how to extend it. `PoolReady` follows when the pool has room again. |
 | `VolumeWaiting` | The agent cannot act on a volume: the pool is missing or not ready, `dirMode` is not octal, or the copy of a volume handed over to the node is not complete. |
 | `VolumeLost` | The directory of a ready volume is gone. |
 | `MovedToTrash` | A deleted volume, or the copy a volume left behind when it moved, is kept in the trash until the time in the event. |
