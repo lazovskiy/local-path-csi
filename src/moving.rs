@@ -15,8 +15,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{FutureExt, StreamExt};
@@ -1155,9 +1155,12 @@ async fn block_pass(
     }
     let (whole, size_bytes) = (described.base.is_none(), described.size_bytes);
     // A name of this pass alone: one that is stopped must not speak for the copy after the
-    // next one has opened it.
+    // next one has opened it. With the time the agent first made one: a pass does not outlive
+    // its agent, and the next agent of the node counts from nothing again.
+    static STARTED: OnceLock<u64> = OnceLock::new();
     static PASSES: AtomicU64 = AtomicU64::new(0);
-    let pass = format!("{}.{}", std::process::id(), PASSES.fetch_add(1, Ordering::Relaxed));
+    let started = STARTED.get_or_init(crate::unix_now);
+    let pass = format!("{started}.{}", PASSES.fetch_add(1, Ordering::Relaxed));
     // From here on the copy equals no snapshot, until the pass is complete and checked.
     let device = of_copy(pool, {
         let name = name.clone();

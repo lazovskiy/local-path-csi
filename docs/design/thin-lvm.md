@@ -453,9 +453,10 @@ no more than it has.
 
 **A pool that is short of room:**
 
-- **Its trash gives way** (`agent::room_kept`), on every pass over the volumes of the pool. The
+- **Its trash gives way** (`agent::room_kept_by`), on every pass over the volumes of the pool. The
   trash leaves free what the volumes of the pool may still write, as in a directory pool with
-  quota, and no less than a tenth of the pool: the entries that expire first go first. With the
+  quota, and no less than what keeps the pool from being short of data: `100 - data.reclaimAt`
+  percent of it, a tenth with the usual level. The entries that expire first go first. With the
   metadata short all of the trash goes: nothing says what an entry holds of it.
 - **No snapshot is made of a volume in use** (`blocks::Volumes::snapshot`). The refusal crosses
   the wire in its words, the node that asked reports it in the status of its operation and asks
@@ -674,7 +675,6 @@ udev in the container and the `--config` above:
 Not tried yet:
 
 - a pod of another user than root with a block volume on a storage node with udev;
-
 - a node that sees the device of the group by several paths (multipath);
 - a pool that fills while a copy is received;
 - a pool whose metadata fills: the levels of the metadata are tried as numbers only;

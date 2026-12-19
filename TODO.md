@@ -39,3 +39,15 @@ To decide with the design: how many parts, and whether the number is a setting; 
 share the limit of copies that run at once on a node (`transfer.concurrency`) and the limit of its speed (`transfer.bandwidthLimitKiB`); how a pass
 that lost one of its parts is resumed; how the traffic counters and the progress of a copy add
 up over the parts.
+
+## A writer that outlives its pass
+
+A pass of the receiver that is stopped (`Copying::sync` in `src/moving.rs` aborts its task) leaves
+its writer running for a moment: the thread that takes the stream is not cancelled, and writes
+what it has already read, up to 5 MiB, to the device of the copy. The next pass may open the
+copy, apply its stream and say what the copy equals before that late write lands - when the
+write is held for long, as in a thin pool with no block left. The copy then carries a `base` it
+does not equal. Not seen to happen; found by reading the code.
+
+Ways to close it: wait for the writer when a pass is stopped, or open the device of the copy
+with `O_EXCL`, so that the next pass cannot open it while the writer of the last one has it.

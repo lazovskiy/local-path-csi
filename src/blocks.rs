@@ -160,7 +160,8 @@ pub trait Volumes: Send + Sync {
 
     /// Opens the copy for the pass `pass` and returns its device: at least `size_bytes` large,
     /// empty when `whole`, and equal to no snapshot until [`Volumes::confirm`] says so. `pass`
-    /// is a name no other pass of this node has: whoever opens the copy next takes it over.
+    /// is a name no other pass of this node has while this one may still run: whoever opens
+    /// the copy next takes it over.
     fn open(&self, volume: &str, size_bytes: u64, whole: bool, pass: &str) -> io::Result<PathBuf>;
 
     /// Records that the copy equals the snapshot `token`, for the pass `pass` that opened it.

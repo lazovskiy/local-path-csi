@@ -204,7 +204,7 @@ both every time it goes over its volumes, which is at least every 30 seconds:
 
 | The pool has left | Level | What happens |
 |---|---|---|
-| Less than 10% of its data, or less than 40% of its metadata | `reclaimAt` | The agent removes entries of the trash before they expire. With the data short, the ones that expire first go first, until a tenth of the pool is free. With the metadata short, all of them go. No copy is started of a volume that a pod uses. |
+| Less than 10% of its data, or less than 40% of its metadata | `reclaimAt` | The agent removes entries of the trash before they expire. With the data short, the ones that expire first go first, until the pool is as far below `reclaimAt` as it was told: a tenth of the pool is free, or `100 - reclaimAt` percent of it. With the metadata short, all of them go. No copy is started of a volume that a pod uses. |
 | Less than 5% of its data, or less than 30% of its metadata | `closeAt` | The pool is full. The agent reports it with `allocatableBytes: 0` and a `message`, and removes the snapshots of the volumes that pods use. |
 
 The levels are the ones of a pool that sets none. Set them per pool in the values, as the percent
