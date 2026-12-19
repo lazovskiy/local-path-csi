@@ -119,8 +119,8 @@ hence the base64. The PersistentVolume that is created again for a
 [restored volume](../volume-lifecycle.md#approve-a-restored-volume) gets its mount options from
 there. `CreateVolume` refuses mount options whose tag would be longer than 1024 characters.
 
-Other tags the driver writes: `used=<bytes>` on an entry of the trash, `sealed` and `base=<uuid>`
-on an incoming copy.
+Other tags the driver writes: `used=<bytes>` on an entry of the trash, `sealed`, `base=<uuid>`
+and `mounts` on an incoming copy.
 
 ## Lifecycle of a volume
 
@@ -308,7 +308,7 @@ out of `/dev`, where the container runtime would make its file on the node.
 | Risk | What happens | Measure |
 |---|---|---|
 | `mkfs` of the image makes a filesystem the kernel of the node is too old for | The mount fails | XFS is made with the configuration of xfsprogs for the newest long-term kernel that is not newer than the node's (`lts_*.conf`). ext4 is made with the defaults of `mke2fs`: of the features it switches on, the one an older kernel refuses, `metadata_csum_seed`, is in Linux since 4.4. Step 4 of the creation mounts the filesystem before the volume exists |
-| A filesystem made on a node with a newer kernel arrives on a node with an older one | It does not mount after the handover | The copy is mounted read-only once after the first pass |
+| A filesystem made on a node with a newer kernel arrives on a node with an older one | It does not mount after the handover | The receiver mounts the copy read-only once, as soon as it equals a snapshot: see [Copy and Sync](#copy-and-sync) |
 | The node has udev, and LVM of the agent makes device nodes too | Two writers of `/dev/mapper` | The device numbers are compared before a device is used |
 | Nothing extends the thin pool when it fills | Writes to every volume fail | See [Room of a thin pool](#room-of-a-thin-pool) |
 
@@ -383,6 +383,18 @@ compressed and paced as a copy of files is (`transfer.compression`,
   moment it reads the volume until the mount is made. With `incoming.<pv>` and its `base` the
   pass sends the difference; without them, the whole volume. Then the receiver seals the copy
   (the tag `sealed` and the passport) and reports `Copied` with the `token`.
+- **The trial mount.** A copy of a volume with a filesystem is mounted once on the node that
+  receives it, in a directory of the agent, and unmounted: after the first pass of a `Copy`,
+  and after the pass of a `Sync` that had no `Copy` before it. For the mount the logical volume
+  is made read-only (`lvchange -pr`) and writable again after it, and the mount replays no
+  journal (`noload` for ext4, `norecovery,nouuid` for XFS), so the copy stays equal to its
+  snapshot. A copy that an agent left read-only when it was stopped is tried again and made
+  writable by the next attempt. The tag `mounts` on `incoming.<pv>` records it; the tag stays over a pass
+  that sends a difference and goes with a copy that is made anew. When the kernel refuses the
+  filesystem, the attempt fails with `does not mount the copy read-only`, and the copy and its
+  `base` stay. The next attempt tries the copy before it asks the source for anything, so a
+  volume that does not mount costs its node one snapshot and no more. A volume that is a block
+  device is not tried.
 - **The handover** renames `incoming.<pv>` to `vol.<pv>`.
 
 `verify: Checksum` asks nothing more of this backend: the difference comes from the metadata of
@@ -478,10 +490,11 @@ alerts: `LocalPathCsiPoolLowOnSpace` (less than a tenth of the data free), `Loca
   privileged container on a loop device, as `e2e/xfs-quota.sh` does: the lifecycle, expansion
   mounted and not, the trash, a creation interrupted at every step, `Block`, the stream whole and
   as a difference between two pools with chunks of two sizes, a pass that is cut short, a block
-  changed behind the stream, a pool that is filled and emptied.
+  changed behind the stream, a pool that is filled and emptied, a copy that is mounted where
+  it arrives and one that the kernel refuses.
 - `tests/block_stream.rs`: the stream between two agents over TLS, with files for devices.
 - `e2e/kind-thin-lvm.sh`: a cluster of its own with two storage nodes, each with a thin pool on
-  a loop device, LVM run from the image of the driver; block volumes among the rest. The nodes of kind share the kernel of the
+  a loop device, LVM run from the image of the driver; block volumes and a migration whose copy does not mount among the rest. The nodes of kind share the kernel of the
   host, and a device-mapper name is unique in a kernel, so the group is named after the node:
   `volumeGroup: vg-{node}`.
 - The machine that runs either needs `dm_thin_pool` and `dm_snapshot`; both scripts load them
@@ -623,6 +636,18 @@ udev in the container and the `--config` above:
     belongs to `runAsUser` and `runAsGroup` of the container, mode unchanged, and the container
     writes to it. The driver sets neither owner nor mode: they are what LVM, or udev of the
     node, gave the node.
+40. **A read-only mount that leaves the device as it is** (LVM 2.03.31, kernel 7.0): a thin
+    snapshot of ext4 and of XFS, each taken of a mounted filesystem, is hashed, mounted and
+    unmounted, and hashed again. With `ro,noload` for ext4 and `ro,norecovery,nouuid` for XFS
+    the hash is the same while a process only writes files. With a file that was deleted while
+    a process has it open, ext4 changes the device all the same (`orphan cleanup on readonly
+    fs` in the log of the kernel), and XFS does not. On a logical volume made read-only with
+    `lvchange -pr` ext4 skips that (`write access unavailable, skipping orphan cleanup`), both
+    filesystems mount, and the hash is the same. `lvchange -pr` and `-prw` work on an active
+    thin volume and fail (5) when the volume is so already. XFS refuses the snapshot with `ro`
+    alone while the filesystem it was taken of is mounted: the two have one uuid. ext4 whose
+    superblock has one bit changed among the incompatible features is refused with `ro,noload`
+    for the checksum of the superblock.
 
 Not tried yet:
 
@@ -634,8 +659,6 @@ Not tried yet:
 ## What is implemented
 
 The pool and its room, the lifecycle of a volume with a filesystem and of one that is a block
-device, giving it to pods, and copies between two thin pools (`src/backend/thin_lvm.rs`, `src/tools.rs`, `src/blocks.rs`). The rest of
-this document is not built:
-
-- **The trial mount of a copy.** Nothing mounts a copy on the node that receives it before the
-  handover: a filesystem that the kernel of that node refuses is found by the pod.
+device, giving it to pods, and copies between two thin pools with their trial mount
+(`src/backend/thin_lvm.rs`, `src/tools.rs`, `src/blocks.rs`, `src/moving.rs`): everything in
+this document.

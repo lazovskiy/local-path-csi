@@ -782,6 +782,51 @@ check "the block volumes are removed with their claims" eventually 120 sh -c "! 
 no_block_volume() { local all="vol\.($RAW_PV|$RAW_ROAM_PV|$RAW_MOVER_PV)"; lacks "$A" "$all" && lacks "$B" "$all"; }
 check "and their logical volumes from the groups of both nodes" eventually 90 no_block_volume
 
+echo "== migration of a volume whose filesystem node B does not mount"
+claim sick thin 100Mi
+kubectl cordon "$B" >/dev/null
+pod sick sick
+check "a pod writes to a volume on ext4 of node A" sh -c "kubectl wait pod/sick --for=condition=Ready --timeout=240s && kubectl exec sick -- sh -c 'echo kept > /data/file && sync'"
+kubectl uncordon "$B" >/dev/null
+SICK_PV="$(jp '{.spec.volumeName}' pvc sick)"
+kubectl delete pod sick --wait >/dev/null
+check "and leaves it: nothing has its device open" eventually 90 is = "" lvs_on "$A" lv_device_open "vol.$SICK_PV"
+# feature <octal byte>: the highest byte of the incompatible features in the superblock of ext4
+# of the volume. With a bit set there, and the checksum of the superblock as it was, no kernel
+# takes the filesystem, as an older kernel does not take the one of a newer.
+feature() {
+  docker exec "$A" sh -c "printf '\\$1' | dd of='/dev/mapper/${GROUP//-/--}-vol.${SICK_PV//-/--}' bs=1 seek=$((1024 + 0x60 + 3)) conv=notrunc,fsync 2>/dev/null"
+}
+check "its superblock is changed to one no kernel takes" feature 200
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: local-path-csi.domik.fi/v1alpha1
+kind: LocalVolumeMigration
+metadata: {name: sick-there}
+spec:
+  claims: [sick]
+  targetNode: $B
+YAML
+SICK_COPY="$SICK_PV-copy-$(lvmig '{.metadata.uid}' sick-there | cut -c1-8)"
+copy_says() { kubectl get localcsiagentoperation "$SICK_COPY" -o jsonpath='{.status.state}: {.status.message}' | grep -Eq -- "$1"; }
+check "node B says that it does not mount the copy of the volume" eventually 180 copy_says "^Failed: node $B does not mount the copy read-only: cannot mount .* as ext4"
+sick_snapshots() { lvs_on "$A" lv_name | grep "^snap\.$SICK_PV\." | sort | xargs; }
+SICK_SNAPSHOTS="$(sick_snapshots)" || true
+check "node A has made one snapshot for it" test "$(wc -w <<<"$SICK_SNAPSHOTS")" = 1
+# The agent tries again every 15 seconds.
+sleep 35
+check "and is asked for no other while node B tries its copy again" is = "$SICK_SNAPSHOTS" sick_snapshots
+check "the copy still does not mount" eventually 30 copy_says '^Failed: .* does not mount the copy read-only'
+check "the migration has not cut over" is = Precopying lvmig '{.status.phase}' sick-there
+check "the volume is on node A still" is = "$A/$A/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$SICK_PV"
+kubectl delete localvolumemigration sick-there --wait >/dev/null
+check "a migration that is deleted takes its copy and its snapshot along" eventually 120 clean "$SICK_PV" "$A" "$B"
+check "the superblock is put back as it was" feature 000
+pod sick sick
+check "a pod on node A has the volume and what was written to it" sh -c "kubectl wait pod/sick --for=condition=Ready --timeout=240s && test \"\$(kubectl exec sick -- cat /data/file)\" = kept && test \"\$(kubectl get pod sick -o jsonpath='{.spec.nodeName}')\" = $A"
+kubectl delete pod sick --wait >/dev/null
+kubectl delete pvc sick --wait >/dev/null
+check "the volume is removed with its claim" eventually 120 lacks "$A" "vol\.$SICK_PV"
+
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
   kubectl get localpathnodes,localpathvolumes,localvolumemigrations,localcsiagentoperations,pv,pvc,pods -A -o wide 2>&1 | tail -60

@@ -76,6 +76,11 @@ impl LogicalVolume {
     pub fn is_thin_pool(&self) -> bool {
         self.attr.starts_with('t')
     }
+
+    /// The volume takes no writes: the second letter of its attributes.
+    pub fn is_read_only(&self) -> bool {
+        self.attr.chars().nth(1) == Some('r')
+    }
 }
 
 /// The metadata of a thin pool: where it keeps which block belongs to which volume.
@@ -684,6 +689,18 @@ mod tests {
         assert_eq!(parse_volumes("").unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(parse_volumes(r#"{"log":[]}"#).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(parse_volumes(r#"{"report":[{"lv":[]}]}"#).unwrap(), []);
+    }
+
+    #[test]
+    fn volume_that_takes_no_writes_is_told_by_its_attributes() {
+        let reported = |attr: &str| {
+            let json = format!(r#"{{"report": [{{"lv": [{{"lv_name": "incoming.pv-1", "lv_attr": "{attr}"}}]}}]}}"#);
+            parse_volumes(&json).unwrap().remove(0)
+        };
+        assert!(reported("Vri-a-tz--").is_read_only());
+        assert!(!reported("Vwi-a-tz--").is_read_only());
+        // Activated read-only by the configuration of LVM: the volume itself is writable.
+        assert!(!reported("VRi-a-tz--").is_read_only());
     }
 
     #[test]

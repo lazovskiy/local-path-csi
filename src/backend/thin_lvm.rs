@@ -20,9 +20,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use super::{Access, Backend, Fill, Lack, Params, Trashed};
 use crate::tools::{self, LogicalVolume};
 use crate::{api, blocks, config, mount, pool, quota};
+use rustix::mount::MountFlags;
 
 /// Where the agent mounts a volume for itself: to set the mode of its root when the volume is
-/// made, and to grow its filesystem. Nothing there counts as a use of the volume.
+/// made, to grow its filesystem, and to try the copy of one. Nothing there counts as a use of
+/// the volume.
 pub const PRIVATE_MOUNTS: &str = "/run/local-path-csi/mounts";
 
 /// The filesystem of a volume whose StorageClass names none.
@@ -69,8 +71,15 @@ const TAG_SEALED: &str = "sealed";
 /// On the copy of a volume that is moving here: the uuid of the snapshot it equals.
 const TAG_BASE: &str = "base=";
 
+/// On the copy of a volume that is moving here: the kernel of this node has mounted its
+/// filesystem.
+const TAG_MOUNTS: &str = "mounts";
+
+/// The tags of a copy that a pass over it makes untrue.
+const PASS_TAGS: [&str; 2] = [TAG_SEALED, TAG_BASE];
+
 /// The tags of a copy. On a volume they are what its arrival left, and go.
-const COPY_TAGS: [&str; 2] = [TAG_SEALED, TAG_BASE];
+const COPY_TAGS: [&str; 3] = [TAG_SEALED, TAG_BASE, TAG_MOUNTS];
 
 /// The tags that make up a passport. The size comes last: it is what tells a volume whose
 /// expansion was completed.
@@ -239,6 +248,19 @@ pub fn mount_options(asked: &[String]) -> io::Result<mount::Options> {
     }
     options.data = data.join(",");
     Ok(options)
+}
+
+/// The mount options a copy is tried with: read-only and with no replay of the journal, which
+/// a device that takes no writes would not allow.
+/// XFS is told to take a filesystem with the uuid of one that is mounted: the volume may have
+/// been here before.
+fn trial_options(filesystem: &str) -> mount::Options {
+    let data = match filesystem {
+        "xfs" => "norecovery,nouuid",
+        "ext4" => "noload",
+        _ => "",
+    };
+    mount::Options { flags: MountFlags::RDONLY, data: data.to_string(), read_only: true }
 }
 
 /// The volumes somebody works on now. The agent, a call of the kubelet and a pass that grows a
@@ -757,7 +779,7 @@ impl blocks::Volumes for ThinLvm {
                 let stale: Vec<String> = found
                     .tags
                     .iter()
-                    .filter(|tag| COPY_TAGS.iter().any(|prefix| tag.starts_with(prefix)))
+                    .filter(|tag| PASS_TAGS.iter().any(|prefix| tag.starts_with(prefix)))
                     .cloned()
                     .collect();
                 self.retag(&path, &[], &stale)?;
@@ -773,6 +795,42 @@ impl blocks::Volumes for ThinLvm {
     fn confirm(&self, volume: &str, token: &str) -> io::Result<()> {
         let _held = hold(self.group(), volume);
         self.retag(&self.path(&format!("{INCOMING}{volume}")), &[format!("{TAG_BASE}{token}")], &[])
+    }
+
+    fn try_mount(&self, volume: &str, filesystem: &str) -> io::Result<Option<io::Error>> {
+        let _held = hold(self.group(), volume);
+        let name = format!("{INCOMING}{volume}");
+        let path = self.path(&name);
+        let Some(found) = self.fresh(&name)? else { return Ok(None) };
+        // In between two snapshots the copy is no filesystem that has to mount.
+        let equals_a_snapshot = tagged(&found.tags, TAG_BASE).is_some();
+        if !equals_a_snapshot || found.tags.iter().any(|tag| tag == TAG_MOUNTS) {
+            return Ok(None);
+        }
+        let copy = self.active(&name)?;
+        let device = self.device(&copy)?;
+        let at = self.mounts.join(volume);
+        std::fs::create_dir_all(&at)?;
+        // What an earlier attempt left there.
+        mount::unmount(&at)?;
+        // A device that takes no writes: ext4 mounted read-only still removes the files that
+        // were deleted while a pod had them open, and the copy would equal no snapshot. An
+        // agent that was stopped in the middle left the device so.
+        if !found.is_read_only() {
+            self.change("lvchange", &["-pr", &path])?;
+        }
+        let mounted = mount::filesystem(&device, &at, filesystem, &trial_options(filesystem));
+        let unmounted = if mounted.is_ok() { mount::unmount(&at) } else { Ok(()) };
+        let _ = std::fs::remove_dir(&at);
+        let writable = self.change("lvchange", &["-prw", &path]);
+        unmounted?;
+        writable?;
+        if let Err(refused) = mounted {
+            let what = format!("cannot mount {} as {filesystem}: {refused}", device.display());
+            return Ok(Some(io::Error::new(refused.kind(), what)));
+        }
+        self.retag(&path, &[TAG_MOUNTS.to_string()], &[])?;
+        Ok(None)
     }
 
     fn copy(&self, volume: &str) -> io::Result<blocks::Copy> {
@@ -1055,7 +1113,7 @@ impl Backend for ThinLvm {
         // copy equals stays: a copy that has to be gone over again starts from there.
         let mut tags = passport_tags(&passport);
         tags.push(TAG_SEALED.to_string());
-        tags.extend(found.tags.iter().filter(|tag| tag.starts_with(TAG_BASE)).cloned());
+        tags.extend(found.tags.iter().filter(|tag| tag.starts_with(TAG_BASE) || *tag == TAG_MOUNTS).cloned());
         let (add, remove) = tag_changes(&found.tags, &tags);
         self.retag(&self.path(&name), &add, &remove)
     }
@@ -1224,6 +1282,24 @@ mod tests {
         assert_eq!(add, ["moves=2", "fs=ext4"]);
         assert_eq!(remove, ["moves=1"], "what is not of a passport stays");
         assert_eq!(tag_changes(&wanted, &wanted), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn copy_is_tried_read_only_and_with_no_replay_of_its_journal() {
+        for (filesystem, data) in [("ext4", "noload"), ("xfs", "norecovery,nouuid")] {
+            let options = trial_options(filesystem);
+            assert!(options.flags.contains(MountFlags::RDONLY) && options.read_only, "{filesystem}");
+            assert_eq!(options.data, data, "{filesystem}");
+        }
+    }
+
+    #[test]
+    fn that_a_copy_mounts_is_kept_over_a_pass_and_is_no_tag_of_the_volume() {
+        assert!(COPY_TAGS.contains(&TAG_MOUNTS) && !PASS_TAGS.contains(&TAG_MOUNTS));
+        let has = vec!["mounts".to_string(), "sealed".to_string(), "kept-by-somebody".to_string()];
+        let (add, remove) = tag_changes(&has, &[]);
+        assert!(add.is_empty());
+        assert_eq!(remove, ["mounts", "sealed"]);
     }
 
     #[test]
