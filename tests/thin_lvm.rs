@@ -820,3 +820,128 @@ fn pool_that_fills_gives_no_snapshot_of_a_volume_in_use_and_then_takes_no_more_v
     assert!(snapshots_of(volume).is_empty());
     remove_pool(name);
 }
+
+/// The size of a block device, as a pod finds it.
+fn device_bytes(device: &Path) -> u64 {
+    use std::io::Seek;
+    fs::File::open(device).unwrap().seek(std::io::SeekFrom::End(0)).unwrap()
+}
+
+/// A file to bind a device at, as the driver makes one where the kubelet tells it.
+fn place(test: &str) -> PathBuf {
+    let path = target(test).join("device");
+    fs::write(&path, "").unwrap();
+    path
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn block_volume_is_given_as_its_device_and_travels_as_any_other() {
+    use std::os::unix::fs::FileExt;
+    let (source, target) = (backend(), other_pool("pool-block"));
+    let volume = "pv-block";
+    let size = 64 * MIB;
+    let mut made = passport(volume, "ext4", size, &[]);
+    made.spec.fs_type = None;
+    made.spec.volume_mode = api::VolumeMode::Block;
+    ensure(&source, &made).unwrap();
+
+    // A device with nothing on it: no filesystem was made, and no block of the pool is taken.
+    let name = format!("vol.{volume}");
+    let tags = reported(&name, "lv_tags").unwrap();
+    assert!(tags.split(',').any(|tag| tag == "block") && !tags.contains("fs="), "{tags}");
+    assert_eq!(reported(&name, "data_percent").as_deref(), Some("0.00"));
+    assert_eq!(source.usage(volume).unwrap().map(|usage| usage.used_bytes), Some(0));
+    let read = api::Passport::parse(&source.passport(volume).unwrap()).unwrap();
+    assert_eq!((read.spec.volume_mode, read.spec.fs_type), (api::VolumeMode::Block, None));
+
+    // It is one or the other: not mounted as a filesystem, as a volume with a filesystem is
+    // not given as a device.
+    let refused = publish(&source, volume, &self::target("block-as-filesystem"), false, &[]).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{refused}");
+    ensure(&source, &passport("pv-block-not", "ext4", 32 * MIB, &[])).unwrap();
+    let refused = source.attach("pv-block-not", &place("block-not"), false).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{refused}");
+    assert!(source.mounted_at(&mountinfo(), "pv-block-not").is_empty());
+    source.remove("pv-block-not").unwrap();
+    assert!(source.mounted_at(&mountinfo(), volume).is_empty());
+
+    // A pod gets the node of the device, bound at a file.
+    let first = place("block-first");
+    source.attach(volume, &first, false).unwrap();
+    assert!(fs::metadata(&first).unwrap().file_type().is_block_device());
+    assert_eq!(device_bytes(&first), size);
+    assert_eq!(source.mounted_at(&mountinfo(), volume), std::slice::from_ref(&first));
+    let written = noise(7, 2 * MIB as usize);
+    let device = fs::OpenOptions::new().read(true).write(true).open(&first).unwrap();
+    device.write_all_at(&written, MIB).unwrap();
+    device.sync_all().unwrap();
+    drop(device);
+
+    // A second pod of the node gets it too, and each is a use of the volume.
+    let second = place("block-second");
+    source.attach(volume, &second, true).unwrap();
+    let mut shown = source.mounted_at(&mountinfo(), volume);
+    shown.sort();
+    assert_eq!(shown, [first.clone(), second.clone()]);
+    let mut read_back = vec![0u8; written.len()];
+    fs::File::open(&second).unwrap().read_exact_at(&mut read_back, MIB).unwrap();
+    assert!(read_back == written);
+    unpublish(&second);
+    assert!(fs::metadata(&second).unwrap().file_type().is_file(), "what the device was bound at is a file again");
+
+    // The volume grows under the pod.
+    let larger = api::Passport { spec: api::LocalPathVolumeSpec { size_bytes: 2 * size, ..made.spec.clone() }, ..made };
+    ensure(&source, &larger).unwrap();
+    assert_eq!(device_bytes(&first), 2 * size);
+
+    // A copy is made while the pod has it; the last pass waits for the pod to let it go.
+    let (whole, received) = pass(&source, &target, volume, false).unwrap();
+    assert_eq!((whole.base.as_deref(), whole.size_bytes), (None, 2 * size));
+    assert!(received.written_bytes >= 2 * MIB && received.written_bytes < size, "{received:?}");
+    let busy = source.snapshot(volume, Some(&whole.token), true).err().expect("the volume is given to a pod");
+    assert_eq!(busy.kind(), ErrorKind::ResourceBusy, "{busy}");
+    assert!(busy.to_string().contains("block-first"), "{busy}");
+    // Nor is it put away or removed while a pod is given it, though nothing has it open.
+    for refused in [source.trash(volume, 4_000_000_000), source.remove(volume)] {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ResourceBusy, "{refused}");
+        assert!(refused.to_string().contains("block-first"), "{refused}");
+    }
+    assert!(source.exists(volume).unwrap());
+    let last_words = noise(8, 4096);
+    let device = fs::OpenOptions::new().write(true).open(&first).unwrap();
+    device.write_all_at(&last_words, 100 * MIB).unwrap();
+    device.sync_all().unwrap();
+    drop(device);
+    unpublish(&first);
+    assert!(source.mounted_at(&mountinfo(), volume).is_empty());
+    let (last, _) = pass(&source, &target, volume, true).unwrap();
+    assert_eq!(last.base.as_deref(), Some(whole.token.as_str()));
+    compare(&source, &target, volume).unwrap();
+
+    // The copy becomes the volume, a block device as the one it was made of.
+    let moved = api::Passport { moves: 1, ..larger.clone() };
+    target.seal_incoming(volume, &moved.to_json()).unwrap();
+    source.remove(volume).unwrap();
+    target.accept(volume).unwrap();
+    ensure(&target, &moved).unwrap();
+    let read = api::Passport::parse(&target.passport(volume).unwrap()).unwrap();
+    assert_eq!((read.spec.volume_mode, read.moves), (api::VolumeMode::Block, 1));
+    let arrived = place("block-arrived");
+    target.attach(volume, &arrived, false).unwrap();
+    assert_eq!(device_bytes(&arrived), 2 * size);
+    let device = fs::File::open(&arrived).unwrap();
+    device.read_exact_at(&mut read_back, MIB).unwrap();
+    assert!(read_back == written);
+    let mut tail = vec![0u8; last_words.len()];
+    device.read_exact_at(&mut tail, 100 * MIB).unwrap();
+    assert!(tail == last_words);
+    // What was never written reads as zeros there too.
+    device.read_exact_at(&mut tail, 40 * MIB).unwrap();
+    assert!(tail.iter().all(|byte| *byte == 0));
+    drop(device);
+    unpublish(&arrived);
+    target.remove(volume).unwrap();
+    remove_pool("pool-block");
+}

@@ -237,6 +237,16 @@ mod tests {
         assert_eq!(spec.csi.unwrap().fs_type, None);
     }
 
+    #[test]
+    fn restored_block_volume_is_given_as_a_device_again() {
+        let mut block = volume(api::Mobility::Pinned, api::AccessMode::ReadWriteOnce);
+        block.spec.volume_mode = api::VolumeMode::Block;
+        let spec = persistent_volume(&block).unwrap().spec.unwrap();
+        assert_eq!(spec.volume_mode.as_deref(), Some("Block"));
+        assert_eq!(spec.mount_options, None);
+        assert_eq!(spec.csi.unwrap().fs_type, None);
+    }
+
     fn affinity(persistent_volume: PersistentVolume) -> (String, Vec<String>) {
         let terms = persistent_volume.spec.unwrap().node_affinity.unwrap().required.unwrap().node_selector_terms;
         let requirement = terms[0].match_expressions.clone().unwrap().remove(0);

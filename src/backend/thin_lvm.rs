@@ -28,6 +28,9 @@ pub const PRIVATE_MOUNTS: &str = "/run/local-path-csi/mounts";
 /// The filesystem of a volume whose StorageClass names none.
 pub const DEFAULT_FILESYSTEM: &str = "ext4";
 
+/// Where the nodes of the devices are.
+const NODES: &str = "/dev";
+
 const VOLUME: &str = "vol.";
 const NEW: &str = "new.";
 const TRASH: &str = "trash.";
@@ -186,6 +189,29 @@ pub fn read_passport(pool: &str, name: &str, volume: &LogicalVolume) -> Option<a
         mount_options,
     };
     Some(api::Passport { name: name.to_string(), spec, moves: tagged(tags, TAG_MOVES)?.parse().ok()? })
+}
+
+/// Where the node of the block device with these numbers is bound. A `Block` volume is given to
+/// a pod as a bind mount of its node: a mount of the filesystem the node is in, whose line in
+/// `mountinfo` names that filesystem and not the device. It is told by what the mount point is.
+fn bound_nodes(mountinfo: &str, device: (u32, u32)) -> Vec<PathBuf> {
+    let Ok(nodes) = std::fs::metadata(NODES) else { return Vec::new() };
+    let filesystem = (rustix::fs::major(nodes.dev()), rustix::fs::minor(nodes.dev()));
+    let is_the_device = |at: &PathBuf| match std::fs::metadata(at) {
+        Ok(found) => {
+            found.file_type().is_block_device()
+                && (rustix::fs::major(found.rdev()), rustix::fs::minor(found.rdev())) == device
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        // A mount point that cannot be looked at is taken for a use of the volume: what is
+        // done to a volume nothing uses is not done on a doubt.
+        Err(_) => true,
+    };
+    pool::mounts_of_device(mountinfo, filesystem).into_iter().filter(is_the_device).collect()
+}
+
+fn busy(volume: &str, at: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, format!("volume {volume} is still given to a pod at {}", at.display()))
 }
 
 /// What it takes to make the tags `has` the tags `wanted` of a passport: the ones to add and
@@ -362,9 +388,17 @@ impl ThinLvm {
         Ok(())
     }
 
-    /// Makes the volume: nothing is under its name until it has its filesystem, with the mode
-    /// of its root, and its passport.
-    fn create(&self, volume: &str, filesystem: &str, size_bytes: u64, mode: u32, tags: &[String]) -> io::Result<()> {
+    /// Makes the volume: with `filesystem`, or as a device with nothing on it when there is
+    /// none to make. Nothing is under its name until it has its passport and, when it has one,
+    /// its filesystem with the mode of its root.
+    fn create(
+        &self,
+        volume: &str,
+        filesystem: Option<&str>,
+        size_bytes: u64,
+        mode: u32,
+        tags: &[String],
+    ) -> io::Result<()> {
         self.drop_unfinished(volume)?;
         let (unfinished, size) = (format!("{NEW}{volume}"), format!("{size_bytes}b"));
         let mut args = vec!["--yes", "--type", "thin", "-V", &size, "--thinpool", &self.settings.thin_pool];
@@ -372,14 +406,17 @@ impl ThinLvm {
         args.extend(tags.iter().flat_map(|tag| ["--addtag", tag.as_str()]));
         args.push(self.group());
         self.change("lvcreate", &args)?;
-        let created = self.active(&unfinished)?;
-        let device = self.device(&created)?;
-        tools::make_filesystem(filesystem, &device)?;
-        // Also the proof that the kernel of this node mounts what was just made, before the
-        // volume has any data.
-        self.privately(volume, &device, filesystem, |root| {
-            std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))
-        })?;
+        // A device that is given as it is reads as zeros: the thin pool zeroes what it hands out.
+        if let Some(filesystem) = filesystem {
+            let created = self.active(&unfinished)?;
+            let device = self.device(&created)?;
+            tools::make_filesystem(filesystem, &device)?;
+            // Also the proof that the kernel of this node mounts what was just made, before the
+            // volume has any data.
+            self.privately(volume, &device, filesystem, |root| {
+                std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))
+            })?;
+        }
         self.change("lvrename", &[self.group(), &unfinished, &format!("{VOLUME}{volume}")])
     }
 
@@ -414,10 +451,24 @@ impl ThinLvm {
         self.retag(&self.path(name), &add, &remove)
     }
 
-    /// Where the device with these numbers is mounted for pods.
+    /// Where the device with these numbers is given to pods: the mounts of its filesystem, and
+    /// the places its node is bound at.
     fn mounts_of(&self, mountinfo: &str, device: (u32, u32)) -> Vec<PathBuf> {
-        let mounts = pool::mounts_of_device(mountinfo, device);
+        let mut mounts = pool::mounts_of_device(mountinfo, device);
+        mounts.extend(bound_nodes(mountinfo, device));
         mounts.into_iter().filter(|at| !at.starts_with(&self.mounts)).collect()
+    }
+
+    /// `Err` while a pod is given the volume. LVM itself does not let go of a device that is
+    /// open, which a mounted one is; but the node of a `Block` volume that is bound for a pod is
+    /// not open until something opens it.
+    fn unused(&self, volume: &str, found: &LogicalVolume) -> io::Result<()> {
+        let Some(device) = found.device else { return Ok(()) };
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+        match self.mounts_of(&mountinfo, device).first() {
+            Some(at) => Err(busy(volume, at)),
+            None => Ok(()),
+        }
     }
 
     /// The thin pool, when it is there. `Err` with the reason when it is there and cannot hold
@@ -811,12 +862,15 @@ impl Backend for ThinLvm {
         let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidInput, what);
         let passport = api::Passport::parse(params.passport)
             .ok_or_else(|| invalid(format!("volume {volume}: its passport is not one")))?;
-        if passport.spec.volume_mode != api::VolumeMode::Filesystem {
-            let what = format!("volume {volume}: volumeMode {:?} is not supported", passport.spec.volume_mode);
-            return Err(io::Error::new(io::ErrorKind::Unsupported, what));
-        }
-        let filesystem = passport.spec.fs_type.as_deref().unwrap_or(DEFAULT_FILESYSTEM);
-        if !tools::FILESYSTEMS.contains(&filesystem) {
+        let filesystem = match passport.spec.volume_mode {
+            api::VolumeMode::Filesystem => Some(passport.spec.fs_type.as_deref().unwrap_or(DEFAULT_FILESYSTEM)),
+            api::VolumeMode::Block => None,
+            api::VolumeMode::Unknown => {
+                let what = format!("volume {volume}: volumeMode {:?} is not supported", passport.spec.volume_mode);
+                return Err(io::Error::new(io::ErrorKind::Unsupported, what));
+            }
+        };
+        if let Some(filesystem) = filesystem.filter(|filesystem| !tools::FILESYSTEMS.contains(filesystem)) {
             return Err(invalid(format!("volume {volume}: no filesystem {filesystem} can be made")));
         }
         // LVM takes sizes in sectors, and rounds them up to the extents of the group itself.
@@ -831,11 +885,16 @@ impl Backend for ThinLvm {
 
     fn remove(&self, volume: &str) -> io::Result<()> {
         let _held = hold(self.group(), volume);
+        let name = format!("{VOLUME}{volume}");
+        let found = self.fresh(&name)?;
+        // Before anything of the volume is touched.
+        if let Some(found) = &found {
+            self.unused(volume, found)?;
+        }
         self.drop_unfinished(volume)?;
         // A snapshot outlives the volume it was made of.
         self.drop_snapshots(volume)?;
-        let name = format!("{VOLUME}{volume}");
-        match self.fresh(&name)? {
+        match found {
             // Fails while something has the volume open: the next pass tries again.
             Some(_) => self.change("lvremove", &["-f", &self.path(&name)]),
             None => Ok(()),
@@ -844,13 +903,16 @@ impl Backend for ThinLvm {
 
     fn trash(&self, volume: &str, expires: u64) -> io::Result<()> {
         let _held = hold(self.group(), volume);
-        self.drop_unfinished(volume)?;
-        self.drop_snapshots(volume)?;
         let name = format!("{VOLUME}{volume}");
         let report = tools::report(self.group(), true)?;
-        let Some(found) = report.volume(&name).filter(|found| found.pool == self.settings.thin_pool) else {
-            return Ok(());
-        };
+        let found = report.volume(&name).filter(|found| found.pool == self.settings.thin_pool);
+        // Before anything of the volume is touched.
+        if let Some(found) = found {
+            self.unused(volume, found)?;
+        }
+        self.drop_unfinished(volume)?;
+        self.drop_snapshots(volume)?;
+        let Some(found) = found else { return Ok(()) };
         let path = self.path(&name);
         // A volume that is not active reports nothing of what it occupies.
         if let Some(used) = report.mapped_bytes(found) {
@@ -934,6 +996,10 @@ impl Backend for ThinLvm {
         let _held = hold(self.group(), volume);
         let name = format!("{VOLUME}{volume}");
         let found = self.active(&name)?;
+        if found.tags.iter().any(|tag| tag == TAG_BLOCK) {
+            let what = format!("volume {volume} is a block device, and is asked for as a filesystem");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+        }
         let filesystem = tagged(&found.tags, TAG_FILESYSTEM).ok_or_else(|| {
             io::Error::other(format!("logical volume {} does not say what filesystem it has", self.path(&name)))
         })?;
@@ -951,6 +1017,18 @@ impl Backend for ThinLvm {
             Ok(()) => Err(error),
             Err(left) => Err(io::Error::other(format!("{error}; the mount could not be removed either: {left}"))),
         }
+    }
+
+    fn attach(&self, volume: &str, target: &Path, read_only: bool) -> io::Result<()> {
+        let _held = hold(self.group(), volume);
+        let found = self.active(&format!("{VOLUME}{volume}"))?;
+        if !found.tags.iter().any(|tag| tag == TAG_BLOCK) {
+            let what = format!("volume {volume} has a filesystem, and is asked for as a block device");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+        }
+        // Read-only is of the mount and is kept there for the next call to find. It does not
+        // keep a pod from writing: the kernel does not look at it when a device is opened.
+        mount::bind(&self.device(&found)?, target, read_only)
     }
 
     fn remount(&self, target: &Path, access: &Access) -> io::Result<()> {
@@ -1089,6 +1167,21 @@ mod tests {
         // The node is the one the volume is found on.
         let expected = api::LocalPathVolumeSpec { node: String::new(), ..passport.spec.clone() };
         assert_eq!(read, api::Passport { name: "pvc-1".into(), spec: expected, moves: 3 });
+    }
+
+    #[test]
+    fn passport_of_a_block_volume_says_so_and_names_no_filesystem() {
+        let mut passport = passport();
+        passport.spec.volume_mode = api::VolumeMode::Block;
+        passport.spec.fs_type = None;
+        passport.spec.mount_options = Vec::new();
+        let tags = passport_tags(&passport);
+        assert!(tags.contains(&"block".to_string()), "{tags:?}");
+        assert!(!tags.iter().any(|tag| tag.starts_with("fs=") || tag.starts_with("options=")), "{tags:?}");
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let read = read_passport("fast", "pvc-1", &logical_volume("vol.pvc-1", &tags)).unwrap();
+        assert_eq!(read.spec.volume_mode, api::VolumeMode::Block);
+        assert_eq!(read.spec.fs_type, None);
     }
 
     #[test]

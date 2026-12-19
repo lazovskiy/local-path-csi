@@ -184,6 +184,13 @@ pub trait Backend: Send + Sync {
         mount::bind(source, target, access.read_only)
     }
 
+    /// Shows the device of a volume that is a block device at the file `target`, where nothing
+    /// is mounted. A pool whose volumes are directories has no such volume.
+    fn attach(&self, volume: &str, _target: &Path, _read_only: bool) -> io::Result<()> {
+        let what = format!("volume {volume} of pool {} is a directory and no block device", self.pool().name);
+        Err(io::Error::new(io::ErrorKind::InvalidInput, what))
+    }
+
     /// Makes the mount of a volume at `target` read-only, or writable again.
     fn remount(&self, target: &Path, access: &Access) -> io::Result<()> {
         mount::set_read_only(target, access.read_only)

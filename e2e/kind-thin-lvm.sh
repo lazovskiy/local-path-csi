@@ -637,6 +637,151 @@ check "the claim that waited gets its volume" kubectl wait pod/late --for=condit
 kubectl delete pod fill late --wait >/dev/null
 kubectl delete pvc fill late --wait >/dev/null
 
+echo "== block volume"
+# block_claim <name> <storage class> <size>
+block_claim() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: $1}
+spec: {accessModes: [ReadWriteOnce], volumeMode: Block, storageClassName: $2, resources: {requests: {storage: $3}}}
+YAML
+}
+# block_pod_on <name> <claim> <node> [<extra fields of the volume>]: a pod of root with the claim
+# as the device /dev/vol, on the node only. The node of a device is of root, whatever fsGroup says.
+block_pod_on() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: $1}
+spec:
+  terminationGracePeriodSeconds: 1
+  nodeSelector: {kubernetes.io/hostname: $3}
+  containers:
+    - {name: app, image: "busybox:1.37", command: [sleep, infinity], volumeDevices: [{name: data, devicePath: /dev/vol}]}
+  volumes: [{name: data, persistentVolumeClaim: {claimName: $2${4:+, $4}}}]
+YAML
+}
+# tagged_on <node> <volume> <pattern>: the logical volume of the volume has a tag that matches.
+tagged_on() { lvs_on "$1" lv_tags "vol.$2" | tr ',' '\n' | grep -Eqx -- "$3"; }
+# untagged_on <node> <volume> <pattern>: it has tags, and none of them matches.
+untagged_on() { local tags; tags="$(lvs_on "$1" lv_tags "vol.$2")" && [ -n "$tags" ] && ! tr ',' '\n' <<<"$tags" | grep -Eqx -- "$3"; }
+# device_md5 <pod> <megabytes>: what the first megabytes of the device read as.
+device_md5() { kubectl exec "$1" -- sh -c "dd if=/dev/vol bs=1M count=$2 2>/dev/null | md5sum | cut -d' ' -f1"; }
+# kubelet_metric <node> <series>: the value of a series of the kubelet of the node, which writes
+# it with an exponent. In the C locale: elsewhere awk may read the number up to its point.
+kubelet_metric() { kubectl get --raw "/api/v1/nodes/$1/proxy/metrics" | LC_ALL=C awk -v series="$2" 'index($0, series) == 1 {printf "%.0f\n", $2}'; }
+block_claim raw thin 100Mi
+block_pod_on raw raw "$A"
+check "a pod with a claim of volumeMode Block starts" running raw
+RAW_PV="$(jp '{.spec.volumeName}' pvc raw)"
+check "its volume is a thin logical volume of the size of the claim" is = "pool104857600" lvs_on "$A" pool_lv,lv_size "vol.$RAW_PV"
+check "that says it is a block device" tagged_on "$A" "$RAW_PV" block
+check "and names no filesystem" untagged_on "$A" "$RAW_PV" 'fs=.*'
+check "the record of the volume says the same" is = "Block/" lv '{.spec.volumeMode}/{.spec.fsType}' "$RAW_PV"
+check "the pod is given a block device of the size of the volume" pod_sh raw 'test -b /dev/vol && test "$(blockdev --getsize64 /dev/vol)" = 104857600'
+check "which reads as zeros: nothing was made on it" is = "$(dd if=/dev/zero bs=1M count=20 2>/dev/null | md5sum | cut -d' ' -f1)" device_md5 raw 20
+check "the pod writes to it" pod_sh raw 'dd if=/dev/urandom of=/dev/vol bs=1M count=20 conv=fsync 2>/dev/null'
+RAW="$(device_md5 raw 20)" || true
+check "and reads it back" test -n "$RAW"
+check "the volume reports what the pool has mapped for it" eventually 60 is -ge 20000000 jp '{.status.usedBytes}' localpathvolume "$RAW_PV"
+check "the kubelet reports the size of the device as the capacity of the volume" eventually 150 is = 104857600 kubelet_metric "$A" 'kubelet_volume_stats_capacity_bytes{namespace="default",persistentvolumeclaim="raw"}'
+block_pod_on raw-reader raw "$A" "readOnly: true"
+check "a second pod of the node gets the device" running raw-reader
+check "and reads what the first one wrote" is = "$RAW" device_md5 raw-reader 20
+check "it cannot write to it: the kubelet gives it the device for reading" sh -c "kubectl exec raw-reader -- dd if=/dev/zero of=/dev/vol bs=4k count=1 conv=fsync 2>&1 | grep -q 'Operation not permitted'"
+check "the first one still can" pod_sh raw 'dd if=/dev/zero of=/dev/vol bs=4k count=1 seek=20000 conv=fsync 2>/dev/null'
+kubectl patch pvc raw --type merge -p '{"spec":{"resources":{"requests":{"storage":"200Mi"}}}}' >/dev/null
+check "the device grows under the pods when the claim does" eventually 120 pod_sh raw 'test "$(blockdev --getsize64 /dev/vol)" = 209715200'
+check "the claim says so" eventually 60 is = 200Mi jp '{.status.capacity.storage}' pvc raw
+kubectl delete pod raw raw-reader --wait >/dev/null
+check "nothing of the volume is mounted on the node when its pods are gone" eventually 60 is = 0 sh -c "docker exec $A cat /proc/self/mountinfo | grep -c '$RAW_PV'"
+block_pod_on raw raw "$A"
+check "a new pod finds what was written" sh -c "kubectl wait pod/raw --for=condition=Ready --timeout=240s && test \"\$(kubectl exec raw -- sh -c 'dd if=/dev/vol bs=1M count=20 2>/dev/null | md5sum | cut -d\" \" -f1')\" = $RAW"
+kubectl delete pod raw --wait >/dev/null
+
+echo "== block volume that follows its pod"
+block_claim raw-roam thin-floating 100Mi
+block_pod_on raw-roam raw-roam "$A"
+check "a pod with a Floating block volume starts" running raw-roam
+RAW_ROAM_PV="$(jp '{.spec.volumeName}' pvc raw-roam)"
+pod_sh raw-roam 'dd if=/dev/urandom of=/dev/vol bs=1M count=30 seek=10 conv=fsync 2>/dev/null' || true
+WHOLE="$(device_md5 raw-roam 100)" || true
+ZEROS="$(dd if=/dev/zero bs=1M count=100 2>/dev/null | md5sum | cut -d' ' -f1)"
+check "it has written to the device" test -n "$WHOLE" -a "$WHOLE" != "$ZEROS"
+kubectl delete pod raw-roam --wait >/dev/null
+block_pod_on raw-roam raw-roam "$B"
+check "a pod that can run on the other node only starts there" running raw-roam
+check "the volume has followed it" is = "$B/$B/1/Ready" lv '{.spec.node}/{.status.node}/{.status.moves}/{.status.phase}' "$RAW_ROAM_PV"
+check "as a thin logical volume of the pool of that node" has "$B" "vol\.$RAW_ROAM_PV"
+check "that is a block device there too" tagged_on "$B" "$RAW_ROAM_PV" block
+check "the whole device reads as it did: what was written, and zeros where nothing was" is = "$WHOLE" device_md5 raw-roam 100
+check "neither node keeps anything half-done" eventually 90 clean "$RAW_ROAM_PV" "$A" "$B"
+kubectl delete pod raw-roam --wait >/dev/null
+
+echo "== migration of a block volume under a pod that writes"
+# raw_mover: a Deployment whose pod writes 60 MiB to its device once, and then a counter to one
+# block of it five times a second.
+raw_mover() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mover}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: mover}}
+  template:
+    metadata: {labels: {app: mover}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: "busybox:1.37"
+          command:
+            - sh
+            - -c
+            - |
+              [ "\$(dd if=/dev/vol bs=5 count=1 2>/dev/null)" = first ] || {
+                dd if=/dev/urandom of=/dev/vol bs=1M seek=1 count=60 conv=fsync 2>/dev/null
+                echo first | dd of=/dev/vol conv=notrunc,fsync 2>/dev/null
+              }
+              i=0
+              while :; do i=\$((i + 1)); echo "\$i" | dd of=/dev/vol bs=4k seek=20000 conv=notrunc,fsync 2>/dev/null; sleep 0.2; done
+          volumeDevices: [{name: data, devicePath: /dev/vol}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: raw-mover}}]
+YAML
+}
+# What the pod wrote once, and the counter it writes.
+raw_blob() { mover_sh 'dd if=/dev/vol bs=1M skip=1 count=60 2>/dev/null | md5sum | cut -d" " -f1'; }
+raw_counter() { mover_sh 'dd if=/dev/vol bs=4k skip=20000 count=1 2>/dev/null | head -1'; }
+block_claim raw-mover thin 200Mi
+kubectl cordon "$B" >/dev/null
+raw_mover
+check "a pod of a Deployment writes to a block volume of node A" eventually 180 mover_ready_on "$A"
+kubectl uncordon "$B" >/dev/null
+RAW_MOVER_PV="$(jp '{.spec.volumeName}' pvc raw-mover)"
+check "it has written what the copy is to bring" eventually 60 is = first mover_sh 'dd if=/dev/vol bs=5 count=1 2>/dev/null'
+RAW_BLOB="$(raw_blob)" || true
+check "and reads it back" test -n "$RAW_BLOB"
+migrate raw-there "$B"
+check "a migration takes the block volume to node B" eventually 300 is = Succeeded lvmig '{.status.phase}' raw-there
+check "the volume is on node B" is = "$B/$B/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$RAW_MOVER_PV"
+check "and so is the pod" eventually 180 mover_ready_on "$B"
+check "it finds what the pod on node A wrote, whole" is = "$RAW_BLOB" raw_blob
+COUNTER="$(raw_counter)" || COUNTER=0
+check "with the counter it wrote there" test "$COUNTER" -gt 0
+check "and goes on writing" eventually 30 is -gt "$COUNTER" raw_counter
+check "neither node keeps anything half-done" eventually 90 clean "$RAW_MOVER_PV" "$A" "$B"
+
+kubectl delete localvolumemigration raw-there --wait >/dev/null
+kubectl delete deployment mover --wait >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc raw raw-roam raw-mover --wait >/dev/null
+check "the block volumes are removed with their claims" eventually 120 sh -c "! kubectl get localpathvolume $RAW_PV $RAW_ROAM_PV $RAW_MOVER_PV 2>/dev/null | grep -q pvc-"
+no_block_volume() { local all="vol\.($RAW_PV|$RAW_ROAM_PV|$RAW_MOVER_PV)"; lacks "$A" "$all" && lacks "$B" "$all"; }
+check "and their logical volumes from the groups of both nodes" eventually 90 no_block_volume
+
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
   kubectl get localpathnodes,localpathvolumes,localvolumemigrations,localcsiagentoperations,pv,pvc,pods -A -o wide 2>&1 | tail -60

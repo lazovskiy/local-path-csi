@@ -354,6 +354,12 @@ pub fn pool_event(pool: &api::PoolStatus) -> events::Notice {
     }
 }
 
+/// Whether what a volume occupies tells how full it is. Not for a block device: what the pool
+/// has mapped for it is what its workload ever wrote, and writes within its size do not fail.
+pub fn fills(passport: Option<&api::Passport>) -> bool {
+    passport.is_none_or(|passport| passport.spec.volume_mode != api::VolumeMode::Block)
+}
+
 /// What is on the disks of the node, for the metrics page: pools, volume directories, trash.
 pub fn samples(
     config: &config::Config,
@@ -374,7 +380,7 @@ pub fn samples(
                     .map(|c| (c.namespace.clone(), c.name.clone())),
                 size_bytes: passport.as_ref().map(|p| p.spec.size_bytes).unwrap_or(0),
                 inode_limit: passport.as_ref().map(|p| p.spec.inode_limit()).unwrap_or(0),
-                usage: backend.usage(&volume).ok().flatten(),
+                usage: backend.usage(&volume).ok().flatten().filter(|_| fills(passport.as_ref())),
                 volume,
             });
         }
@@ -1527,6 +1533,19 @@ mod tests {
         assert!(!snapshots_stay(true, true, true));
         // The ones of a volume at rest hold nothing more, and the volume is leaving.
         assert!(snapshots_stay(true, true, false));
+    }
+
+    #[test]
+    fn what_a_block_volume_occupies_is_not_told_as_how_full_it_is() {
+        let passport = |mode: &str| {
+            let spec = serde_json::json!({"pool": "thin", "sizeBytes": 1 << 30, "node": "a", "dirMode": "0770", "deleteGraceSeconds": 0, "volumeMode": mode});
+            api::Passport { name: "pv-1".into(), spec: serde_json::from_value(spec).unwrap(), moves: 0 }
+        };
+        assert!(fills(Some(&passport("Filesystem"))));
+        // The alert on a volume that is almost full reads the metric this decides on.
+        assert!(!fills(Some(&passport("Block"))));
+        // A volume whose passport cannot be read is measured as before.
+        assert!(fills(None));
     }
 
     #[test]

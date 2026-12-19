@@ -1,7 +1,8 @@
 # Pools on thin LVM
 
 A pool can be a thin pool of LVM instead of a directory. Every volume of such a pool is a thin
-logical volume with a filesystem of its own, ext4 or XFS. This page explains when to use such a
+logical volume with a filesystem of its own, ext4 or XFS, or the device itself for a claim with
+`volumeMode: Block`. This page explains when to use such a
 pool, how to prepare it, and what differs from a directory pool. For how it is built, see the
 [design](design/thin-lvm.md).
 
@@ -12,11 +13,8 @@ wants to can get around: see [Limits of the quota](architecture.md#limits-of-the
 thin pool a volume is a block device. A workload cannot write past the size of its volume or into
 another volume, whatever its privileges are inside the volume.
 
-What a thin pool does not have:
-
-- **`volumeMode: Block`.** Such a claim is refused.
-- **`inodesPerGiB`.** A filesystem has its own number of inodes. A StorageClass with this
-  parameter is refused.
+What a thin pool does not have is `inodesPerGiB`: a filesystem has its own number of inodes. A
+StorageClass with this parameter is refused.
 
 ## Requirements
 
@@ -69,7 +67,9 @@ The group has the same name on every storage node, or a name with the name of th
 `volumeGroup: vg-{node}`. A pool of this backend has no `path`, `quota` or `requireMountpoint`.
 For all values, see the [chart README](../chart/README.md#pools).
 
-With a thin pool in the values, the agent gets `/dev` and `/run/lock/lvm` of the node.
+With a thin pool in the values, the agent gets `/dev` and `/run/lock/lvm` of the node, and the
+directory where the kubelet has block volumes published
+(`<kubeletDir>/plugins/kubernetes.io/csi/volumeDevices`).
 
 The agent checks the pool and reports it in the `LocalPathNode`:
 
@@ -103,6 +103,55 @@ running pod right away, otherwise at the next mount.
 
 **Several pods.** Every pod of a volume gets a mount of its own. A pod gets the volume read-only
 with `readOnly: true` of its volume, not with the mount option `ro`.
+
+## Block volumes
+
+A claim with `volumeMode: Block` gets the logical volume as a device, which a pod names in
+`volumeDevices`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: raw}
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Block
+  storageClassName: local-thin
+  resources: {requests: {storage: 10Gi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: app}
+spec:
+  containers:
+    - name: app
+      image: busybox
+      command: [sleep, infinity]
+      volumeDevices: [{name: data, devicePath: /dev/vol}]
+  volumes: [{name: data, persistentVolumeClaim: {claimName: raw}}]
+```
+
+- **Nothing is made on the device.** A new volume reads as zeros. `fsType` of the StorageClass
+  is not looked at, and `dirMode` changes nothing.
+- **A container of another user than root** opens the device only when the container runtime
+  gives it the device. The runtime makes the node of the device in the pod with the owner and
+  the mode that the node has on the storage node, and `fsGroup` does not change them. Set
+  `device_ownership_from_security_context = true` in the CRI settings of containerd, or the
+  option of the same name of CRI-O: the device then belongs to `runAsUser` and `runAsGroup` of
+  the container.
+- **Several pods** of the node get the same device. A pod with `readOnly: true` of its volume
+  cannot open it for writing.
+- **Expansion.** When you grow the claim, the device grows under the running pods.
+- **Usage** is the blocks that the thin pool holds for the volume, in `status.usedBytes` of its
+  `LocalPathVolume`. It goes down only when the workload discards blocks, and says nothing of
+  how full the volume is: the metric `local_path_csi_volume_used_bytes` and the alert
+  `LocalPathCsiVolumeAlmostFull` are not there for a block volume. The kubelet reports the size
+  of the device as the capacity of the volume, and no usage.
+- **Moves** are the same as for a volume with a filesystem: see below. A copy that is made
+  while the pod runs is made of a snapshot of the device as it is at that moment; the last pass
+  is made when no pod has the device.
+
+A directory pool refuses a claim with `volumeMode: Block`.
 
 ## Volumes that move
 

@@ -30,7 +30,7 @@ pub use self::placement::{Cause, Change, Picture, Wanted, changes, follows_label
 #[cfg(test)]
 pub(crate) use self::relocation::sync_operation;
 pub use self::request::CONTEXT_POOL;
-pub(crate) use self::request::check_access_type;
+pub(crate) use self::request::is_block;
 
 pub struct ControllerService<S> {
     store: Arc<S>,
@@ -591,7 +591,6 @@ mod tests {
             (create_thin("pv-1", filesystem("btrfs", &[]), &[]), "btrfs"),
             // A filesystem of its own has inodes of its own.
             (create_thin("pv-1", mounted(&[]), &[("inodesPerGiB", "1000")]), "inodesPerGiB"),
-            (create_thin("pv-1", block(), &[]), "Block"),
             // The name of the device of the entry in the trash would be longer than the kernel takes.
             (create_thin(&long_name, mounted(&[]), &[]), "volume group vg"),
         ];
@@ -601,6 +600,46 @@ mod tests {
             assert_eq!(error.code(), Code::InvalidArgument, "{word}: {}", error.message());
             assert!(error.message().contains(word), "{word}: {}", error.message());
             assert!(store.get(&name).is_none(), "{word}: nothing is recorded");
+        }
+    }
+
+    #[tokio::test]
+    async fn block_volume_of_a_thin_pool_is_a_device_with_no_filesystem_of_the_driver() {
+        let (service, store) = service_with_a_thin_pool();
+        // Smaller than a filesystem could be, and with a parameter that is of a directory.
+        let mut request = create_thin("pv-1", block(), &[("dirMode", "0750")]);
+        request.capacity_range = Some(csi::CapacityRange { required_bytes: 4 << 20, limit_bytes: 0 });
+        service.create_volume(Request::new(request)).await.unwrap();
+        let spec = store.get("pv-1").unwrap().spec;
+        assert_eq!(spec.volume_mode, api::VolumeMode::Block);
+        assert!(spec.is_device());
+        assert_eq!((spec.fs_type, spec.mount_options.len()), (None, 0));
+
+        // A volume is one or the other, for all who ask.
+        let both = csi::CreateVolumeRequest {
+            volume_capabilities: vec![block(), mounted(&[])],
+            ..create_thin("pv-2", block(), &[])
+        };
+        let error = service.create_volume(Request::new(both)).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument, "{}", error.message());
+        assert!(store.get("pv-2").is_none());
+
+        service.create_volume(Request::new(create_thin("pv-3", mounted(&[]), &[]))).await.unwrap();
+        let validate = |volume: &str, capability: csi::VolumeCapability| {
+            let request = csi::ValidateVolumeCapabilitiesRequest {
+                volume_id: volume.into(),
+                volume_capabilities: vec![capability],
+                ..Default::default()
+            };
+            service.validate_volume_capabilities(Request::new(request))
+        };
+        let confirmed = validate("pv-1", block()).await.unwrap().into_inner();
+        assert_eq!(confirmed.confirmed.map(|c| c.volume_capabilities), Some(vec![block()]));
+        // What was made as one is not given as the other.
+        for (volume, asked, word) in [("pv-1", mounted(&[]), "Block"), ("pv-3", block(), "Filesystem")] {
+            let refused = validate(volume, asked).await.unwrap().into_inner();
+            assert_eq!(refused.confirmed, None, "{volume}");
+            assert!(refused.message.contains(&format!("made with volumeMode {word}")), "{}", refused.message);
         }
     }
 
