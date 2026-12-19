@@ -43,7 +43,7 @@ Every agent metric has the `node` label.
 
 | Metric | Description |
 |---|---|
-| `local_path_csi_volume_moving` | `1` for a volume on its way to another node. Labels: `persistentvolume`, `namespace`, `persistentvolumeclaim`, `source`, `target` and `state` (`Pending`, `Migrating`, `Queued`, `Copying`, `Copied`, `Failed`). `Migrating`: a migration waits for the pods to let the volume go. |
+| `local_path_csi_volume_moving` | `1` for a volume on its way to another node: sent there, or copied there by a migration while its pods run. Labels: `persistentvolume`, `namespace`, `persistentvolumeclaim`, `source`, `target` and `state` (`Pending`, `Migrating`, `Queued`, `Copying`, `Copied`, `Failed`). `Migrating`: a migration waits for the pods to let the volume go. |
 | `local_path_csi_volume_moving_received_bytes` | What has arrived of a volume on its way. The same labels without `state`. Absent in a pool without quota. |
 | `local_path_csi_volumes` | Volumes by `node`, `pool`, `mobility` and `phase`. |
 | `local_path_csi_migration` | `1` for every `LocalVolumeMigration`. Labels: `namespace`, `name`, `target` and `phase` (`Pending` until it is admitted). |
