@@ -379,13 +379,23 @@ pub fn controller(
         "Sum of the sizes of the volumes of the pool, the ones on their way to the node and the ones copied there included.",
         pools.iter().map(|(node, pool)| (pool_label(node, pool), controller::taken_in_pool(volumes, operations, node, pool))),
     );
-    // A volume that is sent to another node than the one that holds its data.
-    let moving: Vec<(&api::LocalPathVolume, &str)> =
-        volumes.iter().filter_map(|v| Some((v, v.destination()?))).collect();
-    // What the node a volume is sent to reports about its copy.
+    // The `Copy` of a migration that copies a volume to another node while its pods run: the
+    // volume is not sent anywhere yet, and is on its way all the same.
+    let warm = |volume: &api::LocalPathVolume| {
+        operations.iter().find(|operation| operation.copies(volume) && operation.chain_open(operations.iter()))
+    };
+    // A volume that is sent to another node than the one that holds its data, or is copied there.
+    let moving: Vec<(&api::LocalPathVolume, &str)> = volumes
+        .iter()
+        .filter_map(|v| Some((v, v.destination().or_else(|| warm(v).map(|copy| copy.spec.node.as_str()))?)))
+        .collect();
+    // What the node a volume is sent or copied to reports about its copy.
     let report = |volume: &api::LocalPathVolume| {
-        let sync = operations.iter().find(|operation| operation.syncs(volume));
-        sync.and_then(|sync| sync.status.as_ref())
+        let operation = match volume.destination() {
+            Some(_) => operations.iter().find(|operation| operation.syncs(volume)),
+            None => warm(volume),
+        };
+        operation.and_then(|operation| operation.status.as_ref())
     };
     let move_labels = |volume: &api::LocalPathVolume, target: &str| -> Labels {
         let claim = volume.spec.claim.as_ref();
@@ -400,7 +410,7 @@ pub fn controller(
     page.family(
         "local_path_csi_volume_moving",
         "gauge",
-        "1 for a volume on its way to another node; state is what the receiving node reports: Pending (nothing yet), Migrating (a migration waits for the pods to let the volume go), Queued, Copying, Copied or Failed.",
+        "1 for a volume on its way to another node: sent there, or copied there by a migration while its pods run; state is what the receiving node reports: Pending (nothing yet), Migrating (a migration waits for the pods to let the volume go), Queued, Copying, Copied or Failed.",
         moving.iter().map(|(volume, target)| {
             let state = report(volume).and_then(|r| r.state).map(|s| format!("{s:?}"));
             // A migration asks for its last pass once the pods have let the volume go.
@@ -732,5 +742,55 @@ mod tests {
         has(&page, r#"local_path_csi_pool_free_bytes{node="silent",pool="default"} 0"#);
         has(&page, r#"local_path_csi_pool_allocated_bytes{node="silent",pool="default"} 48318382080"#);
         has(&page, r#"local_path_csi_pool_free_bytes{node="vanished",pool="default"} 0"#);
+    }
+
+    #[test]
+    fn volume_a_migration_copies_while_its_pods_run_is_on_its_way_from_the_first_pass() {
+        use api::testing::{operation, reported};
+        use api::{OperationType, TransferState};
+
+        let now = 1_795_000_000;
+        let at = |name: &str, node: &str| {
+            let mut volume = volume(name, node, 10 * GIB, api::Mobility::Pinned, Some(api::Phase::Ready));
+            volume.metadata.generation = Some(1);
+            volume
+        };
+        // pv-5 has gone to the node since: its data is there, and the copy is the volume.
+        let volumes = [at("pv-1", "a"), at("pv-2", "a"), at("pv-3", "a"), at("pv-4", "a"), at("pv-5", "b")];
+        let nodes = [node("a", Some(1), now), node("b", Some(1), now)];
+        let copy =
+            |volume: &str| operation(&format!("{volume}-copy"), OperationType::Copy, "b", "migration", volume, 1, "a");
+        let mut copying = reported(copy("pv-1"), TransferState::Copying, None);
+        copying.status.as_mut().unwrap().received_bytes = Some(4096);
+        let operations = [
+            copying,
+            // The agent has not taken this one up.
+            copy("pv-2"),
+            // Called off, and what was copied is removed.
+            reported(copy("pv-3"), TransferState::Copied, Some(now)),
+            reported(
+                operation("pv-3-cancel", OperationType::Cancel, "b", "migration", "pv-3", 1, "a"),
+                TransferState::Completed,
+                Some(now),
+            ),
+            reported(copy("pv-5"), TransferState::Copied, Some(now)),
+        ];
+        let page = controller(&volumes, &nodes, &operations, now, 120);
+
+        let moving = |volume: &str, state: &str| {
+            format!(
+                r#"local_path_csi_volume_moving{{persistentvolume="{volume}",namespace="infra",persistentvolumeclaim="{volume}",source="a",target="b",state="{state}"}} 1"#
+            )
+        };
+        has(&page, &moving("pv-1", "Copying"));
+        has(&page, &moving("pv-2", "Pending"));
+        has(
+            &page,
+            r#"local_path_csi_volume_moving_received_bytes{persistentvolume="pv-1",namespace="infra",persistentvolumeclaim="pv-1",source="a",target="b"} 4096"#,
+        );
+        for still in ["pv-3", "pv-4", "pv-5"] {
+            lacks(&page, &format!(r#"local_path_csi_volume_moving{{persistentvolume="{still}""#));
+            lacks(&page, &format!(r#"local_path_csi_volume_moving_received_bytes{{persistentvolume="{still}""#));
+        }
     }
 }
