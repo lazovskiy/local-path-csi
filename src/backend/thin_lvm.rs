@@ -794,7 +794,14 @@ impl blocks::Volumes for ThinLvm {
 
     fn confirm(&self, volume: &str, token: &str) -> io::Result<()> {
         let _held = hold(self.group(), volume);
-        self.retag(&self.path(&format!("{INCOMING}{volume}")), &[format!("{TAG_BASE}{token}")], &[])
+        let name = format!("{INCOMING}{volume}");
+        let found = self.fresh(&name)?.ok_or_else(|| not_found(format!("volume {volume} has no copy in the pool")))?;
+        // The copy equals one snapshot. A pass that was stopped may still have said that it
+        // equals another, after the next pass had opened the copy.
+        let (base, is_base) = (format!("{TAG_BASE}{token}"), |tag: &&String| tag.starts_with(TAG_BASE));
+        let others: Vec<String> = found.tags.iter().filter(is_base).filter(|tag| **tag != base).cloned().collect();
+        let add = if found.tags.contains(&base) { vec![] } else { vec![base] };
+        self.retag(&self.path(&name), &add, &others)
     }
 
     fn try_mount(&self, volume: &str, filesystem: &str) -> io::Result<Option<io::Error>> {
@@ -1126,12 +1133,16 @@ impl Backend for ThinLvm {
     fn accept(&self, volume: &str) -> io::Result<()> {
         let _held = hold(self.group(), volume);
         let (copy, name) = (format!("{INCOMING}{volume}"), format!("{VOLUME}{volume}"));
-        if self.fresh(&copy)?.is_none() {
+        let Some(found) = self.fresh(&copy)? else {
             // An earlier call got that far.
             return match self.fresh(&name)? {
                 Some(_) => Ok(()),
                 None => Err(not_found(format!("volume {volume} has no copy in the pool"))),
             };
+        };
+        // An agent that was stopped while it tried the copy left it taking no writes.
+        if found.is_read_only() {
+            self.change("lvchange", &["-prw", &self.path(&copy)])?;
         }
         // The tags of the copy go with the next pass over the volume.
         self.change("lvrename", &[self.group(), &copy, &name])

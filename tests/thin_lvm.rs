@@ -1047,3 +1047,41 @@ fn copy_that_the_kernel_does_not_mount_is_told_before_it_is_the_volume() {
     source.remove(volume).unwrap();
     remove_pool("pool-refused");
 }
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn copy_equals_one_snapshot_and_becomes_a_volume_that_takes_writes() {
+    let (source, target) = (backend(), other_pool("pool-settled"));
+    let volume = "pv-settled";
+    let made = passport(volume, "ext4", 64 * MIB, &[]);
+    ensure(&source, &made).unwrap();
+    let (first, _) = pass(&source, &target, volume, true).unwrap();
+    let copy = format!("{}/incoming.{volume}", group());
+
+    // A pass that was stopped says that the copy equals its snapshot after the next pass has
+    // opened the copy: what the next pass says in its turn is all that stays.
+    lvm(&["lvchange", "-qq", "--addtag", "base=stale", &copy]);
+    target.confirm(volume, &first.token).unwrap();
+    let bases =
+        |tags: String| tags.split(',').filter(|tag| tag.starts_with("base=")).map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(bases(tags_of_copy(volume)), [format!("base={}", first.token)]);
+    assert_eq!(target.base(volume).unwrap().as_deref(), Some(first.token.as_str()));
+    // Said twice, it is said once.
+    target.confirm(volume, &first.token).unwrap();
+    assert_eq!(bases(tags_of_copy(volume)), [format!("base={}", first.token)]);
+
+    // An agent that was stopped while it tried the copy left it taking no writes; the copy is
+    // sealed, and becomes the volume.
+    target.seal_incoming(volume, &api::Passport { moves: 1, ..made.clone() }.to_json()).unwrap();
+    lvm(&["lvchange", "-qq", "-pr", &copy]);
+    source.remove(volume).unwrap();
+    target.accept(volume).unwrap();
+    let attr = reported(&format!("vol.{volume}"), "lv_attr").unwrap();
+    assert_eq!(attr.chars().nth(1), Some('w'), "the volume takes writes: {attr}");
+    let at = self::target("settled");
+    publish(&target, volume, &at, false, &[]).unwrap();
+    write_file(&at.join("written"), b"after the handover");
+    unpublish(&at);
+    target.remove(volume).unwrap();
+    remove_pool("pool-settled");
+}
