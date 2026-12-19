@@ -1361,7 +1361,7 @@
       "id": 15,
       "type": "timeseries",
       "title": "Compression of the received volumes: uncompressed bytes per byte on the network",
-      "description": "How well the volume copies compress: bytes rsync sent divided by bytes that crossed the network, over the whole copy. 1 means no gain; 3 means the network carried a third of the data.",
+      "description": "How well the copy of a volume compresses: bytes sent to the node divided by bytes that crossed the network, over all its copies to that node, drawn while the volume is on its way there. 1 means no gain; 3 means the network carried a third of the data.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1378,8 +1378,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node, persistentvolume) (local_path_csi_transfer_uncompressed_bytes_total{node=~\"$node\"}) / (max by (node, persistentvolume) (local_path_csi_transfer_compressed_bytes_total{node=~\"$node\"}) > 0)",
-          "legendFormat": "{{persistentvolume}} on {{node}}",
+          "expr": "(max by (node, persistentvolume) (local_path_csi_transfer_uncompressed_bytes_total{node=~\"$node\"}) / (max by (node, persistentvolume) (local_path_csi_transfer_compressed_bytes_total{node=~\"$node\"}) > 0)) * on (persistentvolume, node) group_left (source, claim) topk by (persistentvolume, node) (1, label_replace(label_join(label_replace(max by (persistentvolume, namespace, exported_namespace, persistentvolumeclaim, source, target) (max_over_time(local_path_csi_volume_moving{target=~\"$node\"}[$__rate_interval])), \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"claim\", \"/\", \"namespace\", \"persistentvolumeclaim\"), \"node\", \"$1\", \"target\", \"(.*)\"))",
+          "legendFormat": "{{claim}} {{source}} → {{node}}",
           "refId": "A"
         }
       ],
