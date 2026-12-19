@@ -1,6 +1,6 @@
 //! The thin-LVM backend against a real volume group.
 //!
-//! Needs root, the programs of LVM and of the filesystems, the `dm_thin_pool` module and a
+//! Needs root, the programs of LVM and of the filesystems, the `dm_thin_pool` and `dm_snapshot` modules and a
 //! volume group named in `$LOCAL_PATH_CSI_TEST_GROUP` with the thin pool `pool` in it, so the
 //! tests are ignored by default; `e2e/thin-lvm.sh` prepares a loop device and runs them.
 

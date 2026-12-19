@@ -20,8 +20,9 @@ What a thin pool does not have:
 
 ## Requirements
 
-- **The kernel module `dm_thin_pool`** is loaded on the storage node. The agent cannot load a
-  module.
+- **The kernel modules `dm_thin_pool` and `dm_snapshot`** are loaded on the storage node. LVM
+  asks for the second before it makes a snapshot, of a thin volume too, and a volume is copied
+  to another node from a snapshot. The agent cannot load a module.
 - **A volume group with a thin pool** on every storage node. You create both; the driver creates
   only the volumes:
 
@@ -80,7 +81,7 @@ kubectl get localpathnodes -o yaml
 |---|---|
 | `Ready` | The pool holds volumes. With `allocatableBytes: 0` and a `message` it is full and takes no more: see [A pool that fills](#a-pool-that-fills). |
 | `Missing` | The node has no such volume group, or the group has no such logical volume. |
-| `Unusable` | The thin pool is there and cannot hold volumes. `message` says why: it is not a thin pool, it cannot be activated, it does not zero new blocks, or it ignores discards. |
+| `Unusable` | The thin pool is there and cannot hold volumes. `message` says why: it is not a thin pool, it cannot be activated, it does not zero new blocks, it ignores discards, or the kernel has no snapshot target (`dm_snapshot` is not loaded). |
 
 A pool that is not `Ready` also gets the `PoolNotReady` event, and one that is full the
 `PoolFull` event.

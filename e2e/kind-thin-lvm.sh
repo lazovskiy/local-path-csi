@@ -10,7 +10,8 @@
 #
 # The nodes of kind share the kernel of the host: the volume groups are ones of the host, named
 # after the nodes of the test and removed at the end. The kernel needs the thin-provisioning
-# target: the script loads dm_thin_pool when it is not there, which takes root.
+# target and the snapshot target: the script loads dm_thin_pool and dm_snapshot when they are
+# not there, which takes root.
 #
 # Env: BUILDER (buildx builder for the image), PREBUILT (test this image instead of building one: a local
 # image or a reference to pull), KIND_IMAGE (node image, selects the Kubernetes version).
@@ -122,9 +123,11 @@ YAML
 }
 running() { kubectl wait "pod/$1" --for=condition=Ready --timeout=240s; }
 
-if ! grep -q '^dm_thin_pool ' /proc/modules; then
-  sudo modprobe dm_thin_pool || { echo "the kernel has no dm_thin_pool module: modprobe dm_thin_pool failed" >&2; exit 1; }
-fi
+for module in dm_thin_pool dm_snapshot; do
+  if ! grep -q "^$module " /proc/modules; then
+    sudo modprobe "$module" || { echo "the kernel has no $module module: modprobe $module failed" >&2; exit 1; }
+  fi
+done
 
 echo "== image"
 if [ -n "${PREBUILT:-}" ]; then

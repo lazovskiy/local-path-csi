@@ -455,6 +455,18 @@ impl ThinLvm {
                 self.path(name)
             ));
         }
+        // LVM asks for this target before it makes a snapshot, of a thin volume too: without
+        // it no volume of the pool could be copied to another node.
+        match tools::has_target("snapshot") {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "the kernel has no snapshot target of device-mapper, and no volume of thin pool {} could be copied to another node: run modprobe dm_snapshot on the node",
+                    self.path(name)
+                ));
+            }
+            Err(error) => return Err(format!("the kernel cannot be asked about its device-mapper targets: {error}")),
+        }
         Ok(Some(thin_pool))
     }
 

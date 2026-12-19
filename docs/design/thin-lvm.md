@@ -65,7 +65,10 @@ A pool is `Unusable` when:
 - the thin pool does not zero the blocks it hands out (`--zero n`): a volume could read what a
   removed volume left there;
 - the thin pool ignores discards (`--discards ignore`): what a volume frees would never come
-  back to the pool.
+  back to the pool;
+- the kernel has no snapshot target (`dm_snapshot` is not loaded; read from `dmsetup targets`):
+  LVM asks for it before it makes a snapshot, of a thin volume too, and no volume of the pool
+  could be copied to another node.
 
 The agent activates the thin pool when it is not active. It creates nothing in the group but its
 own volumes, and touches no logical volume whose name it did not give: see below.
@@ -448,7 +451,8 @@ alerts: `LocalPathCsiPoolLowOnSpace` (less than a tenth of the data free), `Loca
   a loop device, LVM run from the image of the driver. The nodes of kind share the kernel of the
   host, and a device-mapper name is unique in a kernel, so the group is named after the node:
   `volumeGroup: vg-{node}`.
-- The machine that runs either needs `dm_thin_pool`; both scripts load it when it is missing.
+- The machine that runs either needs `dm_thin_pool` and `dm_snapshot`; both scripts load them
+  when they are missing.
 
 ## Assumptions checked
 
@@ -555,6 +559,11 @@ udev in the container and the `--config` above:
     migration waits for the pod to stop, and the migration succeeds with the file whole. A
     volume written up to 96% of the pool closes it for a new claim, and the claim gets its
     volume when the file is removed.
+36. **Without `dm_snapshot` in the kernel no snapshot is made** (LVM 2.03.31, kernel 7.0, the
+    module unloaded): `lvcreate -s` of a thin volume fails with `snapshot: Required
+    device-mapper target(s) not detected in your kernel`, as LVM cannot load the module from
+    the container. A thin volume is still created, and a snapshot made before is activated and
+    removed. `dmsetup targets` has no line `snapshot` then.
 
 Not tried yet:
 

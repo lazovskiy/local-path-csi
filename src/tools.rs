@@ -204,6 +204,17 @@ pub fn parse_mapped(status: &str) -> HashMap<String, u64> {
     status.lines().filter_map(line).collect()
 }
 
+/// Reads `dmsetup targets`: `<target> v<version>` a line, and tells whether `target` is there.
+pub fn parse_targets(targets: &str, target: &str) -> bool {
+    targets.lines().any(|line| line.split_whitespace().next() == Some(target))
+}
+
+/// Whether the kernel has the device-mapper target now. A target comes with a module, and
+/// neither LVM nor the agent can load one from a container.
+pub fn has_target(target: &str) -> io::Result<bool> {
+    Ok(parse_targets(&run("dmsetup", &["targets"])?, target))
+}
+
 /// Whether the node has the volume group. Told from a report of all groups, so that a group
 /// that is not there is an answer and not an error.
 pub fn group_exists(group: &str) -> io::Result<bool> {
@@ -673,6 +684,18 @@ mod tests {
         assert_eq!(parse_volumes("").unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(parse_volumes(r#"{"log":[]}"#).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(parse_volumes(r#"{"report":[{"lv":[]}]}"#).unwrap(), []);
+    }
+
+    #[test]
+    fn target_of_the_kernel_is_found_by_its_whole_name() {
+        let targets =
+            "snapshot-merge   v1.5.0\nsnapshot-origin  v1.9.0\nthin-pool        v1.24.0\nthin             v1.24.0\n";
+        assert!(parse_targets(targets, "thin"));
+        assert!(parse_targets(targets, "thin-pool"));
+        // What LVM asks for before it makes a snapshot, of a thin volume too.
+        assert!(!parse_targets(targets, "snapshot"));
+        assert!(parse_targets(&format!("{targets}snapshot         v1.16.0\n"), "snapshot"));
+        assert!(!parse_targets("", "snapshot"));
     }
 
     #[test]
