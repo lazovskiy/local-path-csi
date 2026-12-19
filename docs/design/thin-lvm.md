@@ -342,7 +342,8 @@ keeps logical volumes, and a source whose pool keeps the volume another way refu
 5. The receiver removes the tag `base` and extends `incoming.<pv>` to the size of the volume.
    When the source starts from nothing, the receiver removes the copy and creates it empty.
 6. The receiver applies the stream. When the stream has ended and is checked, it sets
-   `base=<uuid of the new snapshot>`.
+   `base=<uuid of the new snapshot>` and removes any other `base`: a pass that was stopped may
+   have set its own after this one opened the copy.
 7. The source deactivates the snapshot. It keeps it for the next pass.
 
 A pass that was cut short leaves a copy without `base`, and the next pass sends the whole
@@ -384,17 +385,17 @@ compressed and paced as a copy of files is (`transfer.compression`,
   pass sends the difference; without them, the whole volume. Then the receiver seals the copy
   (the tag `sealed` and the passport) and reports `Copied` with the `token`.
 - **The trial mount.** A copy of a volume with a filesystem is mounted once on the node that
-  receives it, in a directory of the agent, and unmounted: after the first pass of a `Copy`,
-  and after the pass of a `Sync` that had no `Copy` before it. For the mount the logical volume
-  is made read-only (`lvchange -pr`) and writable again after it, and the mount replays no
-  journal (`noload` for ext4, `norecovery,nouuid` for XFS), so the copy stays equal to its
-  snapshot. A copy that an agent left read-only when it was stopped is tried again and made
-  writable by the next attempt. The tag `mounts` on `incoming.<pv>` records it; the tag stays over a pass
-  that sends a difference and goes with a copy that is made anew. When the kernel refuses the
-  filesystem, the attempt fails with `does not mount the copy read-only`, and the copy and its
-  `base` stay. The next attempt tries the copy before it asks the source for anything, so a
-  volume that does not mount costs its node one snapshot and no more. A volume that is a block
-  device is not tried.
+  receives it, in a directory of the agent, and unmounted: after the first pass of a `Copy`, and
+  after the pass of a `Sync` that had no `Copy` before it. For the mount the logical volume is
+  made read-only (`lvchange -pr`) and writable again after it, and the mount replays no journal
+  (`noload` for ext4, `norecovery,nouuid` for XFS), so the copy stays equal to its snapshot. A
+  copy that an agent left read-only when it was stopped is made writable by the next attempt,
+  which tries it again, or by the handover. The tag `mounts` on `incoming.<pv>` records it; the
+  tag stays over a pass that sends a difference and goes with a copy that is made anew. When the
+  kernel refuses the filesystem, the attempt fails with `does not mount the copy read-only`, and
+  the copy and its `base` stay. The next attempt tries the copy before it asks the source for
+  anything, so a volume that does not mount costs its node one snapshot and no more. A volume
+  that is a block device is not tried.
 - **The handover** renames `incoming.<pv>` to `vol.<pv>`.
 
 `verify: Checksum` asks nothing more of this backend: the difference comes from the metadata of
