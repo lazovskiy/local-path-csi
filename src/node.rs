@@ -136,6 +136,17 @@ fn statistics(pools: &backend::Pools, request: &csi::NodeGetVolumeStatsRequest) 
     pool::stats(&path).map_err(missing("statfs"))
 }
 
+/// The size of the device at `path`, when `path` is a block device: a volume that is given to
+/// its pod as one has no filesystem to ask.
+fn device_size(path: &Path) -> std::io::Result<Option<u64>> {
+    use std::io::Seek;
+    use std::os::unix::fs::FileTypeExt;
+    if !std::fs::metadata(path)?.file_type().is_block_device() {
+        return Ok(None);
+    }
+    std::fs::File::open(path)?.seek(std::io::SeekFrom::End(0)).map(Some)
+}
+
 /// Makes the volume of `request` appear at its target path. Everything here waits for a disk.
 fn publish(
     pools: &backend::Pools,
@@ -144,6 +155,14 @@ fn publish(
     request: &csi::NodePublishVolumeRequest,
 ) -> Result<(), Status> {
     let volume = &request.volume_id;
+    // Before anything is looked for on the disk: only a pool of devices has a volume to give
+    // as one.
+    let block = request.volume_capability.as_ref().is_some_and(controller::is_block);
+    if block && !pools.get(pool_name).is_some_and(|pool| pool.blocks().is_some()) {
+        return Err(Status::invalid_argument(format!(
+            "volumeMode Block is not supported: pool {pool_name:?} on node {node_name} has no volumes that are devices"
+        )));
+    }
     let absent =
         || Status::not_found(format!("volume {volume} has no directory in pool {pool_name:?} on node {node_name}"));
     let pool = pools.get(pool_name).filter(|pool| pool.valid_name(volume)).ok_or_else(absent)?;
@@ -156,7 +175,8 @@ fn publish(
     };
     let read_only = pool.read_only(request.readonly, options);
     let target = Path::new(&request.target_path);
-    std::fs::create_dir_all(target).map_err(|e| internal("create", &request.target_path, e))?;
+    let place = if block { device_place(target) } else { std::fs::create_dir_all(target) };
+    place.map_err(|e| internal("create", &request.target_path, e))?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| internal("read", "mountinfo", e))?;
     let plan = plan_for(&mountinfo, &pool.mounted_at(&mountinfo, volume), &source, target, read_only)
         .map_err(|occupied| Status::failed_precondition(occupied.to_string()))?;
@@ -166,6 +186,10 @@ fn publish(
     };
     match plan {
         Publish::Nothing => {}
+        Publish::Bind if block => {
+            pool.attach(volume, target, read_only).map_err(|e| refused("bind the device at", e))?;
+            tracing::info!(volume = %request.volume_id, target = %request.target_path, "published as a device");
+        }
         Publish::Bind => {
             let access = backend::Access { read_only, options };
             pool.mount(volume, &source, target, &access).map_err(|e| refused("mount", e))?;
@@ -180,17 +204,32 @@ fn publish(
     Ok(())
 }
 
+/// Makes the file a device is bound at, when it is not there: the kubelet makes the directory
+/// above it at most.
+fn device_place(target: &Path) -> std::io::Result<()> {
+    if let Some(above) = target.parent() {
+        std::fs::create_dir_all(above)?;
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(target).map(drop)
+}
+
+/// Removes what a volume was shown at, once nothing is mounted there: a directory, or the file
+/// a device was bound at. The kernel removes neither while something is still mounted at it.
+fn remove_place(target: &Path) -> std::io::Result<()> {
+    let is_file = std::fs::symlink_metadata(target).is_ok_and(|found| found.file_type().is_file());
+    // remove_dir, not remove_dir_all: if the unmount silently left the volume in place, its
+    // data must survive.
+    match if is_file { std::fs::remove_file(target) } else { std::fs::remove_dir(target) } {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Takes the volume away from the target path of `request`, and the path with it.
 fn unpublish(request: &csi::NodeUnpublishVolumeRequest) -> Result<(), Status> {
     let target = Path::new(&request.target_path);
     mount::unmount(target).map_err(|e| internal("unmount", &request.target_path, e))?;
-    // remove_dir, not remove_dir_all: if the unmount silently left the volume in place, its
-    // data must survive.
-    match std::fs::remove_dir(target) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(internal("remove", &request.target_path, e)),
-    }
+    remove_place(target).map_err(|e| internal("remove", &request.target_path, e))?;
     tracing::info!(volume = %request.volume_id, target = %request.target_path, "unpublished");
     Ok(())
 }
@@ -236,9 +275,6 @@ impl node_server::Node for NodeService {
         }
         // The mount options of a PersistentVolume are not looked at here: a volume made before
         // they were refused at its creation was published without them and still is.
-        if let Some(capability) = &request.volume_capability {
-            controller::check_access_type(capability)?;
-        }
         let context = request.volume_context.get(controller::CONTEXT_POOL).cloned().unwrap_or_default();
         // From before the volume is read until it is mounted: the node that is sent the volume
         // reads its last copy under the same lock, and so either sees this mount or is seen here.
@@ -278,20 +314,32 @@ impl node_server::Node for NodeService {
             return Err(Status::invalid_argument("volume id and volume path are required"));
         }
         let pools = self.pools.clone();
-        let stats = crate::blocking(move || statistics(&pools, &request)).await?;
         let usage = |unit: volume_usage::Unit, total: u64, available: u64, used: u64| csi::VolumeUsage {
             unit: unit.into(),
             total: total as i64,
             available: available as i64,
             used: used as i64,
         };
-        Ok(Response::new(csi::NodeGetVolumeStatsResponse {
-            usage: vec![
+        let measured = crate::blocking(move || {
+            // After the path is known to show the volume: what the filesystem of `/dev` has
+            // is not what a device has.
+            let stats = statistics(&pools, &request)?;
+            let size = device_size(Path::new(&request.volume_path));
+            Ok::<_, Status>((stats, size.map_err(|e| internal("measure", &request.volume_path, e))?))
+        });
+        let usage = match measured.await? {
+            // A device says how large it is, and nothing of what is written on it.
+            (_, Some(size)) => vec![csi::VolumeUsage {
+                unit: volume_usage::Unit::Bytes.into(),
+                total: size as i64,
+                ..Default::default()
+            }],
+            (stats, None) => vec![
                 usage(volume_usage::Unit::Bytes, stats.total_bytes, stats.available_bytes, stats.used_bytes),
                 usage(volume_usage::Unit::Inodes, stats.total_inodes, stats.free_inodes, stats.used_inodes),
             ],
-            volume_condition: None,
-        }))
+        };
+        Ok(Response::new(csi::NodeGetVolumeStatsResponse { usage, volume_condition: None }))
     }
 
     async fn node_stage_volume(
@@ -462,6 +510,30 @@ mod tests {
         let error = service().node_publish_volume(Request::new(request)).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument, "{}", error.message());
         assert!(error.message().contains("Block"), "{}", error.message());
+    }
+
+    #[test]
+    fn place_of_a_device_is_a_file_and_goes_with_the_volume() {
+        let scratch = std::env::temp_dir().join(format!("local-path-csi-device-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        // The kubelet makes the directories above the target path at most.
+        let target = scratch.join("publish/pv-1/uid-1");
+        device_place(&target).unwrap();
+        assert!(target.is_file());
+        // A second call finds it there, and leaves what is in it.
+        std::fs::write(&target, "kept").unwrap();
+        device_place(&target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        // A file is no device, and has no size to give for one.
+        assert_eq!(device_size(&target).unwrap(), None);
+
+        remove_place(&target).unwrap();
+        assert!(!target.exists());
+        // And again, as the kubelet repeats its call; a directory goes the same way.
+        remove_place(&target).unwrap();
+        remove_place(&scratch.join("publish/pv-1")).unwrap();
+        assert!(!scratch.join("publish/pv-1").exists());
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 
     /// A volume of pool `fast` whose data is on `holder` and that has to be on `node`.

@@ -24,7 +24,7 @@ Every agent metric has the `node` label.
 
 | Metric | Description |
 |---|---|
-| `local_path_csi_volume_size_bytes`, `local_path_csi_volume_used_bytes` | Size and usage of a volume. Labels: `node`, `pool`, `persistentvolume`, `namespace`, `persistentvolumeclaim`. Usage is absent in a pool without quota. |
+| `local_path_csi_volume_size_bytes`, `local_path_csi_volume_used_bytes` | Size and usage of a volume. Labels: `node`, `pool`, `persistentvolume`, `namespace`, `persistentvolumeclaim`. Usage is absent in a pool without quota, and for a volume with `volumeMode: Block`: see [Block volumes](thin-lvm.md#block-volumes). |
 | `local_path_csi_volume_inodes_used`, `local_path_csi_volume_inodes_limit` | Files of a volume, and their limit if there is one. |
 | `local_path_csi_pool_ready` | `1` for a pool that can hold volumes. The `state` label is `Ready`, `Missing` (no such path, or no such thin pool), `NotMountpoint`, `NoQuota` or `Unusable` (a thin pool of LVM that cannot hold volumes). |
 | `local_path_csi_pool_capacity_bytes`, `local_path_csi_pool_allocatable_bytes`, `local_path_csi_pool_available_bytes` | The filesystem of a pool, or the data of a thin pool of LVM: its size, the total size that volumes may add up to, and its free space. The total is `0` for a thin pool that is [full](thin-lvm.md#a-pool-that-fills). |

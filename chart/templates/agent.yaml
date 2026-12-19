@@ -101,6 +101,11 @@ spec:
             # in this directory.
             - name: lvm-locks
               mountPath: /run/lock/lvm
+            # Where the kubelet has a volume of volumeMode Block published: the agent binds the
+            # node of its device at a file there, which the kubelet then shows to the pod.
+            - name: devices
+              mountPath: {{ .Values.kubeletDir }}/plugins/kubernetes.io/csi/volumeDevices
+              mountPropagation: Bidirectional
             # Where the agent mounts a volume for itself: to set the permissions of a new one,
             # and to grow the filesystem of one that pods have only read-only.
             - name: mounts
@@ -154,6 +159,10 @@ spec:
         - name: lvm-locks
           hostPath:
             path: /run/lock/lvm
+            type: DirectoryOrCreate
+        - name: devices
+          hostPath:
+            path: {{ .Values.kubeletDir }}/plugins/kubernetes.io/csi/volumeDevices
             type: DirectoryOrCreate
         - name: mounts
           emptyDir: {}

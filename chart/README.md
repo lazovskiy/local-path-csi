@@ -121,7 +121,9 @@ none: a pod goes to a node that carries the label of its volume. See
 
 A `thinLvm` pool takes `name`, `volumeGroup`, `thinPool` and `overcommit`, and a `directory` pool
 takes the other keys. The install fails on a key of the other backend. With a `thinLvm` pool in
-the values, the agent pods mount `/dev` and `/run/lock/lvm` of the node.
+the values, the agent pods mount `/dev` and `/run/lock/lvm` of the node, and
+`<kubeletDir>/plugins/kubernetes.io/csi/volumeDevices`, where the kubelet has block volumes
+published.
 
 ### StorageClasses
 

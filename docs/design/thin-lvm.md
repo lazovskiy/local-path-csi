@@ -133,10 +133,13 @@ answer is an error, and the volume is not taken for lost.
 
 1. remove `new.<pv>` if an earlier attempt left it;
 2. create the thin volume `new.<pv>` of the size of the volume, with the tags of its passport;
-3. make the filesystem, unless the volume is `Block`;
+3. make the filesystem;
 4. mount it in a private directory of the agent, set the mode of its root to `dirMode`, unmount.
    A filesystem the kernel of the node cannot mount fails here, before the volume has data;
 5. rename `new.<pv>` to `vol.<pv>`.
+
+A `Block` volume skips the steps 3 and 4: it is the device as the thin pool hands it out, which
+reads as zeros.
 
 `NodePublishVolume` never makes a filesystem. A `vol.<pv>` whose filesystem is not what the tags
 say is not repaired and not replaced: the mount fails, and the message says so.
@@ -171,11 +174,11 @@ writable mount), not `resize2fs` or `xfs_growfs`: see [Assumptions checked](#ass
 The tag `size` is written last: an expansion that was interrupted is done again on the next
 pass.
 
-**Remove.** `lvremove`. It fails while something has the volume open, and the next pass tries
-again. The snapshots of the volume go first.
+**Remove.** `lvremove`. It is refused while a pod is given the volume, and fails while something
+else has it open; the next pass tries again. The snapshots of the volume go first.
 
-**Trash.** Record what the volume occupies in the tag `used` (a volume that is not active reports
-nothing), deactivate, switch autoactivation off, rename to `trash.<pv>.<expiry>`. Each step is safe
+**Trash.** Refused while a pod is given the volume. Record what the volume occupies in the tag
+`used` (a volume that is not active reports nothing), deactivate, switch autoactivation off, rename to `trash.<pv>.<expiry>`. Each step is safe
 to repeat. The agent's rules for emptying the trash are those of a directory pool with quota.
 To get a volume back, rename the entry to `vol.<pv>`; the agent brings it back as it does a
 directory.
@@ -206,14 +209,44 @@ mount of its own:
   the volume share. A pod gets a volume read-only with `readOnly` of its volume.
 - A mount that could not be made as asked - the filesystem did not grow, the mount did not
   become read-only - is taken away, and the call fails.
-- A `Block` volume is the device node, bound onto the target path.
-- `NodeUnpublishVolume` unmounts the target path, as today.
+- `NodeUnpublishVolume` unmounts the target path, as today, and removes it: a directory, or
+  the file a device was bound at.
 - `NodeGetVolumeStats` answers for a path that shows the device of the volume, with the figures
   of its filesystem.
 
 **A volume is in use** while its device is mounted anywhere on the node, the private directory
 of the agent (`/run/local-path-csi/mounts`) aside. A mount is told by the device numbers of its line in `mountinfo`, not by the
 name there: the name is the one the device had when it was mounted.
+
+### Block volumes
+
+A `Block` volume is given as the node of its device, bound at the target path
+(`Backend::attach`):
+
+- The target path is a file, which the driver makes: the kubelet makes the directory above it.
+- A volume is given the way it was made. `NodePublishVolume` refuses a `Block` volume asked for
+  as a filesystem and the other way round, and a block device asked of a directory pool, before
+  it looks for anything on the disk. `ValidateVolumeCapabilities` confirms only the mode the
+  volume was made with.
+- **In use.** The line of such a bind in `mountinfo` names the filesystem the node is in
+  (`/dev`), not the device. The mounts of that filesystem are looked at one by one, and the ones
+  whose mount point is a block device with the numbers of the volume are its uses
+  (`bound_nodes` in `src/backend/thin_lvm.rs`). Nothing else tells: a bind does not open the
+  device, and LVM deactivates a volume that is bound and not open.
+- **Read-only** is recorded in the mount and changes nothing for a writer: the kernel does not
+  look at the mount when a device is opened.
+- `NodeGetVolumeStats` gives the size of the device, and no figures of use: the driver does not
+  know what the workload keeps on it. For the same reason the agent does not export
+  `local_path_csi_volume_used_bytes` for a `Block` volume, and the alert
+  `LocalPathCsiVolumeAlmostFull`, which reads it, is not for such a volume: what the pool has
+  mapped is what the workload ever wrote, and a write within the device does not fail for it.
+  `status.usedBytes` of the volume has the figure.
+- Removal and the trash are refused while the node is bound for a pod (`ThinLvm::unused`): LVM
+  holds on only to a device that is open, which a bound node is not.
+- The size, the passport, the trash, the copies and the room of the pool are those of any
+  volume. A snapshot of a `Block` volume under a running pod is made without a word to the
+  workload: there is no filesystem to freeze. The last pass of a move is made, as for any
+  volume, when nothing has the device bound.
 
 Why no staging: with a mount per pod, "in use" is one question with one answer. A staging mount
 stays while a pod that cannot start still wants the volume, as the pod that comes back to the
@@ -227,10 +260,10 @@ not repair needs a human.
 
 | | Directory pool | Thin pool |
 |---|---|---|
-| `csi.storage.k8s.io/fstype` | ignored | `ext4` (default) or `xfs`; anything else is refused, and so is `xfs` for a volume of less than 300 MiB |
+| `csi.storage.k8s.io/fstype` | ignored | `ext4` (default) or `xfs`; anything else is refused, and so is `xfs` for a volume of less than 300 MiB. Not looked at for a `Block` volume |
 | `mountOptions` | refused | passed to the mount, with `discard`; `nodiscard` and `ro` are refused |
 | `volumeMode: Block` | refused | a device |
-| `dirMode` | mode of the directory | mode of the root of the filesystem |
+| `dirMode` | mode of the directory | mode of the root of the filesystem; kept with a `Block` volume, where it changes nothing |
 | `inodesPerGiB` | limit of the quota | refused unless zero: the filesystem has its own |
 | `mobility`, `deleteGracePeriod` | as today | as today |
 
@@ -448,7 +481,7 @@ alerts: `LocalPathCsiPoolLowOnSpace` (less than a tenth of the data free), `Loca
   changed behind the stream, a pool that is filled and emptied.
 - `tests/block_stream.rs`: the stream between two agents over TLS, with files for devices.
 - `e2e/kind-thin-lvm.sh`: a cluster of its own with two storage nodes, each with a thin pool on
-  a loop device, LVM run from the image of the driver. The nodes of kind share the kernel of the
+  a loop device, LVM run from the image of the driver; block volumes among the rest. The nodes of kind share the kernel of the
   host, and a device-mapper name is unique in a kernel, so the group is named after the node:
   `volumeGroup: vg-{node}`.
 - The machine that runs either needs `dm_thin_pool` and `dm_snapshot`; both scripts load them
@@ -564,6 +597,32 @@ udev in the container and the `--config` above:
     device-mapper target(s) not detected in your kernel`, as LVM cannot load the module from
     the container. A thin volume is still created, and a snapshot made before is activated and
     removed. `dmsetup targets` has no line `snapshot` then.
+37. **The node of a device bound at a file** (LVM 2.03.31, kernel 7.0): the line in `mountinfo`
+    has the numbers of the filesystem of `/dev` and the path of the node in it as its root, and
+    the mount point is a block device with the numbers of the volume. The bind does not open
+    the device: its open count stays 0, and `lvchange -an` succeeds with the bind in place. A
+    write through a bind that is read-only succeeds. `lvextend` shows at once in the size read
+    through the bind. The file cannot be removed while the bind is there (`EBUSY`), and is an
+    empty file again after the unmount.
+38. **The kubelet and a block volume** (kind, Kubernetes of `e2e/kind-thin-lvm.sh`): it calls
+    `NodePublishVolume` with a target path under
+    `/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/<pv>/<pod uid>`, of which
+    it has made the directory; binds that path once more at `.../volumeDevices/<pv>/dev/<pod
+    uid>` and sets a loop device on it. The pod gets the node as
+    `root:root 0600`, as LVM of the agent made it on a node without udev: a container of user
+    1000 with `fsGroup` cannot open it. A pod with
+    `readOnly: true` of its volume reads it and cannot open it for writing (`EPERM`). The
+    kubelet asks `NodeGetVolumeStats` for the path and reports the size as the capacity of the
+    volume. After the pods are gone no mount and no file of the volume is left.
+39. **Who owns the device in a pod** (kind, containerd 2.2.0, a local PersistentVolume of
+    `volumeMode: Block` on a loop device, a container of user 1000): the node in the pod has
+    the owner and the mode of the node on the host. With `root:root 0600` the container cannot
+    open it; with `root:disk 0660` it can when `supplementalGroups` or `fsGroup` has the group
+    `disk`, and `fsGroup` changes neither owner nor mode. With
+    `device_ownership_from_security_context = true` in the CRI settings of containerd the node
+    belongs to `runAsUser` and `runAsGroup` of the container, mode unchanged, and the container
+    writes to it. The driver sets neither owner nor mode: they are what LVM, or udev of the
+    node, gave the node.
 
 Not tried yet:
 
@@ -574,10 +633,9 @@ Not tried yet:
 
 ## What is implemented
 
-The pool and its room, the lifecycle of a volume with a filesystem, giving it to pods, and copies
-between two thin pools (`src/backend/thin_lvm.rs`, `src/tools.rs`, `src/blocks.rs`). The rest of
+The pool and its room, the lifecycle of a volume with a filesystem and of one that is a block
+device, giving it to pods, and copies between two thin pools (`src/backend/thin_lvm.rs`, `src/tools.rs`, `src/blocks.rs`). The rest of
 this document is not built:
 
-- **`volumeMode: Block`.** `CreateVolume` refuses it for a thin pool as for a directory pool.
 - **The trial mount of a copy.** Nothing mounts a copy on the node that receives it before the
   handover: a filesystem that the kernel of that node refuses is found by the pod.

@@ -26,24 +26,39 @@ const DEFAULT_DIR_MODE: &str = "0770";
 /// Key of the volume context that tells the agent which pool the volume is in.
 pub const CONTEXT_POOL: &str = "pool";
 
-/// A volume is a directory: it cannot be handed to a pod as a block device. A capability that
-/// does not say how the volume is used is taken for a mount.
-pub(crate) fn check_access_type(capability: &csi::VolumeCapability) -> Result<(), Status> {
-    match capability.access_type {
-        Some(volume_capability::AccessType::Block(_)) => Err(Status::invalid_argument(
+/// Whether the capability asks for the volume as a block device. One that does not say how the
+/// volume is used is taken for a mount.
+pub(crate) fn is_block(capability: &csi::VolumeCapability) -> bool {
+    matches!(capability.access_type, Some(volume_capability::AccessType::Block(_)))
+}
+
+/// A volume that is a directory cannot be handed to a pod as a block device.
+fn check_access_type(capability: &csi::VolumeCapability) -> Result<(), Status> {
+    if is_block(capability) {
+        return Err(Status::invalid_argument(
             "volumeMode Block is not supported: a volume is a directory, use volumeMode Filesystem",
+        ));
+    }
+    Ok(())
+}
+
+/// The volume mode the capabilities ask for: all of them the same one.
+fn volume_mode(capabilities: &[csi::VolumeCapability]) -> Result<api::VolumeMode, Status> {
+    match capabilities.iter().filter(|capability| is_block(capability)).count() {
+        0 => Ok(api::VolumeMode::Filesystem),
+        all if all == capabilities.len() => Ok(api::VolumeMode::Block),
+        _ => Err(Status::invalid_argument(
+            "a volume is a block device or a filesystem, and the capabilities ask for both",
         )),
-        Some(volume_capability::AccessType::Mount(_)) | None => Ok(()),
     }
 }
 
-/// What a volume of any pool may be asked to do: to be mounted, on one node.
+/// What a volume of any pool may be asked to do: to be given to pods of one node.
 pub(super) fn check_access(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
     if capabilities.is_empty() {
         return Err(Status::invalid_argument("volume capabilities are required"));
     }
     for capability in capabilities {
-        check_access_type(capability)?;
         // A volume on one node cannot be mounted on several nodes at once.
         let mode = capability.access_mode.as_ref().map(|m| m.mode()).unwrap_or(access_mode::Mode::Unknown);
         match mode {
@@ -75,6 +90,7 @@ fn mount_flags(capabilities: &[csi::VolumeCapability]) -> Vec<String> {
 /// What a volume that is a directory may be asked to do: to be bind-mounted as it is, on one
 /// node.
 pub(super) fn check_capabilities(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
+    capabilities.iter().try_for_each(check_access_type)?;
     check_access(capabilities)?;
     // The options of a mount are those of the filesystem of the pool, which the driver does
     // not mount: taking them and applying none would be a silent lie.
@@ -116,6 +132,12 @@ pub(super) fn check_capabilities_of(
         return check_capabilities(capabilities);
     }
     check_access(capabilities)?;
+    let (asked, is) = (volume_mode(capabilities)?, volume.spec.volume_mode);
+    if asked != is {
+        return Err(Status::invalid_argument(format!(
+            "the volume was made with volumeMode {is:?}, and volumeMode {asked:?} is asked for"
+        )));
+    }
     check_mount_options(&mount_flags(capabilities))
 }
 
@@ -145,6 +167,11 @@ pub(super) fn fit(
                 return Err(invalid(format!(
                     "parameter {PARAM_INODES_PER_GIB}: pool {pool_name} makes a filesystem for every volume, which has its own number of inodes; remove the parameter"
                 )));
+            }
+            if volume_mode(capabilities)? == api::VolumeMode::Block {
+                // A device as it is: no filesystem of the driver, and so nothing to mount.
+                spec.volume_mode = api::VolumeMode::Block;
+                return Ok(());
             }
             let asked = capabilities.iter().find_map(|capability| match &capability.access_type {
                 Some(volume_capability::AccessType::Mount(mount)) if !mount.fs_type.is_empty() => Some(&mount.fs_type),

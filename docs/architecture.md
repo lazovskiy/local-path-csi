@@ -165,7 +165,8 @@ the volume in its tags. See [Pools on thin LVM](thin-lvm.md#the-trash).
 - Only `ReadWriteOnce` and `ReadWriteOncePod` access modes are accepted.
 - The StorageClass must use `volumeBindingMode: WaitForFirstConsumer`. The volume is created on
   the node that the scheduler picked for its first pod.
-- `volumeMode: Block` is refused.
+- In a directory pool, `volumeMode: Block` is refused. In a thin pool of LVM such a claim gets
+  its volume as a device: see [Block volumes](thin-lvm.md#block-volumes).
 - In a directory pool, a claim of a StorageClass with `mountOptions` is refused. You mount the
   filesystem of the pool yourself, with your own options. In a thin pool of LVM every volume has
   a filesystem of its own, and the StorageClass names its type and its mount options. See
