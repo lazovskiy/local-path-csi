@@ -119,8 +119,8 @@ hence the base64. The PersistentVolume that is created again for a
 [restored volume](../volume-lifecycle.md#approve-a-restored-volume) gets its mount options from
 there. `CreateVolume` refuses mount options whose tag would be longer than 1024 characters.
 
-Other tags the driver writes: `used=<bytes>` on an entry of the trash, `sealed`, `base=<uuid>`
-and `mounts` on an incoming copy.
+Other tags the driver writes: `used=<bytes>` on an entry of the trash, `sealed`, `base=<uuid>`,
+`pass=<name>` and `mounts` on an incoming copy.
 
 ## Lifecycle of a volume
 
@@ -224,6 +224,10 @@ A `Block` volume is given as the node of its device, bound at the target path
 (`Backend::attach`):
 
 - The target path is a file, which the driver makes: the kubelet makes the directory above it.
+- **Which node is bound.** `/dev/dm-<minor>` when it is there and is that device (`kernel_node`),
+  and else the node LVM of the agent made in `/dev/mapper`. The runtime gives the pod the owner
+  and the mode of the node that is bound. On a node with udev the first is the node its rules
+  apply to (`root:disk 0660`), while the second is made without udev and belongs to root alone.
 - A volume is given the way it was made. `NodePublishVolume` refuses a `Block` volume asked for
   as a filesystem and the other way round, and a block device asked of a directory pool, before
   it looks for anything on the disk. `ValidateVolumeCapabilities` confirms only the mode the
@@ -339,11 +343,14 @@ keeps logical volumes, and a source whose pool keeps the volume another way refu
    reserved when the turn comes - an agent died in the middle - is released first.
 4. The source answers with the uuid of the new snapshot, the snapshot the difference starts
    from, and the size of the volume. Then it sends the stream.
-5. The receiver removes the tag `base` and extends `incoming.<pv>` to the size of the volume.
-   When the source starts from nothing, the receiver removes the copy and creates it empty.
+5. The receiver removes the tag `base`, sets `pass=<a name of this pass alone>` in place of the
+   one that was there, and extends `incoming.<pv>` to the size of the volume. When the source
+   starts from nothing, the receiver removes the copy and creates it empty, with that tag.
 6. The receiver applies the stream. When the stream has ended and is checked, it sets
-   `base=<uuid of the new snapshot>` and removes any other `base`: a pass that was stopped may
-   have set its own after this one opened the copy.
+   `base=<uuid of the new snapshot>` and removes any other `base` - when the copy still has the
+   `pass` of this pass. A pass that was stopped may get here after the next one has opened the
+   copy and written a part of its stream: it is refused, and the copy stays equal to no
+   snapshot.
 7. The source deactivates the snapshot. It keeps it for the next pass.
 
 A pass that was cut short leaves a copy without `base`, and the next pass sends the whole
@@ -425,10 +432,14 @@ volumes and then fails them; one whose metadata is full needs a repair with its 
 The agent reads `data_percent`, `metadata_percent` and `lv_metadata_size` of the thin pool with
 every report of the group (`Backend::fill`), and goes by two levels of each (`backend::Fill`):
 
-| The pool is | Data written | Metadata written |
-|---|---|---|
-| short of room | 90% | 60% |
-| full | 95% | 70% |
+| The pool is | Data written | Metadata written | In the values of the pool |
+|---|---|---|---|
+| short of room | 90% | 60% | `data.reclaimAt`, `metadata.reclaimAt` |
+| full | 95% | 70% | `data.closeAt`, `metadata.closeAt` |
+
+These are the levels of a pool that sets none (`config::FillLimits`). The configuration is
+refused unless `reclaimAt` is above 0 and below `closeAt`, `closeAt` of the data below 100 and
+`closeAt` of the metadata below 75.
 
 LVM itself makes no thin volume and no snapshot in a pool with all its data written, or with
 less than a quarter of its metadata left (less than 4 MiB when the metadata is larger than
@@ -649,8 +660,20 @@ udev in the container and the `--config` above:
     alone while the filesystem it was taken of is mounted: the two have one uuid. ext4 whose
     superblock has one bit changed among the incompatible features is refused with `ro,noload`
     for the checksum of the superblock.
+41. **The nodes of a device on a storage node with udev** (Ubuntu 26.04, kernel 7.0, the agent
+    with `/dev` of the node): the node LVM of the agent makes, `/dev/mapper/<group>-vol.<pv>`,
+    is `root:root 0600`, and `/dev/dm-<minor>` of the same device is `root:disk 0660`. A pod of
+    user 1000 with `fsGroup: 2000` that is given the first cannot open it.
+42. **A pod of another user than root and the node of the kernel** (kind, where nobody makes
+    `/dev/dm-<minor>` of a new device): the pod is given the node of `/dev/mapper`, and a
+    container of user 1000 with the group `disk` cannot open it. With `/dev/dm-<minor>` made
+    by hand as udev makes it (`root:disk 0660`), a container of user 1000 with `fsGroup: 6`
+    gets the device as `root:disk 0660` and writes to it; `mountinfo` names `/dm-<minor>` for
+    both mounts of the kubelet, and nothing of the volume is mounted after the pod is gone.
 
 Not tried yet:
+
+- a pod of another user than root with a block volume on a storage node with udev;
 
 - a node that sees the device of the group by several paths (multipath);
 - a pool that fills while a copy is received;

@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{FutureExt, StreamExt};
@@ -1154,10 +1154,15 @@ async fn block_pass(
         return Err(CopyError::OtherBase { node: fetch.source.clone(), sent: described.base, have });
     }
     let (whole, size_bytes) = (described.base.is_none(), described.size_bytes);
+    // A name of this pass alone: one that is stopped must not speak for the copy after the
+    // next one has opened it.
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+    let pass = format!("{}.{}", std::process::id(), PASSES.fetch_add(1, Ordering::Relaxed));
     // From here on the copy equals no snapshot, until the pass is complete and checked.
     let device = of_copy(pool, {
         let name = name.clone();
-        move |volumes| volumes.open(&name, size_bytes, whole)
+        let pass = pass.clone();
+        move |volumes| volumes.open(&name, size_bytes, whole, &pass)
     })
     .await?;
     let received = stream
@@ -1169,7 +1174,7 @@ async fn block_pass(
         .await
         .map_err(pulled)?;
     let token = described.token.clone();
-    of_copy(pool, move |volumes| volumes.confirm(&name, &token)).await?;
+    of_copy(pool, move |volumes| volumes.confirm(&name, &token, &pass)).await?;
     Ok((described.token, received))
 }
 

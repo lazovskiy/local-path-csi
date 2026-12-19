@@ -31,7 +31,7 @@ capabilities:
 {{- $backend := .backend | default "directory" }}
 {{- $pool := dict "name" $name }}
 {{- if eq $backend "directory" }}
-{{- range $key := list "volumeGroup" "thinPool" }}
+{{- range $key := list "volumeGroup" "thinPool" "data" "metadata" }}
 {{- if hasKey $entry $key }}{{ fail (printf "pools[%s].%s is of the thinLvm backend, and the pool is a directory" $name $key) }}{{ end }}
 {{- end }}
 {{- $_ := set $pool "path" (required "pools[].path is required" .path) }}
@@ -44,6 +44,16 @@ capabilities:
 {{- $_ := set $pool "backend" $backend }}
 {{- $_ := set $pool "volumeGroup" (required "pools[].volumeGroup is required with backend thinLvm" .volumeGroup) }}
 {{- $_ := set $pool "thinPool" (required "pools[].thinPool is required with backend thinLvm" .thinPool) }}
+{{- range $what := list "data" "metadata" }}
+{{- if hasKey $entry $what }}
+{{- $levels := dict }}
+{{- range $level, $percent := get $entry $what }}
+{{- if not (has $level (list "reclaimAt" "closeAt")) }}{{ fail (printf "pools[%s].%s.%s: reclaimAt or closeAt is expected" $name $what $level) }}{{ end }}
+{{- $_ := set $levels $level ($percent | float64) }}
+{{- end }}
+{{- $_ := set $pool $what $levels }}
+{{- end }}
+{{- end }}
 {{- else }}
 {{- fail (printf "pools[%s].backend is %s: directory or thinLvm is expected" $name $backend) }}
 {{- end }}

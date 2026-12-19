@@ -70,16 +70,19 @@ const TAG_USED: &str = "used=";
 const TAG_SEALED: &str = "sealed";
 /// On the copy of a volume that is moving here: the uuid of the snapshot it equals.
 const TAG_BASE: &str = "base=";
+/// On the copy of a volume that is moving here: the pass that opened it last, the only one that
+/// may say what the copy equals.
+const TAG_PASS: &str = "pass=";
 
 /// On the copy of a volume that is moving here: the kernel of this node has mounted its
 /// filesystem.
 const TAG_MOUNTS: &str = "mounts";
 
 /// The tags of a copy that a pass over it makes untrue.
-const PASS_TAGS: [&str; 2] = [TAG_SEALED, TAG_BASE];
+const PASS_TAGS: [&str; 3] = [TAG_SEALED, TAG_BASE, TAG_PASS];
 
 /// The tags of a copy. On a volume they are what its arrival left, and go.
-const COPY_TAGS: [&str; 3] = [TAG_SEALED, TAG_BASE, TAG_MOUNTS];
+const COPY_TAGS: [&str; 4] = [TAG_SEALED, TAG_BASE, TAG_MOUNTS, TAG_PASS];
 
 /// The tags that make up a passport. The size comes last: it is what tells a volume whose
 /// expansion was completed.
@@ -217,6 +220,18 @@ fn bound_nodes(mountinfo: &str, device: (u32, u32)) -> Vec<PathBuf> {
         Err(_) => true,
     };
     pool::mounts_of_device(mountinfo, filesystem).into_iter().filter(is_the_device).collect()
+}
+
+/// The node the kernel names the device-mapper device with these numbers by, in `nodes`: `dm-N`.
+/// On a node with udev it is the one the rules of the node are applied to - the group `disk`
+/// and its mode - while the node LVM makes without udev belongs to root alone. `None` where
+/// there is no such node, or it is not that device: in a container whose `/dev` nobody fills.
+fn kernel_node(nodes: &Path, numbers: (u32, u32)) -> Option<PathBuf> {
+    let node = nodes.join(format!("dm-{}", numbers.1));
+    let found = std::fs::metadata(&node).ok()?;
+    let is_the_device = found.file_type().is_block_device()
+        && (rustix::fs::major(found.rdev()), rustix::fs::minor(found.rdev())) == numbers;
+    is_the_device.then_some(node)
 }
 
 fn busy(volume: &str, at: &Path) -> io::Error {
@@ -549,7 +564,7 @@ impl ThinLvm {
         let now = self.fill().ok().flatten();
         let key = self.path(&self.settings.thin_pool);
         let mut closed = CLOSED.lock().unwrap_or_else(PoisonError::into_inner);
-        let lack = Fill::closed(closed.get(&key).copied(), now.as_ref());
+        let lack = Fill::closed_by(&self.settings.fill, closed.get(&key).copied(), now.as_ref());
         match lack {
             Some(lack) => closed.insert(key, lack),
             None => closed.remove(&key),
@@ -565,12 +580,12 @@ impl ThinLvm {
         let (what, short, way_out) = match lack {
             Lack::Data => (
                 "data",
-                Fill::SHORT_OF_DATA,
+                self.settings.fill.short_of_data,
                 format!("free some of it, or extend the pool with lvextend -L +<size> {path}"),
             ),
             Lack::Metadata => (
                 "metadata",
-                Fill::SHORT_OF_METADATA,
+                self.settings.fill.short_of_metadata,
                 format!("extend it with lvextend --poolmetadatasize +<size> {path}"),
             ),
         };
@@ -583,8 +598,8 @@ impl ThinLvm {
     /// Why no snapshot is made of a volume in use, in a pool that is short of what it `lack`s.
     fn no_snapshot(&self, lack: Lack) -> String {
         let (what, short) = match lack {
-            Lack::Data => ("data", Fill::SHORT_OF_DATA),
-            Lack::Metadata => ("metadata", Fill::SHORT_OF_METADATA),
+            Lack::Data => ("data", self.settings.fill.short_of_data),
+            Lack::Metadata => ("metadata", self.settings.fill.short_of_metadata),
         };
         format!(
             "thin pool {} has less than {}% of its {what} left: no copy is made of a volume in use until it has room",
@@ -667,7 +682,7 @@ impl blocks::Volumes for ThinLvm {
             }
             // A snapshot of a volume in use keeps every block the volume writes over from then
             // on. One of a volume that nothing has mounted keeps nothing more.
-            if let Some(lack) = self.fill()?.and_then(|fill| fill.short()) {
+            if let Some(lack) = self.fill()?.and_then(|fill| fill.short_by(&self.settings.fill)) {
                 return Err(io::Error::new(io::ErrorKind::StorageFull, self.no_snapshot(lack)));
             }
         }
@@ -754,12 +769,13 @@ impl blocks::Volumes for ThinLvm {
         Ok(found.and_then(|found| tagged(&found.tags, TAG_BASE).map(str::to_string)))
     }
 
-    fn open(&self, volume: &str, size_bytes: u64, whole: bool) -> io::Result<PathBuf> {
+    fn open(&self, volume: &str, size_bytes: u64, whole: bool, pass: &str) -> io::Result<PathBuf> {
         let _held = hold(self.group(), volume);
         let name = format!("{INCOMING}{volume}");
         let path = self.path(&name);
         // LVM takes sizes in sectors.
         let size = format!("{}b", size_bytes.div_ceil(512) * 512);
+        let opened = format!("{TAG_PASS}{pass}");
         let mut found = self.fresh(&name)?;
         if whole && found.is_some() {
             // What the copy has is of no snapshot the other node knows: it starts empty.
@@ -769,20 +785,23 @@ impl blocks::Volumes for ThinLvm {
         match found {
             None => {
                 let pool = &self.settings.thin_pool;
+                let (group, tag) = (self.group(), opened.as_str());
                 self.change(
                     "lvcreate",
-                    &["--yes", "--type", "thin", "-V", &size, "--thinpool", pool, "-n", &name, self.group()],
+                    &["--yes", "--type", "thin", "-V", &size, "--thinpool", pool, "-n", &name, "--addtag", tag, group],
                 )?;
             }
             Some(found) => {
-                // From here on the copy is in between two snapshots, and equal to neither.
+                // From here on the copy is in between two snapshots, and equal to neither; and
+                // it is of this pass, whatever a pass before it has yet to say.
                 let stale: Vec<String> = found
                     .tags
                     .iter()
-                    .filter(|tag| PASS_TAGS.iter().any(|prefix| tag.starts_with(prefix)))
+                    .filter(|tag| PASS_TAGS.iter().any(|prefix| tag.starts_with(prefix)) && **tag != opened)
                     .cloned()
                     .collect();
-                self.retag(&path, &[], &stale)?;
+                let add = if found.tags.contains(&opened) { vec![] } else { vec![opened] };
+                self.retag(&path, &add, &stale)?;
                 if found.size_bytes < size_bytes {
                     self.change("lvextend", &["-L", &size, &path])?;
                 }
@@ -792,12 +811,16 @@ impl blocks::Volumes for ThinLvm {
         self.device(&copy)
     }
 
-    fn confirm(&self, volume: &str, token: &str) -> io::Result<()> {
+    fn confirm(&self, volume: &str, token: &str, pass: &str) -> io::Result<()> {
         let _held = hold(self.group(), volume);
         let name = format!("{INCOMING}{volume}");
         let found = self.fresh(&name)?.ok_or_else(|| not_found(format!("volume {volume} has no copy in the pool")))?;
-        // The copy equals one snapshot. A pass that was stopped may still have said that it
-        // equals another, after the next pass had opened the copy.
+        // A pass that was stopped gets here after the next one has opened the copy: what it
+        // wrote is not all the copy holds any more, and the copy equals no snapshot.
+        if !found.tags.contains(&format!("{TAG_PASS}{pass}")) {
+            let what = format!("the copy of volume {volume} has been opened by another pass since");
+            return Err(io::Error::other(what));
+        }
         let (base, is_base) = (format!("{TAG_BASE}{token}"), |tag: &&String| tag.starts_with(TAG_BASE));
         let others: Vec<String> = found.tags.iter().filter(is_base).filter(|tag| **tag != base).cloned().collect();
         let add = if found.tags.contains(&base) { vec![] } else { vec![base] };
@@ -897,6 +920,10 @@ impl Backend for ThinLvm {
             metadata_percent: metadata.percent,
             metadata_bytes: metadata.size_bytes,
         }))
+    }
+
+    fn fill_limits(&self) -> config::FillLimits {
+        self.settings.fill
     }
 
     fn valid_name(&self, volume: &str) -> bool {
@@ -1091,9 +1118,13 @@ impl Backend for ThinLvm {
             let what = format!("volume {volume} has a filesystem, and is asked for as a block device");
             return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         }
+        let made_here = self.device(&found)?;
+        // The pod gets the owner and the mode of the node that is bound: the ones udev of the
+        // node gave, where there is udev, and not the ones of the node LVM made here.
+        let node = found.device.and_then(|numbers| kernel_node(Path::new(NODES), numbers)).unwrap_or(made_here);
         // Read-only is of the mount and is kept there for the next call to find. It does not
         // keep a pod from writing: the kernel does not look at it when a device is opened.
-        mount::bind(&self.device(&found)?, target, read_only)
+        mount::bind(&node, target, read_only)
     }
 
     fn remount(&self, target: &Path, access: &Access) -> io::Result<()> {

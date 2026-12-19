@@ -117,9 +117,13 @@ none: a pod goes to a node that carries the label of its volume. See
 | `pools[].volumeGroup` | none, required with `thinLvm` | Volume group of a `thinLvm` pool. `{node}` in it stands for the name of the node. |
 | `pools[].thinPool` | none, required with `thinLvm` | Thin pool in the volume group. You create it. |
 | `pools[].overcommit` | `1.0` | The sizes of all volumes in the pool may add up to the size of the filesystem, or of the thin pool, times this number. |
+| `pools[].data.reclaimAt` | `90` | Percent of the data of a `thinLvm` pool that is written from which the agent removes the trash before it expires and starts no copy of a volume that a pod uses. Above 0 and below `closeAt`. |
+| `pools[].data.closeAt` | `95` | Percent of the data from which the pool takes no more volumes, until it is below `reclaimAt` again. Below 100. |
+| `pools[].metadata.reclaimAt` | `60` | The same as `data.reclaimAt`, for the metadata of the thin pool. |
+| `pools[].metadata.closeAt` | `70` | The same as `data.closeAt`, for the metadata. Below 75. See [A pool that fills](https://github.com/lazovskiy/local-path-csi/blob/main/docs/thin-lvm.md#a-pool-that-fills). |
 | `projectIdBase` | `1000000` | First project ID for volumes. |
 
-A `thinLvm` pool takes `name`, `volumeGroup`, `thinPool` and `overcommit`, and a `directory` pool
+A `thinLvm` pool takes `name`, `volumeGroup`, `thinPool`, `overcommit`, `data` and `metadata`, and a `directory` pool
 takes the other keys. The install fails on a key of the other backend. With a `thinLvm` pool in
 the values, the agent pods mount `/dev` and `/run/lock/lvm` of the node, and
 `<kubeletDir>/plugins/kubernetes.io/csi/volumeDevices`, where the kubelet has block volumes

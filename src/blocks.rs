@@ -158,12 +158,15 @@ pub trait Volumes: Send + Sync {
     /// and it equals one.
     fn base(&self, volume: &str) -> io::Result<Option<String>>;
 
-    /// Opens the copy for a pass and returns its device: at least `size_bytes` large, empty when
-    /// `whole`, and equal to no snapshot until [`Volumes::confirm`] says so.
-    fn open(&self, volume: &str, size_bytes: u64, whole: bool) -> io::Result<PathBuf>;
+    /// Opens the copy for the pass `pass` and returns its device: at least `size_bytes` large,
+    /// empty when `whole`, and equal to no snapshot until [`Volumes::confirm`] says so. `pass`
+    /// is a name no other pass of this node has: whoever opens the copy next takes it over.
+    fn open(&self, volume: &str, size_bytes: u64, whole: bool, pass: &str) -> io::Result<PathBuf>;
 
-    /// Records that the copy equals the snapshot `token`.
-    fn confirm(&self, volume: &str, token: &str) -> io::Result<()>;
+    /// Records that the copy equals the snapshot `token`, for the pass `pass` that opened it.
+    /// Refused when another pass has opened the copy since: a pass that was stopped may get
+    /// here late, and what it wrote is no longer all that the copy holds.
+    fn confirm(&self, volume: &str, token: &str, pass: &str) -> io::Result<()>;
 
     /// Mounts the filesystem `filesystem` of the copy once, read-only and without a write to its
     /// device, and remembers that it mounts. Returns what the kernel of this node said when it

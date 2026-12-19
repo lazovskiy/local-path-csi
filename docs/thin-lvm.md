@@ -133,12 +133,15 @@ spec:
 
 - **Nothing is made on the device.** A new volume reads as zeros. `fsType` of the StorageClass
   is not looked at, and `dirMode` changes nothing.
-- **A container of another user than root** opens the device only when the container runtime
-  gives it the device. The runtime makes the node of the device in the pod with the owner and
-  the mode that the node has on the storage node, and `fsGroup` does not change them. Set
-  `device_ownership_from_security_context = true` in the CRI settings of containerd, or the
-  option of the same name of CRI-O: the device then belongs to `runAsUser` and `runAsGroup` of
-  the container.
+- **A container of another user than root.** The runtime makes the node of the device in the pod
+  with the owner and the mode that the node `/dev/dm-N` has on the storage node, and `fsGroup`
+  changes neither. There are two ways to let the container open it:
+  - On a storage node with udev the device belongs to the group `disk` (`root:disk`, mode
+    `0660`). Give the pod that group: its id on the node, usually `6`, in
+    `supplementalGroups` or as `fsGroup`.
+  - Set `device_ownership_from_security_context = true` in the CRI settings of containerd, or
+    the option of the same name of CRI-O: the device then belongs to `runAsUser` and
+    `runAsGroup` of the container.
 - **Several pods** of the node get the same device. A pod with `readOnly: true` of its volume
   cannot open it for writing.
 - **Expansion.** When you grow the claim, the device grows under the running pods.
@@ -199,18 +202,41 @@ A thin pool with no block left holds the writes of all its volumes and then fail
 pool whose metadata is full has to be repaired with its volumes stopped. So the agent looks at
 both every time it goes over its volumes, which is at least every 30 seconds:
 
-| The pool has left | What happens |
-|---|---|
-| Less than 10% of its data, or less than 40% of its metadata | The agent removes entries of the trash before they expire. With the data short, the ones that expire first go first, until a tenth of the pool is free. With the metadata short, all of them go. No copy is started of a volume that a pod uses. |
-| Less than 5% of its data, or less than 30% of its metadata | The pool is full. The agent reports it with `allocatableBytes: 0` and a `message`, and removes the snapshots of the volumes that pods use. |
+| The pool has left | Level | What happens |
+|---|---|---|
+| Less than 10% of its data, or less than 40% of its metadata | `reclaimAt` | The agent removes entries of the trash before they expire. With the data short, the ones that expire first go first, until a tenth of the pool is free. With the metadata short, all of them go. No copy is started of a volume that a pod uses. |
+| Less than 5% of its data, or less than 30% of its metadata | `closeAt` | The pool is full. The agent reports it with `allocatableBytes: 0` and a `message`, and removes the snapshots of the volumes that pods use. |
+
+The levels are the ones of a pool that sets none. Set them per pool in the values, as the percent
+of the data and of the metadata that is written:
+
+```yaml
+pools:
+  - name: thin
+    backend: thinLvm
+    volumeGroup: vg-data
+    thinPool: pool
+    data:
+      reclaimAt: 90      # the trash goes early, no volume in use is copied
+      closeAt: 95        # the pool takes no more volumes
+    metadata:
+      reclaimAt: 60
+      closeAt: 70
+```
+
+`reclaimAt` is above 0 and below `closeAt`. `closeAt` of the data is below 100, and `closeAt` of
+the metadata is below 75: LVM itself makes no snapshot in a small thin pool with more of its
+metadata written, and the last pass over a volume that leaves the node needs one. The agent does
+not start with other levels. A level that is not set stays as above.
 
 A pool that is full:
 
 - **Takes no more volumes.** No volume is created in it, and no volume moves to it. Its volumes
   stay mounted and writable. The `LocalPathNode` gets the `PoolFull` event, and the
   `LocalPathCsiPoolFull` alert fires.
-- **Stays closed until it is short of nothing:** until more than 10% of its data and more than
-  40% of its metadata are free. It then takes volumes again by itself.
+- **Stays closed until it is short of nothing:** until it is below `reclaimAt` of both, which is
+  more than 10% of its data and more than 40% of its metadata free. It then takes volumes again
+  by itself.
 - **Loses the snapshots of the volumes in use.** A copy that was made of such a snapshot starts
   anew. A migration that waits for its pod to stop goes on, and its last pass brings the whole
   volume with the pod stopped.

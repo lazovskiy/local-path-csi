@@ -25,7 +25,13 @@ fn group() -> String {
 }
 
 fn settings(thin_pool: &str) -> config::ThinPool {
-    config::ThinPool { name: "fast".into(), volume_group: group(), thin_pool: thin_pool.into(), overcommit: 2.0 }
+    config::ThinPool {
+        name: "fast".into(),
+        volume_group: group(),
+        thin_pool: thin_pool.into(),
+        overcommit: 2.0,
+        fill: Default::default(),
+    }
 }
 
 fn backend() -> ThinLvm {
@@ -469,6 +475,9 @@ fn stream_of(pass: &blocks::Pass, compare: bool) -> Vec<u8> {
     stream
 }
 
+/// The name the passes of these tests open a copy with.
+const PASS: &str = "1.0";
+
 /// One pass of `volume` from `source` to `target`, the way two agents make it: the copy is
 /// brought from the snapshot it equals to a new one. Returns what the node with the volume
 /// said of its stream, and what the stream did to the copy.
@@ -483,10 +492,10 @@ fn pass(
     let stream = stream_of(&pass, false);
     source.rest(volume);
     let described = pass.described;
-    let device = target.open(volume, described.size_bytes, described.base.is_none())?;
+    let device = target.open(volume, described.size_bytes, described.base.is_none(), PASS)?;
     let copy = blocks::open(&device, true)?;
     let received = blocks::receive(&mut stream.as_slice(), &copy, described.size_bytes, None)?;
-    target.confirm(volume, &described.token)?;
+    target.confirm(volume, &described.token, PASS)?;
     Ok((described, received))
 }
 
@@ -675,7 +684,7 @@ fn pass_that_was_cut_short_leaves_a_copy_that_starts_anew() {
     let begun = source.snapshot(volume, have.as_deref(), false).unwrap();
     let stream = stream_of(&begun, false);
     source.rest(volume);
-    let device = target.open(volume, begun.described.size_bytes, false).unwrap();
+    let device = target.open(volume, begun.described.size_bytes, false, PASS).unwrap();
     let cut = &stream[..stream.len() / 2];
     let copy = blocks::open(&device, true).unwrap();
     let died = blocks::receive(&mut &cut[..], &copy, begun.described.size_bytes, None).unwrap_err();
@@ -714,6 +723,58 @@ fn pass_that_was_cut_short_leaves_a_copy_that_starts_anew() {
 fn fill_of(pool: &ThinLvm) -> Fill {
     app::tools::report(&group(), true).unwrap();
     pool.fill().unwrap().expect("a thin pool that is active says how full it is")
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn pool_gives_way_at_the_levels_its_configuration_names() {
+    // The same thin pool, seen by an agent with the usual levels and by one that is told to
+    // make room at 20% of the data and to close at 30%.
+    let name = "pool-levels";
+    let usual = other_pool(name);
+    let fill = config::FillLimits { short_of_data: 20.0, full_of_data: 30.0, ..Default::default() };
+    let told = ThinLvm::new(config::ThinPool { fill, ..settings(name) });
+    assert_eq!((usual.fill_limits(), told.fill_limits()), (config::FillLimits::default(), fill));
+    let size: u64 = reported(name, "lv_size").unwrap().parse().unwrap();
+    let volume = "pv-levels";
+    ensure(&told, &passport(volume, "ext4", 512 * MIB, &[])).unwrap();
+    let at = target(volume);
+    publish(&told, volume, &at, false, &[]).unwrap();
+    let mut files = 0;
+    let mut write = |megabytes: u64| {
+        files += 1;
+        write_file(&at.join(format!("file-{files}")), &vec![0x5A_u8; (megabytes * MIB) as usize]);
+        rustix::fs::sync();
+    };
+
+    while fill_of(&told).data_percent < 20.0 {
+        write(8);
+    }
+    let short = fill_of(&told);
+    assert!(short.data_percent < 30.0, "{short:?}");
+    assert_eq!((short.short_by(&fill), short.full_by(&fill), short.short()), (Some(Lack::Data), None, None));
+    // No snapshot of a volume in use where the pool is told to make room; the usual levels see
+    // a pool with room, and take one.
+    let refused = told.snapshot(volume, None, false).err().expect("the pool is short of room");
+    assert_eq!(refused.kind(), ErrorKind::StorageFull, "{refused}");
+    assert!(refused.to_string().contains("less than 80% of its data left"), "{refused}");
+    assert_eq!(told.examine("").allocatable_bytes, size * 2, "a pool that is short is open");
+    usual.snapshot(volume, None, false).unwrap();
+    usual.rest(volume);
+    usual.forget(volume).unwrap();
+
+    while fill_of(&told).data_percent < 30.0 {
+        write(8);
+    }
+    // Closed where it is told to close, with the level it opens at in what it says.
+    let closed = told.examine("");
+    assert_eq!((closed.state, closed.allocatable_bytes), (api::PoolState::Ready, 0));
+    let message = closed.message.unwrap_or_default();
+    assert!(message.contains("is short of data") && message.contains("more than 80% of its data is free"), "{message}");
+
+    unpublish(&at);
+    told.remove(volume).unwrap();
+    remove_pool(name);
 }
 
 #[test]
@@ -832,6 +893,66 @@ fn place(test: &str) -> PathBuf {
     let path = target(test).join("device");
     fs::write(&path, "").unwrap();
     path
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn pod_is_given_the_node_of_the_device_that_udev_of_the_node_keeps() {
+    use std::os::unix::fs::MetadataExt;
+    let source = backend();
+    let volume = "pv-block-node";
+    let mut made = passport(volume, "ext4", 32 * MIB, &[]);
+    made.spec.fs_type = None;
+    made.spec.volume_mode = api::VolumeMode::Block;
+    ensure(&source, &made).unwrap();
+
+    // Where nobody keeps the nodes of the kernel, the node LVM made is given.
+    let first = place("block-node-first");
+    source.attach(volume, &first, false).unwrap();
+    let given = fs::metadata(&first).unwrap();
+    assert!(given.file_type().is_block_device());
+
+    // The node udev keeps: named by the kernel, of the group `disk`, open to that group.
+    let (major, minor) = (rustix::fs::major(given.rdev()), rustix::fs::minor(given.rdev()));
+    let kept = PathBuf::from(format!("/dev/dm-{minor}"));
+    let made_here = !kept.exists();
+    if made_here {
+        let numbers = [major.to_string(), minor.to_string()];
+        let status = Command::new("mknod").arg(&kept).arg("b").args(numbers).status().expect("mknod runs");
+        assert!(status.success());
+    }
+    const DISK: u32 = 6;
+    std::os::unix::fs::chown(&kept, Some(0), Some(DISK)).unwrap();
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o660)).unwrap();
+
+    let second = place("block-node-second");
+    source.attach(volume, &second, false).unwrap();
+    let given = fs::metadata(&second).unwrap();
+    assert!(given.file_type().is_block_device());
+    assert_eq!((given.uid(), given.gid(), given.mode() & 0o777), (0, DISK, 0o660));
+    assert_eq!((rustix::fs::major(given.rdev()), rustix::fs::minor(given.rdev())), (major, minor));
+    // Whichever node a pod was given, it is a use of the volume.
+    let mut shown = source.mounted_at(&mountinfo(), volume);
+    shown.sort();
+    assert_eq!(shown, [first.clone(), second.clone()]);
+
+    // A node of that name that is another device is not given.
+    unpublish(&second);
+    fs::remove_file(&kept).unwrap();
+    let other = [major.to_string(), (minor + 1000).to_string()];
+    assert!(Command::new("mknod").arg(&kept).arg("b").args(other).status().unwrap().success());
+    source.attach(volume, &second, false).unwrap();
+    let given = fs::metadata(&second).unwrap();
+    assert_eq!((rustix::fs::major(given.rdev()), rustix::fs::minor(given.rdev())), (major, minor));
+
+    unpublish(&second);
+    unpublish(&first);
+    fs::remove_file(&kept).unwrap();
+    if !made_here {
+        let numbers = [major.to_string(), minor.to_string()];
+        assert!(Command::new("mknod").arg(&kept).arg("b").args(numbers).status().unwrap().success());
+    }
+    source.remove(volume).unwrap();
 }
 
 #[test]
@@ -1050,6 +1171,61 @@ fn copy_that_the_kernel_does_not_mount_is_told_before_it_is_the_volume() {
 
 #[test]
 #[ignore = "needs root and a volume group with a thin pool"]
+fn pass_that_was_stopped_does_not_speak_for_a_copy_another_pass_has_opened() {
+    let (source, target) = (backend(), other_pool("pool-late"));
+    let volume = "pv-late";
+    ensure(&source, &passport(volume, "ext4", 64 * MIB, &[])).unwrap();
+    let at = self::target("late");
+    publish(&source, volume, &at, false, &[]).unwrap();
+    fs::write(at.join("first"), noise(1, MIB as usize)).unwrap();
+    let (first, _) = pass(&source, &target, volume, false).unwrap();
+    assert_eq!(target.base(volume).unwrap().as_deref(), Some(first.token.as_str()));
+
+    // The next pass is stopped after it got its stream and before it said what the copy equals;
+    // the one after it opens the copy and is stopped in the middle of its stream.
+    fs::write(at.join("second"), noise(2, 4 * MIB as usize)).unwrap();
+    let begun = source.snapshot(volume, Some(&first.token), false).unwrap();
+    let stream = stream_of(&begun, false);
+    source.rest(volume);
+    let size = begun.described.size_bytes;
+    let device = target.open(volume, size, false, "stopped").unwrap();
+    blocks::receive(&mut stream.as_slice(), &blocks::open(&device, true).unwrap(), size, None).unwrap();
+    let device = target.open(volume, size, false, "next").unwrap();
+    let cut = &stream[..stream.len() / 2];
+    blocks::receive(&mut &cut[..], &blocks::open(&device, true).unwrap(), size, None).unwrap_err();
+
+    // What the first of them says now is not taken: the copy is of the pass that opened it last,
+    // and equals no snapshot. Nothing is tried on it, and the next pass brings everything.
+    let late = target.confirm(volume, &begun.described.token, "stopped").unwrap_err();
+    assert!(late.to_string().contains("opened by another pass"), "{late}");
+    assert_eq!(target.base(volume).unwrap(), None);
+    assert!(target.try_mount(volume, "ext4").unwrap().is_none());
+    let tags = tags_of_copy(volume);
+    assert!(tags.split(',').any(|tag| tag == "pass=next") && !tags.contains("pass=stopped"), "{tags}");
+
+    // The pass that opened it last says it, once its stream is whole. Twice is once.
+    blocks::receive(&mut stream.as_slice(), &blocks::open(&device, true).unwrap(), size, None).unwrap();
+    target.confirm(volume, &begun.described.token, "next").unwrap();
+    target.confirm(volume, &begun.described.token, "next").unwrap();
+    assert_eq!(target.base(volume).unwrap().as_deref(), Some(begun.described.token.as_str()));
+
+    // The name of the pass is of the copy, not of the volume it becomes.
+    unpublish(&at);
+    pass(&source, &target, volume, true).unwrap();
+    assert!(tags_of_copy(volume).contains(&format!("pass={PASS}")));
+    let made = api::Passport::parse(&source.passport(volume).unwrap()).unwrap();
+    target.seal_incoming(volume, &api::Passport { moves: 1, ..made }.to_json()).unwrap();
+    source.remove(volume).unwrap();
+    target.accept(volume).unwrap();
+    let tags = reported(&format!("vol.{volume}"), "lv_tags").unwrap();
+    assert!(!tags.contains("pass="), "{tags}");
+
+    target.remove(volume).unwrap();
+    remove_pool("pool-late");
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
 fn copy_equals_one_snapshot_and_becomes_a_volume_that_takes_writes() {
     let (source, target) = (backend(), other_pool("pool-settled"));
     let volume = "pv-settled";
@@ -1061,13 +1237,13 @@ fn copy_equals_one_snapshot_and_becomes_a_volume_that_takes_writes() {
     // A pass that was stopped says that the copy equals its snapshot after the next pass has
     // opened the copy: what the next pass says in its turn is all that stays.
     lvm(&["lvchange", "-qq", "--addtag", "base=stale", &copy]);
-    target.confirm(volume, &first.token).unwrap();
+    target.confirm(volume, &first.token, PASS).unwrap();
     let bases =
         |tags: String| tags.split(',').filter(|tag| tag.starts_with("base=")).map(str::to_string).collect::<Vec<_>>();
     assert_eq!(bases(tags_of_copy(volume)), [format!("base={}", first.token)]);
     assert_eq!(target.base(volume).unwrap().as_deref(), Some(first.token.as_str()));
     // Said twice, it is said once.
-    target.confirm(volume, &first.token).unwrap();
+    target.confirm(volume, &first.token, PASS).unwrap();
     assert_eq!(bases(tags_of_copy(volume)), [format!("base={}", first.token)]);
 
     // An agent that was stopped while it tried the copy left it taking no writes; the copy is
