@@ -31,23 +31,16 @@ same time, so that a warm pass takes what several cores, a wide link and fast di
 - a directory: the list of files over several rsync processes.
 
 Today each side of a block stream is one thread that waits for the disk and hashes with
-SHA-256, and one task that does zstd and TLS together. What that gives on a link faster than
-1 Gbit/s has not been measured. To look at when measuring: zstd and TLS on one task, the build
-with `opt-level = "s"`, one TCP connection per volume.
+SHA-256, and one task that does zstd and TLS together. With nothing in its way, on a fast
+machine, such a stream carries about 1 GB/s. Not measured: a real link faster than 1 Gbit/s.
 
-To decide with the design: how many parts, and whether the number is a setting; how the parts
-share the limit of copies that run at once on a node (`transfer.concurrency`) and the limit of its speed (`transfer.bandwidthLimitKiB`); how a pass
-that lost one of its parts is resumed; how the traffic counters and the progress of a copy add
-up over the parts.
+The design of the check and of the parts is in
+[docs/design/parallel-copy.md](docs/design/parallel-copy.md), with what was measured for it.
 
 ## A writer that outlives its pass
 
-A pass of the receiver that is stopped (`Copying::sync` in `src/moving.rs` aborts its task) leaves
-its writer running for a moment: the thread that takes the stream is not cancelled, and writes
-what it has already read, up to 5 MiB, to the device of the copy. The next pass may open the
-copy, apply its stream and say what the copy equals before that late write lands - when the
-write is held for long, as in a thin pool with no block left. The copy then carries a `base` it
-does not equal. Not seen to happen; found by reading the code.
-
-Ways to close it: wait for the writer when a pass is stopped, or open the device of the copy
-with `O_EXCL`, so that the next pass cannot open it while the writer of the last one has it.
+A pass of the receiver that is stopped leaves its writer running for a moment. Looked at again:
+the next pass sends everything, has to remove the copy first, and LVM does not remove a volume
+whose device is open. See
+[A writer that outlives its pass](docs/design/parallel-copy.md#a-writer-that-outlives-its-pass);
+what is left is to open the device before the thread that writes is started, with a test.
