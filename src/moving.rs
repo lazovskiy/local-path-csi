@@ -1130,6 +1130,20 @@ fn blocks_request(context: &Context, fetch: &Fetch, have: Option<String>, compar
     }
 }
 
+/// What a pass does with its stream, on the thread the stream gives it. It takes the device of
+/// the copy opened, and not its path: a thread that outlives a pass that was stopped then has
+/// the device of that pass from before it was started, whenever it gets to run, and a copy
+/// whose device is open is not removed and made anew under it (LVM refuses).
+fn writer(
+    device: std::fs::File,
+    size_bytes: u64,
+) -> impl FnOnce(&mut dyn std::io::Read) -> std::io::Result<blocks::Received> + Send + 'static {
+    move |stream| {
+        let mut stream = stream;
+        blocks::receive(&mut stream, &device, size_bytes, None)
+    }
+}
+
 /// One pass: brings the copy from the snapshot it equals, or from nothing, to a new snapshot
 /// of the volume. Returns the uuid of that snapshot.
 async fn block_pass(
@@ -1168,14 +1182,9 @@ async fn block_pass(
         move |volumes| volumes.open(&name, size_bytes, whole, &pass)
     })
     .await?;
-    let received = stream
-        .read(move |stream| {
-            let device = blocks::open(&device, true)?;
-            let mut stream = stream;
-            blocks::receive(&mut stream, &device, size_bytes, None)
-        })
-        .await
-        .map_err(pulled)?;
+    // Opened here, before a thread of the pass is started: see `writer`.
+    let device = crate::blocking(move || blocks::open(&device, true)).await.map_err(CopyError::Copy)?;
+    let received = stream.read(writer(device, size_bytes)).await.map_err(pulled)?;
     let token = described.token.clone();
     of_copy(pool, move |volumes| volumes.confirm(&name, &token, &pass)).await?;
     Ok((described.token, received))

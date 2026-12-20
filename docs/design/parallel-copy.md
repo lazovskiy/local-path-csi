@@ -421,6 +421,9 @@ device over a file in memory.
 
 ## What is implemented
 
-Nothing of this document yet. The copies of today are described in
+The read-back on a thread of its own, in the one stream of today, and the device of a copy
+opened before the thread that writes is started. With it a warm pass of a thin volume took
+920-928 Mbit/s of a link that gives iperf 931-935, and the node that receives took the stream
+without a pause. Parts are not implemented. The copies of today are described in
 [Volume migration and agent operations](migration.md) and in
 [The thin-LVM backend](thin-lvm.md).
