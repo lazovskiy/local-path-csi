@@ -453,6 +453,23 @@ operations carry to the agents.
 A volume of a directory pool is copied in parts: the walk and the lists (`src/tree.rs`), the
 plan of a tree, the sender of a part, and the sequences of
 [What is copied in parts](#what-is-copied-in-parts). Not tried: a copy in parts at the limit of
-its quota. The copies are described in
+its quota.
+
+Measured on a real cluster with a 1 Gbit/s link and NVMe drives, a migration of a directory
+volume under a pod that writes, 20 GiB in twenty files and 102,400 files of 4 KiB:
+
+| | One part | Four parts |
+|---|---|---|
+| Warm copy into an empty directory | 200 s, 927-930 Mbit/s | 195 s, 930 Mbit/s |
+| Pass that compares contents | about 60 s | about 55 s |
+| Downtime of the migration | 71 s | 71 s (67 s into a copy kept from before) |
+
+The link holds the warm copy and the disks hold the comparison: each node reads the whole
+volume for it, and the two read about 41 GB in 55 s. Parts gain nothing where one stream
+already takes what the link or the disk gives. A part of the warm copy met a file that the pod
+was writing (exit 23 of rsync); the pass over the whole tree brought it, and every file was
+the file of the source at the end.
+
+The copies are described in
 [Volume migration and agent operations](migration.md) and in
 [The thin-LVM backend](thin-lvm.md).

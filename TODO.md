@@ -17,11 +17,16 @@ carry about 3 GB/s. On a real cluster with a 1 Gbit/s link four parts of a thin 
 link as one does (925-930 Mbit/s), with 0.7 to 0.8 of a core and 60 to 90 MiB of memory in the
 agent of each node, where one stream took 0.5 to 0.6 of a core and 23 to 28 MiB.
 
+A directory volume on the same cluster, 20 GiB in large files and 102,400 small ones, gained
+nothing from four parts either: the warm copy took the link with one part and with four
+(927-930 Mbit/s), and the downtime of the migration was 71 s both times. About 55 s of it is
+the pass that compares contents, and that one is held by the disks: each node reads the whole
+volume, at the 0.7 to 0.8 GB/s its NVMe drive gives.
+
 Left to do:
 
-- measure a real link faster than 1 Gbit/s;
-- measure a directory volume in parts on a real cluster: the downtime of a migration with one
-  part and with four;
+- measure a real link faster than 1 Gbit/s, and disks faster than one core compares: there the
+  parts have something to gain;
 - try a copy of a directory in parts at the limit of its quota: several parts may each have a
   file written anew next to the old one at a time;
 - a pass that lost a part is made again from its start; it could go on from where it broke.
