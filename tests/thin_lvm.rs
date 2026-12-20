@@ -1261,3 +1261,37 @@ fn copy_equals_one_snapshot_and_becomes_a_volume_that_takes_writes() {
     target.remove(volume).unwrap();
     remove_pool("pool-settled");
 }
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn copy_is_not_made_anew_while_the_pass_before_has_its_device_open() {
+    use std::os::unix::fs::FileExt;
+
+    let target = other_pool("pool-held");
+    let volume = "pv-held";
+    let size = 64 * MIB;
+    // A pass opens the copy and its device, and starts on its stream. It is stopped, and the
+    // thread that writes for it has not ended yet, or has not got to run: it has the device.
+    let device = target.open(volume, size, true, "stopped").unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(&device).unwrap();
+    // The copy equals no snapshot now, so the next pass brings everything and wants the copy
+    // empty. It does not get it while the writer is there: nothing of the next pass is written
+    // to a device that a late write of this one may still land on.
+    assert_eq!(target.base(volume).unwrap(), None);
+    let refused = target.open(volume, size, true, "next").unwrap_err();
+    assert!(refused.to_string().contains("in use"), "{refused}");
+    assert!(tags_of_copy(volume).contains("pass=stopped"), "the copy is the one of the pass before");
+
+    // The late write lands and the writer ends. The copy of the next pass has nothing of it.
+    writer.write_all_at(&[0xaa; 4096], 0).unwrap();
+    writer.sync_all().unwrap();
+    drop(writer);
+    let device = target.open(volume, size, true, "next").unwrap();
+    let mut start = [0xffu8; 4096];
+    fs::File::open(&device).unwrap().read_exact_at(&mut start, 0).unwrap();
+    assert!(start.iter().all(|byte| *byte == 0), "a copy that starts anew is empty");
+    assert!(tags_of_copy(volume).contains("pass=next"));
+
+    target.discard_incoming(volume).unwrap();
+    remove_pool("pool-held");
+}

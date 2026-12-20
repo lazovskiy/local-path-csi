@@ -345,7 +345,10 @@ keeps logical volumes, and a source whose pool keeps the volume another way refu
    from, and the size of the volume. Then it sends the stream.
 5. The receiver removes the tag `base`, sets `pass=<a name of this pass alone>` in place of the
    one that was there, and extends `incoming.<pv>` to the size of the volume. When the source
-   starts from nothing, the receiver removes the copy and creates it empty, with that tag.
+   starts from nothing, the receiver removes the copy and creates it empty, with that tag. LVM
+   does not remove a copy whose device is open: while a thread of a pass that was stopped
+   still has it, the new pass fails here and is made again. A pass opens the device before it
+   starts the thread that writes, so such a thread never opens the copy of a later pass.
 6. The receiver applies the stream. When the stream has ended and is checked, it sets
    `base=<uuid of the new snapshot>` and removes any other `base` - when the copy still has the
    `pass` of this pass. A pass that was stopped may get here after the next one has opened the
@@ -371,6 +374,11 @@ The stream is a row of records. Each has a kind, an offset and a length:
 | `CHECK`, with a SHA-256, every 64 MiB | Syncs the device, reads back what was written since the last check, and compares the hash. |
 | `SAME` | In a comparison: reads the range of the copy into the hash, see below. |
 | `END`, with a SHA-256 | The last check. A stream without it was cut short. |
+
+What a `CHECK` covers is read back by a thread of its own, while the receiver takes the stream
+further: the node that sends is not kept waiting for a check. At most one check waits besides
+the one that is being made; a stream further ahead waits. A pass has ended when its `END` came
+and every check was made.
 
 Both sides open their device with `O_DIRECT`. A thin pool lets go only the whole chunks of a
 discard, and two pools need not have chunks of one size: hence the zeros. The stream is

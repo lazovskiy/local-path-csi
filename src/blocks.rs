@@ -27,6 +27,7 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ring::digest;
@@ -466,18 +467,85 @@ impl Leftovers<'_> {
     }
 }
 
+/// What a stream wrote to a copy and let go of it between two checks, with the hash the sender
+/// has of it.
+struct Written {
+    changes: Vec<(u8, Range)>,
+    theirs: [u8; 32],
+    /// How far the stream had come at the check.
+    before: u64,
+}
+
+/// How many checks may wait for the thread that reads back, besides the one it is at. A
+/// stream that is further ahead of its checks waits: what is written and not yet checked stays
+/// within a few segments.
+const WAITING: usize = 1;
+
+/// Reads back from `device` what `written` names, check by check, and compares its hash with
+/// the one of the sender, until nothing more is handed over.
+fn read_back(device: &File, written: mpsc::Receiver<Written>) -> io::Result<()> {
+    let mut buffer = Buffer::new();
+    for Written { changes, theirs, before } in written {
+        if !changes.is_empty() {
+            device.sync_data()?;
+        }
+        let mut hash = hasher();
+        for (kind, range) in changes {
+            hash.update(&header(kind, range));
+            if kind == WRITE {
+                let bytes = buffer.bytes(range.length as usize);
+                device.read_exact_at(bytes, range.offset)?;
+                hash.update(bytes);
+            }
+        }
+        if hash.finish().as_ref() != theirs {
+            return Err(invalid(format!("what was written to the copy before byte {before} is not what was sent")));
+        }
+    }
+    Ok(())
+}
+
 /// Applies the stream `from` to `device`, a copy of `size_bytes`, and checks it against the
 /// hashes of the sender. With `mapped` the stream is a comparison, `mapped` being what the copy
 /// has mapped: nothing is written, the copy has to hold what the volume holds, and nothing
 /// where the volume holds nothing.
 ///
+/// What a pass writes is read back by a thread of its own, while the stream is taken further:
+/// the node that sends is not kept waiting for a check. The stream is applied to its end only
+/// when every check of it has been made.
+///
 /// `Err` of the kind `InvalidData` says that the copy is not what the sender has: it is not to
 /// be taken for a copy of anything any more.
 pub fn receive(from: &mut impl Read, device: &File, size_bytes: u64, mapped: Option<&[Range]>) -> io::Result<Received> {
+    if mapped.is_some() {
+        return apply(from, device, size_bytes, mapped, None);
+    }
+    std::thread::scope(|threads| {
+        let (written, to_read_back) = mpsc::sync_channel(WAITING);
+        let checking = threads.spawn(move || read_back(device, to_read_back));
+        let applied = apply(from, device, size_bytes, None, Some(&written));
+        // Nothing more to check: the thread ends when it has read back what waits for it.
+        drop(written);
+        let checked = checking.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        // A check that failed is why the stream could hand over no more, and says more of the
+        // copy than a stream that ended early.
+        checked.and(applied)
+    })
+}
+
+/// Takes the stream `from` record by record. A pass hands what it wrote over to `written` at
+/// every check; a comparison, with `mapped`, makes its checks itself.
+fn apply(
+    from: &mut impl Read,
+    device: &File,
+    size_bytes: u64,
+    mapped: Option<&[Range]>,
+    written: Option<&mpsc::SyncSender<Written>>,
+) -> io::Result<Received> {
     let mut buffer = Buffer::new();
     let mut hash = hasher();
     let mut received = Received::default();
-    // What was written and let go since the last check: read back at the next one.
+    // What was written and let go since the last check: read back after the next one.
     let mut pending: Vec<(u8, Range)> = Vec::new();
     let mut leftovers = mapped.map(|mapped| Leftovers { mapped, next: 0, covered: 0 });
     let mut before = 0u64;
@@ -527,30 +595,27 @@ pub fn receive(from: &mut impl Read, device: &File, size_bytes: u64, mapped: Opt
                 leftovers.covered = range.end();
                 received.compared_bytes += range.length;
             }
-            (CHECK | END, _) => {
+            (CHECK | END, None) => {
                 let mut theirs = [0u8; 32];
                 from.read_exact(&mut theirs)?;
-                if !pending.is_empty() {
-                    device.sync_data()?;
-                }
-                for (kind, range) in pending.drain(..) {
-                    hash.update(&header(kind, range));
-                    if kind == WRITE {
-                        let bytes = buffer.bytes(range.length as usize);
-                        device.read_exact_at(bytes, range.offset)?;
-                        hash.update(bytes);
-                    }
-                }
-                if sum(&mut hash).as_ref() != theirs {
-                    return Err(invalid(match mapped {
-                        Some(_) => format!("the copy differs from the volume before byte {before}"),
-                        None => format!("what was written to the copy before byte {before} is not what was sent"),
-                    }));
+                let written = written.ok_or_else(|| io::Error::other("a pass has nobody to check what it wrote"))?;
+                let handed = written.send(Written { changes: std::mem::take(&mut pending), theirs, before });
+                if handed.is_err() {
+                    // The thread that reads back has ended, with what it found.
+                    return Err(io::Error::other("what was written to the copy is checked no more"));
                 }
                 if kind == END {
-                    if let Some(leftovers) = leftovers.as_mut() {
-                        leftovers.check(device, size_bytes, &mut buffer)?;
-                    }
+                    return Ok(received);
+                }
+            }
+            (CHECK | END, Some(leftovers)) => {
+                let mut theirs = [0u8; 32];
+                from.read_exact(&mut theirs)?;
+                if sum(&mut hash).as_ref() != theirs {
+                    return Err(invalid(format!("the copy differs from the volume before byte {before}")));
+                }
+                if kind == END {
+                    leftovers.check(device, size_bytes, &mut buffer)?;
                     return Ok(received);
                 }
             }
@@ -819,5 +884,69 @@ mod tests {
         // 4 MiB at 8 MiB a second.
         assert!(started.elapsed() >= Duration::from_millis(450), "{:?}", started.elapsed());
         std::fs::remove_file(source_path).unwrap();
+    }
+
+    /// A stream of two checks over a device of 8 MiB, cheap to make: ranges that are let go
+    /// fill the first segment, `first` ends it, and `second` is all of the one that ends the
+    /// stream. Returns the stream and where the bytes of the two writes are in it.
+    fn two_checks(source: &File) -> (Vec<u8>, usize, usize) {
+        let (first, second) = (Range { offset: 5 << 20, length: 8192 }, Range { offset: 6 << 20, length: 8192 });
+        // As many as weigh a segment.
+        let gone = (SEGMENT / WEIGHT) as usize;
+        let mut changes: Vec<Change> = (0..gone as u64).map(|i| discard(i * 4096, 512)).collect();
+        changes.extend([Change::Write(first), Change::Write(second)]);
+        let mut stream = Vec::new();
+        send(source, &changes, &Asked::default(), &mut stream).unwrap();
+        let first_at = (gone + 1) * 17;
+        let second_at = first_at + first.length as usize + (17 + 32) + 17;
+        assert_eq!(stream.len(), second_at + second.length as usize + 17 + 32, "two checks, the end being one");
+        (stream, first_at, second_at)
+    }
+
+    #[test]
+    fn pass_is_not_done_before_the_last_of_what_it_wrote_is_read_back() {
+        let (source_path, source) = device("last-source", 8 << 20, 5);
+        let (copy_path, copy) = device("last-copy", 8 << 20, 0xaa);
+        let (stream, _, second_at) = two_checks(&source);
+        // A byte of the last write changes on its way: the stream is whole, and what it wrote
+        // is found out only by the check after its end.
+        let mut changed = stream.clone();
+        changed[second_at + 100] ^= 1;
+        let error = receive(&mut changed.as_slice(), &copy, 8 << 20, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("is not what was sent"), "{error}");
+
+        let received = receive(&mut stream.as_slice(), &copy, 8 << 20, None).unwrap();
+        assert_eq!(received.written_bytes, 2 * 8192);
+        let has = std::fs::read(&copy_path).unwrap();
+        assert!(has[..512].iter().all(|byte| *byte == 0), "what was let go");
+        assert!(has[512..4096].iter().all(|byte| *byte == 0xaa), "what the stream did not name");
+        assert!(has[5 << 20..(5 << 20) + 8192].iter().all(|byte| *byte == 5));
+        assert!(has[6 << 20..(6 << 20) + 8192].iter().all(|byte| *byte == 5));
+        for path in [source_path, copy_path] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn check_that_failed_is_told_when_the_stream_was_cut_after_it() {
+        let (source_path, source) = device("early-source", 8 << 20, 5);
+        let (copy_path, copy) = device("early-copy", 8 << 20, 0);
+        let (mut stream, first_at, second_at) = two_checks(&source);
+        // What the first check covers is not what was sent, and the stream ends in the middle
+        // of what follows that check: the copy is not what the sender has, which says more than
+        // a stream that was cut short.
+        stream[first_at + 100] ^= 1;
+        let cut = &stream[..second_at + 100];
+        let error = receive(&mut &cut[..], &copy, 8 << 20, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        // Cut short and nothing wrong with what came: the stream is what failed.
+        stream[first_at + 100] ^= 1;
+        let cut = &stream[..second_at + 100];
+        let error = receive(&mut &cut[..], &copy, 8 << 20, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
+        for path in [source_path, copy_path] {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
