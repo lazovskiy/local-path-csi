@@ -21,13 +21,27 @@
 //! sender. A pass sends `WRITE` and `DISCARD`. A comparison sends `SAME` for everything the
 //! snapshot has: both nodes read, and nothing but hashes crosses the network.
 //!
+//! A pass may also travel in parts, over several connections at once. The node that holds the
+//! volume then cuts what it sends into chunks that follow each other and cover the volume, a
+//! [`Queue`], and every connection takes the next chunk as long as there is one:
+//!
+//! ```text
+//! SPAN    offset length                   a chunk starts: records up to the next CHECK are
+//!                                         inside this range, and it is hashed with them
+//! ```
+//!
+//! Every chunk ends with its `CHECK`, and the `END` of a part has nothing left to cover. The
+//! node that receives puts the ranges of the chunks it has checked together: a pass is whole
+//! when they cover the volume.
+//!
 //! Everything here waits for a disk or for the other node.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ring::digest;
@@ -58,6 +72,7 @@ const DISCARD: u8 = 2;
 const SAME: u8 = 3;
 const CHECK: u8 = 4;
 const END: u8 = 5;
+const SPAN: u8 = 6;
 
 /// Bytes of a volume, from `offset` on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,57 +345,208 @@ impl Pace {
     }
 }
 
+/// What sends the records of a stream: reads the device, hashes what it sends and holds the
+/// stream back.
+struct Sender<'a, W: Write> {
+    device: &'a File,
+    to: &'a mut W,
+    compare: bool,
+    buffer: Buffer,
+    hash: digest::Context,
+    pace: Pace,
+    /// Bytes of the volume read so far.
+    read: u64,
+}
+
+impl<'a, W: Write> Sender<'a, W> {
+    fn new(device: &'a File, to: &'a mut W, compare: bool, limit_kib: u64) -> Self {
+        let pace = Pace { started: Instant::now(), sent: 0, kib: limit_kib };
+        Self { device, to, compare, buffer: Buffer::new(), hash: hasher(), pace, read: 0 }
+    }
+
+    /// Sends `range` piece by piece: as `WRITE`, or as `SAME` in a comparison. `after` is
+    /// called after every piece with its length.
+    fn write(&mut self, range: Range, mut after: impl FnMut(&mut Self, u64) -> io::Result<()>) -> io::Result<()> {
+        let mut offset = range.offset;
+        while offset < range.end() {
+            let length = (range.end() - offset).min(PIECE as u64) as usize;
+            let bytes = self.buffer.bytes(length);
+            self.device.read_exact_at(bytes, offset)?;
+            let piece = Range { offset, length: length as u64 };
+            let head = header(if self.compare { SAME } else { WRITE }, piece);
+            self.hash.update(&head);
+            self.hash.update(bytes);
+            self.to.write_all(&head)?;
+            if !self.compare {
+                self.to.write_all(bytes)?;
+                self.pace.wait(length);
+            }
+            offset += length as u64;
+            self.read += length as u64;
+            after(self, length as u64)?;
+        }
+        Ok(())
+    }
+
+    /// Sends a record without bytes, hashed.
+    fn record(&mut self, kind: u8, range: Range) -> io::Result<()> {
+        let head = header(kind, range);
+        self.hash.update(&head);
+        self.to.write_all(&head)
+    }
+
+    /// Sends the hash of everything since the last one, as `CHECK` or as `END`.
+    fn check(&mut self, kind: u8) -> io::Result<()> {
+        self.to.write_all(&header(kind, Range { offset: 0, length: 32 }))?;
+        self.to.write_all(sum(&mut self.hash).as_ref())?;
+        // A comparison sends next to nothing: without this the other node would hear of it
+        // only when a buffer on the way is full, and give up waiting.
+        self.to.flush()
+    }
+}
+
 /// Sends what `changes` say of `device` into `to`. With `compare` nothing of the volume is
 /// sent: the ranges to write go as `SAME`, hashed here, and the ones to let go are left out.
 /// Returns the bytes of the volume that were read.
 pub fn send(device: &File, changes: &[Change], asked: &Asked, to: &mut impl Write) -> io::Result<u64> {
-    let mut buffer = Buffer::new();
-    let mut hash = hasher();
-    let mut pace = Pace { started: Instant::now(), sent: 0, kib: asked.limit_kib };
-    let (mut read, mut segment) = (0u64, 0u64);
+    let mut sender = Sender::new(device, to, asked.compare, asked.limit_kib);
+    let mut segment = 0u64;
     for change in changes {
         match change {
-            Change::Write(range) => {
-                let mut offset = range.offset;
-                while offset < range.end() {
-                    let length = (range.end() - offset).min(PIECE as u64) as usize;
-                    let bytes = buffer.bytes(length);
-                    device.read_exact_at(bytes, offset)?;
-                    let piece = Range { offset, length: length as u64 };
-                    let head = header(if asked.compare { SAME } else { WRITE }, piece);
-                    hash.update(&head);
-                    hash.update(bytes);
-                    to.write_all(&head)?;
-                    if !asked.compare {
-                        to.write_all(bytes)?;
-                        pace.wait(length);
-                    }
-                    offset += length as u64;
-                    read += length as u64;
-                    segment += length as u64;
-                    if segment >= SEGMENT {
-                        to.write_all(&header(CHECK, Range { offset: 0, length: 32 }))?;
-                        to.write_all(sum(&mut hash).as_ref())?;
-                        // A comparison sends next to nothing: without this the other node would
-                        // hear of it only when a buffer on the way is full, and give up waiting.
-                        to.flush()?;
-                        segment = 0;
-                    }
+            Change::Write(range) => sender.write(*range, |sender, length| {
+                segment += length;
+                if segment >= SEGMENT {
+                    segment = 0;
+                    sender.check(CHECK)?;
                 }
-            }
+                Ok(())
+            })?,
             Change::Discard(_) if asked.compare => {}
             Change::Discard(range) => {
-                let head = header(DISCARD, *range);
-                hash.update(&head);
-                to.write_all(&head)?;
+                sender.record(DISCARD, *range)?;
                 segment += WEIGHT;
             }
         }
     }
-    to.write_all(&header(END, Range { offset: 0, length: 32 }))?;
-    to.write_all(sum(&mut hash).as_ref())?;
-    to.flush()?;
-    Ok(read)
+    sender.check(END)?;
+    Ok(sender.read)
+}
+
+/// A range of the volume with everything to write and to let go inside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Chunk {
+    range: Range,
+    changes: Vec<Change>,
+}
+
+/// What a pass sends, cut into chunks for the parts of the pass to take: the chunks follow each
+/// other and cover the volume from its first byte to its last, and none carries more than a
+/// segment.
+pub struct Queue {
+    chunks: Mutex<VecDeque<Chunk>>,
+    /// How many chunks there were to begin with.
+    count: usize,
+}
+
+impl Queue {
+    /// Cuts `changes` of a volume of `size_bytes`: in the order of their offsets, none
+    /// overlapping another, as [`Pass::changes`] are. A comparison lets nothing go, and its
+    /// queue has no such range.
+    pub fn new(changes: &[Change], size_bytes: u64, compare: bool) -> Self {
+        let mut chunks: VecDeque<Chunk> = VecDeque::new();
+        let mut current: Vec<Change> = Vec::new();
+        let (mut start, mut weight) = (0u64, 0u64);
+        // Ends the chunk at `end`: the next one starts there.
+        let mut cut = |current: &mut Vec<Change>, start: &mut u64, weight: &mut u64, end: u64| {
+            chunks.push_back(Chunk {
+                range: Range { offset: *start, length: end - *start },
+                changes: std::mem::take(current),
+            });
+            (*start, *weight) = (end, 0);
+        };
+        for change in changes {
+            match *change {
+                Change::Discard(_) if compare => {}
+                Change::Discard(range) => {
+                    current.push(*change);
+                    weight += WEIGHT;
+                    if weight >= SEGMENT {
+                        cut(&mut current, &mut start, &mut weight, range.end());
+                    }
+                }
+                Change::Write(range) => {
+                    let mut offset = range.offset;
+                    while offset < range.end() {
+                        let length = (range.end() - offset).min(SEGMENT - weight);
+                        current.push(Change::Write(Range { offset, length }));
+                        offset += length;
+                        weight += length;
+                        if weight >= SEGMENT {
+                            cut(&mut current, &mut start, &mut weight, offset);
+                        }
+                    }
+                }
+            }
+        }
+        // Whatever of the volume is left belongs to a last chunk, with or without changes.
+        if start < size_bytes {
+            cut(&mut current, &mut start, &mut weight, size_bytes);
+        } else if let Some(last) = chunks.back_mut() {
+            last.changes.append(&mut current);
+        }
+        let count = chunks.len();
+        Self { chunks: Mutex::new(chunks), count }
+    }
+
+    /// How many chunks the queue was made with: more parts than that have nothing to do.
+    pub fn chunks(&self) -> usize {
+        self.count
+    }
+
+    fn next(&self) -> Option<Chunk> {
+        self.chunks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop_front()
+    }
+}
+
+/// Sends chunks of `queue` into `to`, one part of a pass, until the queue is empty: a `SPAN`,
+/// what the chunk has, and its `CHECK`. `limit_kib` is what this part may take of the network.
+/// Returns the bytes of the volume that were read.
+pub fn send_part(device: &File, queue: &Queue, compare: bool, limit_kib: u64, to: &mut impl Write) -> io::Result<u64> {
+    let mut sender = Sender::new(device, to, compare, limit_kib);
+    while let Some(chunk) = queue.next() {
+        sender.record(SPAN, chunk.range)?;
+        for change in chunk.changes {
+            match change {
+                Change::Write(range) => sender.write(range, |_, _| Ok(()))?,
+                Change::Discard(range) => sender.record(DISCARD, range)?,
+            }
+        }
+        sender.check(CHECK)?;
+    }
+    // Of nothing: every chunk has ended with its check.
+    sender.check(END)?;
+    Ok(sender.read)
+}
+
+/// Whether `spans` cover a volume of `size_bytes` from its first byte to its last, with no gap
+/// and no overlap.
+pub fn covers(spans: &[Range], size_bytes: u64) -> bool {
+    let mut spans = spans.to_vec();
+    spans.sort_by_key(|span| span.offset);
+    let mut covered = 0u64;
+    for span in spans {
+        if span.offset != covered || span.length == 0 {
+            return false;
+        }
+        covered = span.end();
+    }
+    covered == size_bytes
+}
+
+/// Checks that `device`, a copy that has `mapped`, holds nothing but zeros in `range`: what a
+/// copy is larger by than its volume was compared with nothing.
+pub fn holds_nothing(device: &File, mapped: &[Range], range: Range) -> io::Result<()> {
+    Leftovers { mapped, next: 0, covered: range.offset }.check(device, range.end(), &mut Buffer::new())
 }
 
 /// What a stream did to a copy.
@@ -474,6 +640,8 @@ struct Written {
     theirs: [u8; 32],
     /// How far the stream had come at the check.
     before: u64,
+    /// The chunk that ends with the check, in a part of a pass.
+    span: Option<Range>,
 }
 
 /// How many checks may wait for the thread that reads back, besides the one it is at. A
@@ -482,14 +650,19 @@ struct Written {
 const WAITING: usize = 1;
 
 /// Reads back from `device` what `written` names, check by check, and compares its hash with
-/// the one of the sender, until nothing more is handed over.
-fn read_back(device: &File, written: mpsc::Receiver<Written>) -> io::Result<()> {
+/// the one of the sender, until nothing more is handed over. Returns the chunks that were
+/// checked.
+fn read_back(device: &File, written: mpsc::Receiver<Written>) -> io::Result<Vec<Range>> {
     let mut buffer = Buffer::new();
-    for Written { changes, theirs, before } in written {
+    let mut spans = Vec::new();
+    for Written { changes, theirs, before, span } in written {
         if !changes.is_empty() {
             device.sync_data()?;
         }
         let mut hash = hasher();
+        if let Some(span) = span {
+            hash.update(&header(SPAN, span));
+        }
         for (kind, range) in changes {
             hash.update(&header(kind, range));
             if kind == WRITE {
@@ -501,8 +674,9 @@ fn read_back(device: &File, written: mpsc::Receiver<Written>) -> io::Result<()> 
         if hash.finish().as_ref() != theirs {
             return Err(invalid(format!("what was written to the copy before byte {before} is not what was sent")));
         }
+        spans.extend(span);
     }
-    Ok(())
+    Ok(spans)
 }
 
 /// Applies the stream `from` to `device`, a copy of `size_bytes`, and checks it against the
@@ -517,31 +691,57 @@ fn read_back(device: &File, written: mpsc::Receiver<Written>) -> io::Result<()> 
 /// `Err` of the kind `InvalidData` says that the copy is not what the sender has: it is not to
 /// be taken for a copy of anything any more.
 pub fn receive(from: &mut impl Read, device: &File, size_bytes: u64, mapped: Option<&[Range]>) -> io::Result<Received> {
+    receive_checked(from, device, size_bytes, mapped, false).map(|(received, _)| received)
+}
+
+/// Applies `from`, one part of a pass or of a comparison that travels in parts, as
+/// [`receive`] applies a whole stream. Returns the ranges of the chunks the part brought, each
+/// of them checked: the pass is whole when the ranges of all its parts cover the volume, see
+/// [`covers`]. What a copy has past `size_bytes`, the size of the volume, no part looks at.
+pub fn receive_part(
+    from: &mut impl Read,
+    device: &File,
+    size_bytes: u64,
+    mapped: Option<&[Range]>,
+) -> io::Result<(Received, Vec<Range>)> {
+    receive_checked(from, device, size_bytes, mapped, true)
+}
+
+fn receive_checked(
+    from: &mut impl Read,
+    device: &File,
+    size_bytes: u64,
+    mapped: Option<&[Range]>,
+    parts: bool,
+) -> io::Result<(Received, Vec<Range>)> {
     if mapped.is_some() {
-        return apply(from, device, size_bytes, mapped, None);
+        return apply(from, device, size_bytes, mapped, None, parts);
     }
     std::thread::scope(|threads| {
         let (written, to_read_back) = mpsc::sync_channel(WAITING);
         let checking = threads.spawn(move || read_back(device, to_read_back));
-        let applied = apply(from, device, size_bytes, None, Some(&written));
+        let applied = apply(from, device, size_bytes, None, Some(&written), parts);
         // Nothing more to check: the thread ends when it has read back what waits for it.
         drop(written);
         let checked = checking.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         // A check that failed is why the stream could hand over no more, and says more of the
         // copy than a stream that ended early.
-        checked.and(applied)
+        let spans = checked?;
+        Ok((applied?.0, spans))
     })
 }
 
 /// Takes the stream `from` record by record. A pass hands what it wrote over to `written` at
-/// every check; a comparison, with `mapped`, makes its checks itself.
+/// every check; a comparison, with `mapped`, makes its checks itself and returns the chunks it
+/// compared. With `parts` the stream is a part: everything is inside a chunk.
 fn apply(
     from: &mut impl Read,
     device: &File,
     size_bytes: u64,
     mapped: Option<&[Range]>,
     written: Option<&mpsc::SyncSender<Written>>,
-) -> io::Result<Received> {
+    parts: bool,
+) -> io::Result<(Received, Vec<Range>)> {
     let mut buffer = Buffer::new();
     let mut hash = hasher();
     let mut received = Received::default();
@@ -549,6 +749,9 @@ fn apply(
     let mut pending: Vec<(u8, Range)> = Vec::new();
     let mut leftovers = mapped.map(|mapped| Leftovers { mapped, next: 0, covered: 0 });
     let mut before = 0u64;
+    // The chunk the stream is in, and the chunks a comparison has checked.
+    let mut span: Option<Range> = None;
+    let mut spans: Vec<Range> = Vec::new();
     loop {
         let mut head = [0u8; 17];
         from.read_exact(&mut head)?;
@@ -557,23 +760,45 @@ fn apply(
             offset: u64::from_be_bytes(head[1..9].try_into().expect("eight bytes")),
             length: u64::from_be_bytes(head[9..17].try_into().expect("eight bytes")),
         };
+        let out_of_place = || invalid(format!("a record of the stream is out of place: {range:?}"));
         match kind {
-            WRITE | DISCARD | SAME => {
+            SPAN if parts => {
                 let end = range.offset.checked_add(range.length).filter(|end| *end <= size_bytes);
+                if end.is_none() || range.length == 0 || range.offset < before || span.is_some() {
+                    return Err(out_of_place());
+                }
+                before = range.offset;
+            }
+            WRITE | DISCARD | SAME => {
+                // In a part nothing is outside the chunk it came in.
+                let limit = match span {
+                    Some(span) => span.end(),
+                    None if parts => return Err(out_of_place()),
+                    None => size_bytes,
+                };
+                let end = range.offset.checked_add(range.length).filter(|end| *end <= limit);
                 let carried = kind != DISCARD;
                 if end.is_none()
                     || range.length == 0
                     || range.offset < before
                     || (carried && range.length > PIECE as u64)
                 {
-                    return Err(invalid(format!("a record of the stream is out of place: {range:?}")));
+                    return Err(out_of_place());
                 }
                 before = range.end();
             }
-            CHECK | END if range.length == 32 => {}
+            CHECK if range.length == 32 && parts == span.is_some() => {}
+            END if range.length == 32 && span.is_none() => {}
             _ => return Err(invalid(format!("the stream has a record of an unknown kind {kind}"))),
         }
         match (kind, leftovers.as_mut()) {
+            (SPAN, None) => span = Some(range),
+            (SPAN, Some(leftovers)) => {
+                // What lies between two chunks of this part is of another part.
+                leftovers.covered = range.offset;
+                hash.update(&head);
+                span = Some(range);
+            }
             (WRITE, None) => {
                 let bytes = buffer.bytes(range.length as usize);
                 from.read_exact(bytes)?;
@@ -599,24 +824,36 @@ fn apply(
                 let mut theirs = [0u8; 32];
                 from.read_exact(&mut theirs)?;
                 let written = written.ok_or_else(|| io::Error::other("a pass has nobody to check what it wrote"))?;
-                let handed = written.send(Written { changes: std::mem::take(&mut pending), theirs, before });
+                // A chunk ends where its range ends, whatever of it was written.
+                before = span.map_or(before, |span| span.end());
+                let changes = std::mem::take(&mut pending);
+                let handed = written.send(Written { changes, theirs, before, span: span.take() });
                 if handed.is_err() {
                     // The thread that reads back has ended, with what it found.
                     return Err(io::Error::other("what was written to the copy is checked no more"));
                 }
                 if kind == END {
-                    return Ok(received);
+                    return Ok((received, spans));
                 }
             }
             (CHECK | END, Some(leftovers)) => {
                 let mut theirs = [0u8; 32];
                 from.read_exact(&mut theirs)?;
+                // Before the hashes are compared: what the copy holds and the volume does not
+                // says more than a hash that differs.
+                if let Some(span) = span {
+                    leftovers.check(device, span.end(), &mut buffer)?;
+                    before = span.end();
+                }
                 if sum(&mut hash).as_ref() != theirs {
                     return Err(invalid(format!("the copy differs from the volume before byte {before}")));
                 }
+                spans.extend(span.take());
                 if kind == END {
-                    leftovers.check(device, size_bytes, &mut buffer)?;
-                    return Ok(received);
+                    if !parts {
+                        leftovers.check(device, size_bytes, &mut buffer)?;
+                    }
+                    return Ok((received, spans));
                 }
             }
             (WRITE | DISCARD, Some(_)) => {
@@ -945,6 +1182,259 @@ mod tests {
         let cut = &stream[..second_at + 100];
         let error = receive(&mut &cut[..], &copy, 8 << 20, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
+        for path in [source_path, copy_path] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// A volume of 80 MiB whose every MiB has a byte of its own, and what a pass sends of it:
+    /// as many ranges to let go as weigh a segment, and 66 MiB to write, from the 8th on.
+    fn volume(test: &str) -> (PathBuf, File, Vec<Change>) {
+        let (path, source) = device(test, 80 * MIB, 0);
+        let pattern: Vec<u8> = (0..80 * MIB).map(|byte| (byte / MIB) as u8 + 1).collect();
+        std::fs::write(&path, pattern).unwrap();
+        let mut changes: Vec<Change> = (0..SEGMENT / WEIGHT).map(|i| discard(i * 4096, 512)).collect();
+        changes.push(write(8 * MIB, 66 * MIB));
+        (path, source, changes)
+    }
+
+    /// Where the chunks of a part are in its stream, each from its `SPAN` to the end of its
+    /// `CHECK`, with the range of the chunk.
+    fn chunks_of(stream: &[u8]) -> Vec<(std::ops::Range<usize>, Range)> {
+        let (mut chunks, mut at, mut started) = (Vec::new(), 0usize, None);
+        while at < stream.len() {
+            let range = Range {
+                offset: u64::from_be_bytes(stream[at + 1..at + 9].try_into().unwrap()),
+                length: u64::from_be_bytes(stream[at + 9..at + 17].try_into().unwrap()),
+            };
+            let kind = stream[at];
+            match kind {
+                SPAN => started = Some((at, range)),
+                CHECK => {
+                    let (from, span) = started.take().unwrap();
+                    chunks.push((from..at + 17 + 32, span));
+                }
+                _ => {}
+            }
+            at += 17 + if matches!(kind, WRITE | CHECK | END) { range.length as usize } else { 0 };
+        }
+        chunks
+    }
+
+    #[test]
+    fn queue_cuts_a_volume_into_chunks_that_follow_each_other() {
+        let changes = vec![discard(0, 4096), write(MIB, 150 * MIB), discard(152 * MIB, 4096)];
+        let queue = Queue::new(&changes, 200 * MIB, false);
+        let chunks: Vec<Chunk> = std::iter::from_fn(|| queue.next()).collect();
+        assert_eq!(queue.chunks(), chunks.len());
+        // 150 MiB do not fit two segments.
+        assert_eq!(chunks.len(), 3);
+        // From the first byte of the volume to its last, each where the one before ended.
+        assert_eq!(chunks[0].range.offset, 0);
+        assert_eq!(chunks[2].range.end(), 200 * MIB);
+        assert!(chunks.windows(2).all(|pair| pair[0].range.end() == pair[1].range.offset));
+        let mut brought: Vec<Change> = Vec::new();
+        for chunk in &chunks {
+            let data: u64 = written(&chunk.changes).iter().map(|range| range.length).sum();
+            assert!(data <= SEGMENT, "{data} bytes in one chunk");
+            for change in &chunk.changes {
+                let range = change.range();
+                assert!(chunk.range.offset <= range.offset && range.end() <= chunk.range.end(), "{change:?}");
+                // Put together again what was cut in two.
+                match (brought.last_mut(), change) {
+                    (Some(Change::Write(last)), Change::Write(range)) if last.end() == range.offset => {
+                        last.length += range.length
+                    }
+                    _ => brought.push(*change),
+                }
+            }
+        }
+        assert_eq!(brought, changes);
+
+        // A volume with nothing to send is one chunk with nothing in it: it is covered as well.
+        let queue = Queue::new(&[], 200 * MIB, false);
+        assert_eq!(queue.next(), Some(Chunk { range: Range { offset: 0, length: 200 * MIB }, changes: vec![] }));
+        assert_eq!(queue.next(), None);
+
+        // A comparison lets nothing go.
+        let queue = Queue::new(&changes, 200 * MIB, true);
+        let compared: Vec<Change> = std::iter::from_fn(|| queue.next()).flat_map(|chunk| chunk.changes).collect();
+        assert!(compared.iter().all(|change| matches!(change, Change::Write(_))), "{compared:?}");
+        assert_eq!(compared.iter().map(|change| change.range().length).sum::<u64>(), 150 * MIB);
+    }
+
+    #[test]
+    fn ranges_cover_a_volume_only_without_a_gap_and_without_an_overlap() {
+        let span = |offset, length| Range { offset, length };
+        assert!(covers(&[span(4, 6), span(0, 4)], 10));
+        assert!(covers(&[], 0));
+        assert!(!covers(&[], 10));
+        assert!(!covers(&[span(0, 4), span(5, 5)], 10), "a gap");
+        assert!(!covers(&[span(0, 6), span(4, 6)], 10), "an overlap");
+        assert!(!covers(&[span(0, 4), span(0, 4), span(4, 6)], 10), "a chunk twice");
+        assert!(!covers(&[span(1, 9)], 10), "not from the first byte");
+        assert!(!covers(&[span(0, 9)], 10), "not to the last byte");
+        assert!(!covers(&[span(0, 11)], 10), "past the volume");
+    }
+
+    #[test]
+    fn pass_in_parts_brings_what_the_volume_holds_and_is_whole_only_with_every_chunk() {
+        let (source_path, source, changes) = volume("parts-source");
+        let (copy_path, copy) = device("parts-copy", 80 * MIB, 0xaa);
+        // Three parts take the chunks of one queue at the same time.
+        let queue = Queue::new(&changes, 80 * MIB, false);
+        assert_eq!(queue.chunks(), 3);
+        let streams: Vec<Vec<u8>> = std::thread::scope(|threads| {
+            let sending: Vec<_> = (0..3)
+                .map(|_| {
+                    threads.spawn(|| {
+                        let mut stream = Vec::new();
+                        send_part(&source, &queue, false, 0, &mut stream).unwrap();
+                        stream
+                    })
+                })
+                .collect();
+            sending.into_iter().map(|part| part.join().unwrap()).collect()
+        });
+        let received: Vec<(Received, Vec<Range>)> = std::thread::scope(|threads| {
+            let copy = &copy;
+            let receiving: Vec<_> = streams
+                .iter()
+                .map(|stream| {
+                    threads.spawn(move || receive_part(&mut stream.as_slice(), copy, 80 * MIB, None).unwrap())
+                })
+                .collect();
+            receiving.into_iter().map(|part| part.join().unwrap()).collect()
+        });
+        let spans: Vec<Range> = received.iter().flat_map(|(_, spans)| spans.clone()).collect();
+        assert_eq!(spans.len(), 3);
+        assert!(covers(&spans, 80 * MIB), "{spans:?}");
+        assert_eq!(received.iter().map(|(received, _)| received.written_bytes).sum::<u64>(), 66 * MIB);
+        assert_eq!(received.iter().map(|(received, _)| received.discarded_bytes).sum::<u64>(), 1024 * 512);
+
+        let has = std::fs::read(&copy_path).unwrap();
+        let expected = |byte: usize| match byte as u64 {
+            at if (8 * MIB..74 * MIB).contains(&at) => (at / MIB) as u8 + 1,
+            at if at < 1024 * 4096 && at % 4096 < 512 => 0,
+            _ => 0xaa,
+        };
+        let wrong = has.iter().enumerate().find(|(byte, has)| **has != expected(*byte));
+        assert_eq!(wrong, None, "the first byte that is not what the pass brings");
+
+        // A pass that lost a chunk on its way: every part of it ends well, and the volume is
+        // not covered.
+        let whole: Vec<u8> = {
+            let queue = Queue::new(&changes, 80 * MIB, false);
+            let mut stream = Vec::new();
+            send_part(&source, &queue, false, 0, &mut stream).unwrap();
+            stream
+        };
+        let chunks = chunks_of(&whole);
+        assert_eq!(chunks.len(), 3);
+        let mut without = whole.clone();
+        without.drain(chunks[1].0.clone());
+        let (_, spans) = receive_part(&mut without.as_slice(), &copy, 80 * MIB, None).unwrap();
+        assert_eq!(spans, vec![chunks[0].1, chunks[2].1]);
+        assert!(!covers(&spans, 80 * MIB));
+        for path in [source_path, copy_path] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn part_that_is_not_what_was_sent_or_not_inside_its_chunks_is_refused() {
+        let (source_path, source, changes) = volume("refused-source");
+        let (copy_path, copy) = device("refused-copy", 80 * MIB, 0xaa);
+        let queue = Queue::new(&changes, 80 * MIB, false);
+        let mut stream = Vec::new();
+        send_part(&source, &queue, false, 0, &mut stream).unwrap();
+        let chunks = chunks_of(&stream);
+        let receive_changed = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut changed = stream.clone();
+            change(&mut changed);
+            receive_part(&mut changed.as_slice(), &copy, 80 * MIB, None).unwrap_err()
+        };
+        let last = chunks[2].0.start;
+
+        // A byte of the last chunk changes on its way.
+        let error = receive_changed(&|stream| stream[last + 17 + 17 + 100] ^= 1);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("is not what was sent"), "{error}");
+        // A chunk that says it covers more than the sender cut it for.
+        let error = receive_changed(&|stream| stream[chunks[0].0.start + 16] ^= 1);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("is not what was sent"), "{error}");
+        // A chunk that says it covers less than it brings.
+        let error = receive_changed(&|stream| {
+            stream[last + 9..last + 17].copy_from_slice(&MIB.to_be_bytes());
+        });
+        assert!(error.to_string().contains("out of place"), "{error}");
+        // A chunk that starts before the one before it has ended.
+        let error = receive_changed(&|stream| {
+            stream[last + 1..last + 9].copy_from_slice(&0u64.to_be_bytes());
+        });
+        assert!(error.to_string().contains("out of place"), "{error}");
+        // A stream that was cut before its end.
+        let error = receive_changed(&|stream| stream.truncate(stream.len() - 17 - 32));
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        // A chunk without its check.
+        let error = receive_changed(&|stream| {
+            stream.drain(chunks[2].0.end - 17 - 32..chunks[2].0.end);
+        });
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // The two kinds of stream are not taken for each other.
+        let error = receive(&mut stream.as_slice(), &copy, 80 * MIB, None).unwrap_err();
+        assert!(error.to_string().contains("unknown kind"), "{error}");
+        let mut plain = Vec::new();
+        send(&source, &changes, &Asked::default(), &mut plain).unwrap();
+        let error = receive_part(&mut plain.as_slice(), &copy, 80 * MIB, None).unwrap_err();
+        assert!(error.to_string().contains("out of place"), "{error}");
+        for path in [source_path, copy_path] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn comparison_in_parts_finds_what_differs_and_what_the_volume_does_not_have() {
+        let (source_path, source, changes) = volume("compared-source");
+        let (copy_path, copy) = device("compared-copy", 80 * MIB, 0);
+        std::fs::write(&copy_path, std::fs::read(&source_path).unwrap()).unwrap();
+        let compare = |mapped: &[Range]| {
+            let queue = Queue::new(&changes, 80 * MIB, true);
+            let mut stream = Vec::new();
+            send_part(&source, &queue, true, 0, &mut stream).unwrap();
+            assert!(stream.len() < 64 * 1024, "nothing of the volume crosses the network");
+            receive_part(&mut stream.as_slice(), &copy, 80 * MIB, Some(mapped))
+        };
+        let has = Range { offset: 8 * MIB, length: 66 * MIB };
+
+        let (received, spans) = compare(&[has]).unwrap();
+        assert_eq!(received.compared_bytes, 66 * MIB);
+        assert!(covers(&spans, 80 * MIB), "{spans:?}");
+
+        // The copy has blocks where the volume has none: before what is compared, and after
+        // it, in the last chunk. They hold the pattern of the test, which is no zeros.
+        let error = compare(&[Range { offset: 6 * MIB, length: MIB }, has]).unwrap_err();
+        assert!(error.to_string().contains(&format!("holds data at byte {}", 6 * MIB)), "{error}");
+        let error = compare(&[has, Range { offset: 76 * MIB, length: MIB }]).unwrap_err();
+        assert!(error.to_string().contains(&format!("holds data at byte {}", 76 * MIB)), "{error}");
+
+        // A byte of the copy differs.
+        let mut changed = std::fs::read(&copy_path).unwrap();
+        changed[(70 * MIB) as usize] ^= 1;
+        std::fs::write(&copy_path, &changed).unwrap();
+        let error = compare(&[has]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("differs from the volume"), "{error}");
+
+        // What a copy is larger by than its volume is looked at apart.
+        assert!(holds_nothing(&copy, &[has], Range { offset: 78 * MIB, length: 2 * MIB }).is_ok());
+        let mapped = [has, Range { offset: 79 * MIB, length: MIB }];
+        let error = holds_nothing(&copy, &mapped, Range { offset: 78 * MIB, length: 2 * MIB }).unwrap_err();
+        assert!(error.to_string().contains(&format!("holds data at byte {}", 79 * MIB)), "{error}");
         for path in [source_path, copy_path] {
             std::fs::remove_file(path).unwrap();
         }

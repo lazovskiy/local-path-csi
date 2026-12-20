@@ -170,6 +170,10 @@ fn one_at_a_time() -> usize {
     1
 }
 
+fn one_part() -> u32 {
+    1
+}
+
 fn a_day() -> u64 {
     86400
 }
@@ -194,6 +198,10 @@ pub struct Transfer {
     /// Volumes a node receives at a time; the rest wait.
     #[serde(default = "one_at_a_time")]
     pub concurrency: usize,
+    /// Parts of one volume that are copied at a time, when what asks for the copy names no
+    /// number of its own.
+    #[serde(default = "one_part")]
+    pub parallelism: u32,
     /// KiB per second one copy may take of the network; zero is no limit.
     #[serde(default, rename = "bandwidthLimitKiB")]
     pub bandwidth_limit_kib: u64,
@@ -221,6 +229,7 @@ impl Default for Transfer {
         Self {
             port: default_port(),
             concurrency: one_at_a_time(),
+            parallelism: one_part(),
             bandwidth_limit_kib: 0,
             keep_source_seconds: a_day(),
             compression: compression::Compression::default(),
@@ -278,6 +287,8 @@ pub enum ConfigError {
     FillLimits(String),
     #[error("transfer: concurrency must be at least 1")]
     NoConcurrency,
+    #[error("transfer: parallelism must be from 1 to {most}")]
+    Parallelism { most: u32 },
     #[error("transfer: compressionLevel must be from {lowest} to {highest} and not 0")]
     CompressionLevel { lowest: i32, highest: i32 },
 }
@@ -331,6 +342,9 @@ impl Config {
         }
         if config.transfer.concurrency == 0 {
             return Err(ConfigError::NoConcurrency);
+        }
+        if !(1..=crate::transfer::MOST_PARTS).contains(&config.transfer.parallelism) {
+            return Err(ConfigError::Parallelism { most: crate::transfer::MOST_PARTS });
         }
         let level = config.transfer.compression_level;
         if level == 0 || !compression::ZSTD_LEVELS.contains(&level) {
@@ -554,5 +568,17 @@ mod tests {
         // The levels are of a thin pool: a directory has none.
         let directory = r#"{"pools":[{"name":"default","path":"/mnt/pool","data":{"closeAt":90}}]}"#;
         assert!(matches!(Config::parse(directory).unwrap_err(), ConfigError::Json(_)));
+    }
+
+    #[test]
+    fn parts_of_a_copy_are_one_unless_set_and_at_most_what_a_pass_is_given_out_in() {
+        assert_eq!(Config::parse(r#"{"pools":[]}"#).unwrap().transfer.parallelism, 1);
+        let set = Config::parse(r#"{"pools":[],"transfer":{"parallelism":64}}"#).unwrap();
+        assert_eq!(set.transfer.parallelism, 64);
+        for outside in [0, 65] {
+            let json = format!(r#"{{"pools":[],"transfer":{{"parallelism":{outside}}}}}"#);
+            let error = Config::parse(&json).unwrap_err();
+            assert_eq!(error.to_string(), "transfer: parallelism must be from 1 to 64", "{outside}");
+        }
     }
 }

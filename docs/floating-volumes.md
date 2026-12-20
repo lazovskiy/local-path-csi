@@ -165,6 +165,8 @@ them to the replica that is left.
 
 - A node receives `transfer.concurrency` volumes at a time. `transfer.bandwidthLimitKiB` limits
   the speed of each copy.
+- A volume of a [thin pool](thin-lvm.md#volumes-that-move) is copied in `transfer.parallelism`
+  parts at a time. A volume of a directory pool is copied as one stream.
 - The agent of the node that holds the data compresses it with zstd. rsync itself sends files
   uncompressed. To see how much compression saves, compare
   `local_path_csi_transfer_uncompressed_bytes_total` and

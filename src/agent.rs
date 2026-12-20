@@ -463,7 +463,7 @@ async fn report_node(
                     .address
                     .as_ref()
                     .map(|_| transport.identity.certificate_pem().to_string()),
-                capabilities: vec![api::CAPABILITY_OPERATIONS.to_string()],
+                capabilities: vec![api::CAPABILITY_OPERATIONS.to_string(), api::CAPABILITY_PARTS.to_string()],
             };
             match report(&node, &nodes, &cluster_nodes, &status).await {
                 Ok(()) => {

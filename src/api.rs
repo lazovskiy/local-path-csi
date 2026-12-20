@@ -468,6 +468,9 @@ pub struct LocalCSIAgentOperationStatus {
 /// What an agent can do, as it declares in the report of its node.
 pub const CAPABILITY_OPERATIONS: &str = "operations";
 
+/// The agent plans a pass over a volume and gives it out in parts, over several connections.
+pub const CAPABILITY_PARTS: &str = "parts";
+
 impl LocalCSIAgentOperation {
     /// The name of the operation that syncs `volume` at `generation` to `node`. One move of a
     /// volume, and one generation of it, has one: whoever creates it second finds it there.

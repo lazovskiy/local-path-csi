@@ -22,6 +22,7 @@
 //! The serving side takes nothing on trust: who asks is settled by the certificate, what is
 //! given out by the [`Gate`], and the path of the request is replaced by the one the gate names.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
@@ -111,7 +112,36 @@ struct Request {
     /// The volume is asked for as blocks, and `args` are of no use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocks: Option<blocks::Asked>,
+    /// A pass is to be prepared and given out in parts: no data follows, and the pass lives
+    /// for as long as this connection is open. `args` and `blocks` are of no use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<Plan>,
+    /// A part of the pass of this name is asked for. `args` and `blocks` are of no use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part: Option<String>,
 }
+
+/// What the receiving agent asks to be planned.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct Plan {
+    /// How many parts the receiving agent wants.
+    parts: u32,
+    /// The volume is asked for as blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocks: Option<blocks::Asked>,
+}
+
+/// What the agent that holds the data has planned.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct Planned {
+    /// The name the parts are asked for by.
+    pass: String,
+    /// How many parts are worth asking for: not more than was wanted.
+    parts: u32,
+}
+
+/// The most parts a pass is given out in, whatever is asked for.
+pub const MOST_PARTS: u32 = 64;
 
 #[derive(Serialize, Deserialize, Debug)]
 struct Reply {
@@ -123,6 +153,15 @@ struct Reply {
     /// What the stream of blocks that follows brings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocks: Option<blocks::Described>,
+    /// The pass that was planned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<Planned>,
+}
+
+impl Reply {
+    fn refusal(why: String) -> Self {
+        Self { error: Some(why), compression: None, blocks: None, plan: None }
+    }
 }
 
 /// A volume that is given out as blocks.
@@ -255,6 +294,44 @@ pub trait Gate: Send + Sync + 'static {
         let _ = (node, certificate, operation, asked);
         std::future::ready(Err(format!("volume {volume} is not given out as blocks")))
     }
+
+    /// Whether `node` may have a part of a pass over `volume` that was planned for `operation`.
+    /// Nothing is prepared: the pass was, when it was planned. A gate that plans no pass gives
+    /// out no part of one.
+    fn admit_part(
+        &self,
+        node: &str,
+        certificate: &[u8],
+        volume: &str,
+        operation: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        let _ = (node, certificate, operation);
+        std::future::ready(Err(format!("volume {volume} is not given out in parts")))
+    }
+}
+
+/// A pass that is given out in parts, for as long as the connection of its plan is open.
+struct Planning {
+    node: String,
+    volume: String,
+    operation: String,
+    /// The device of the snapshot.
+    device: PathBuf,
+    queue: blocks::Queue,
+    compare: bool,
+    /// KiB per second each part may take of the network; zero is no limit.
+    limit_kib: u64,
+    /// Becomes true when the pass is over: its parts stop.
+    over: tokio::sync::watch::Receiver<bool>,
+    /// Gone when nothing reads the snapshot for this pass any more.
+    _reading: tokio::sync::mpsc::Sender<()>,
+}
+
+/// The passes this agent gives out in parts, by their names.
+type Passes = Arc<Mutex<HashMap<String, Arc<Planning>>>>;
+
+fn passes_of(passes: &Passes) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Planning>>> {
+    passes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// An end of a stream of the runtime for code that waits for a disk: every call waits on the
@@ -296,6 +373,7 @@ pub async fn serve<G: Gate>(
     zstd_level: Option<i32>,
 ) {
     let acceptor = TlsAcceptor::from(tls);
+    let passes = Passes::default();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -309,9 +387,9 @@ pub async fn serve<G: Gate>(
         if let Err(e) = keep_alive(&stream) {
             tracing::warn!(%peer, error = %e, "cannot have the connection watched over");
         }
-        let (acceptor, gate, rsync) = (acceptor.clone(), gate.clone(), rsync.clone());
+        let (acceptor, gate, rsync, passes) = (acceptor.clone(), gate.clone(), rsync.clone(), passes.clone());
         tokio::spawn(async move {
-            if let Err(e) = give_out(stream, acceptor, gate, rsync, zstd_level).await {
+            if let Err(e) = give_out(stream, acceptor, gate, passes, rsync, zstd_level).await {
                 tracing::warn!(%peer, error = %e, "serving a volume failed");
             }
         });
@@ -322,6 +400,7 @@ async fn give_out<G: Gate>(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     gate: Arc<G>,
+    passes: Passes,
     rsync: PathBuf,
     zstd_level: Option<i32>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -335,6 +414,12 @@ async fn give_out<G: Gate>(
     let certificate = stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()).map(|c| c.to_vec());
     let certificate = certificate.ok_or("the peer presented no certificate")?;
 
+    if let Some(plan) = request.plan.clone() {
+        return give_out_plan(stream, gate, passes, request, plan, &certificate).await;
+    }
+    if let Some(pass) = request.part.clone() {
+        return give_out_part(stream, gate, passes, request, pass, &certificate, zstd_level).await;
+    }
     if let Some(asked) = request.blocks.clone() {
         return give_out_blocks(stream, gate, request, asked, &certificate, zstd_level).await;
     }
@@ -361,14 +446,15 @@ async fn give_out<G: Gate>(
         Ok(child) => child,
         Err(refusal) => {
             tracing::warn!(node = %request.node, volume = %request.volume, %refusal, "volume not given out");
-            write_frame(&mut stream, &Reply { error: Some(refusal), compression: None, blocks: None }).await?;
+            write_frame(&mut stream, &Reply::refusal(refusal)).await?;
             stream.shutdown().await?;
             return Ok(());
         }
     };
     // An agent that does not name zstd is one that cannot unpack it.
     let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == compression::ZSTD));
-    let reply = Reply { error: None, compression: zstd_level.map(|_| compression::ZSTD.to_string()), blocks: None };
+    let reply =
+        Reply { error: None, compression: zstd_level.map(|_| compression::ZSTD.to_string()), blocks: None, plan: None };
     write_frame(&mut stream, &reply).await?;
     tracing::info!(node = %request.node, volume = %request.volume, ?zstd_level, "giving out the volume");
 
@@ -441,7 +527,7 @@ async fn give_out_blocks<G: Gate>(
         Ok(outgoing) => outgoing,
         Err(refusal) => {
             tracing::warn!(%node, %volume, %refusal, "volume not given out");
-            write_frame(&mut stream, &Reply { error: Some(refusal), compression: None, blocks: None }).await?;
+            write_frame(&mut stream, &Reply::refusal(refusal)).await?;
             stream.shutdown().await?;
             return Ok(());
         }
@@ -452,35 +538,17 @@ async fn give_out_blocks<G: Gate>(
         error: None,
         compression: zstd_level.map(|_| compression::ZSTD.to_string()),
         blocks: Some(described.clone()),
+        plan: None,
     };
     let sent = async {
         write_frame(&mut stream, &reply).await?;
         let (token, base, compare) = (&described.token, &described.base, asked.compare);
         tracing::info!(%node, %volume, %token, ?base, compare, ?zstd_level, "giving out the blocks of the volume");
-        let (mut from_device, to_wire) = tokio::io::duplex(PIPE);
-        let runtime = Handle::current();
-        let reading = tokio::task::spawn_blocking(move || {
+        let reading = move |to_wire: &mut ToWire| {
             let device = blocks::open(&pass.device, false)?;
-            let mut to_wire = io::BufWriter::with_capacity(blocks::PIECE, Waiting { stream: to_wire, runtime });
-            blocks::send(&device, &pass.changes, &asked, &mut to_wire)
-        });
-        let traffic = compression::Traffic::default();
-        let passed = match zstd_level {
-            Some(level) => compression::pack(&mut from_device, &mut stream, level, &traffic).await,
-            None => compression::relay(&mut from_device, &mut stream, &traffic).await,
+            blocks::send(&device, &pass.changes, &asked, to_wire)
         };
-        // Whoever reads the device learns here that nobody takes what it reads any more.
-        drop(from_device);
-        let read = reading.await.map_err(io::Error::other)?;
-        match (read, passed) {
-            (Ok(read), Ok(())) => {
-                let _ = stream.shutdown().await;
-                Ok((read, traffic.totals()))
-            }
-            // The stream broke: that is why nothing more could be handed to it.
-            (_, Err(error)) => Err(error),
-            (Err(error), Ok(())) => Err(error),
-        }
+        send_blocks(&mut stream, zstd_level, reading).await
     };
     let sent: io::Result<(u64, (u64, u64))> = sent.await;
     crate::blocking(after).await;
@@ -489,6 +557,173 @@ async fn give_out_blocks<G: Gate>(
             tracing::info!(%node, %volume, read, uncompressed, compressed, "the blocks of the volume were sent")
         }
         Err(error) => tracing::warn!(%node, %volume, %error, "the stream of the blocks of the volume broke"),
+    }
+    Ok(())
+}
+
+/// Where a thread that reads a device writes what goes to the other node.
+type ToWire = io::BufWriter<Waiting<tokio::io::DuplexStream>>;
+
+/// Sends what `reading` writes, on a thread that may wait for a disk, packed here. Returns
+/// what `reading` returned, the bytes of the volume it read, with the bytes that were to be
+/// sent and the bytes that were.
+async fn send_blocks(
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    zstd_level: Option<i32>,
+    reading: impl FnOnce(&mut ToWire) -> io::Result<u64> + Send + 'static,
+) -> io::Result<(u64, (u64, u64))> {
+    let (mut from_device, to_wire) = tokio::io::duplex(PIPE);
+    let runtime = Handle::current();
+    let reading = tokio::task::spawn_blocking(move || {
+        let mut to_wire = io::BufWriter::with_capacity(blocks::PIECE, Waiting { stream: to_wire, runtime });
+        reading(&mut to_wire)
+    });
+    let traffic = compression::Traffic::default();
+    let passed = match zstd_level {
+        Some(level) => compression::pack(&mut from_device, stream, level, &traffic).await,
+        None => compression::relay(&mut from_device, stream, &traffic).await,
+    };
+    // Whoever reads the device learns here that nobody takes what it reads any more.
+    drop(from_device);
+    let read = reading.await.map_err(io::Error::other)?;
+    match (read, passed) {
+        (Ok(read), Ok(())) => {
+            let _ = stream.shutdown().await;
+            Ok((read, traffic.totals()))
+        }
+        // The stream broke: that is why nothing more could be handed to it.
+        (_, Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(error),
+    }
+}
+
+/// Plans a pass that is given out in parts: what [`Gate::admit_blocks`] says the copy lacks
+/// becomes a queue, and the pass has a name its parts are asked for by. Nothing is sent here.
+/// The pass lives until the node that asked closes this connection, or the connection breaks:
+/// then its parts are stopped and the snapshot is put to rest.
+async fn give_out_plan<G: Gate>(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    gate: Arc<G>,
+    passes: Passes,
+    request: Request,
+    plan: Plan,
+    certificate: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (node, volume) = (&request.node, &request.volume);
+    let operation = request.operation.as_deref().unwrap_or_default();
+    let name = random_name()?;
+    let admitted = match plan.blocks {
+        Some(asked) => {
+            gate.admit_blocks(node, certificate, volume, operation, &asked).await.map(|outgoing| (outgoing, asked))
+        }
+        None => Err(format!("no pass over the files of volume {volume} is planned here")),
+    };
+    let (Outgoing { pass, after }, asked) = match admitted {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
+            tracing::warn!(%node, %volume, %refusal, "no pass over the volume is planned");
+            write_frame(&mut stream, &Reply::refusal(refusal)).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+    };
+    let described = pass.described.clone();
+    let queue = blocks::Queue::new(&pass.changes, described.size_bytes, asked.compare);
+    // More parts than chunks would have nothing to send.
+    let parts = plan.parts.clamp(1, MOST_PARTS).min(queue.chunks().max(1) as u32);
+    let limit_kib = match asked.limit_kib {
+        0 => 0,
+        // A share of zero would be no limit.
+        limit => (limit / u64::from(parts)).max(1),
+    };
+    let (stop, over) = tokio::sync::watch::channel(false);
+    let (reading, mut read) = tokio::sync::mpsc::channel::<()>(1);
+    let planning = Planning {
+        node: node.clone(),
+        volume: volume.clone(),
+        operation: operation.to_string(),
+        device: pass.device,
+        queue,
+        compare: asked.compare,
+        limit_kib,
+        over,
+        _reading: reading,
+    };
+    passes_of(&passes).insert(name.clone(), Arc::new(planning));
+    let (token, base, compare) = (&described.token, &described.base, asked.compare);
+    tracing::info!(%node, %volume, pass = %name, parts, %token, ?base, compare, "a pass over the blocks of the volume is planned");
+    let reply = Reply {
+        error: None,
+        compression: None,
+        blocks: Some(described.clone()),
+        plan: Some(Planned { pass: name.clone(), parts }),
+    };
+    let told = write_frame(&mut stream, &reply).await;
+    if told.is_ok() {
+        // Nothing is said here any more: the connection is read until it ends.
+        let mut byte = [0u8; 1];
+        let _ = stream.read(&mut byte).await;
+    }
+    passes_of(&passes).remove(&name);
+    let _ = stop.send(true);
+    // Until every part has let go of the snapshot.
+    let _ = read.recv().await;
+    crate::blocking(after).await;
+    tracing::info!(%node, %volume, pass = %name, "the pass over the blocks of the volume is over");
+    told.map_err(Into::into)
+}
+
+/// Gives out a part of a pass that was planned: chunks of its queue, as long as there are any.
+async fn give_out_part<G: Gate>(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    gate: Arc<G>,
+    passes: Passes,
+    request: Request,
+    name: String,
+    certificate: &[u8],
+    zstd_level: Option<i32>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (node, volume) = (&request.node, &request.volume);
+    let operation = request.operation.as_deref().unwrap_or_default();
+    let planning = passes_of(&passes).get(&name).cloned();
+    let admitted = match planning {
+        None => Err(format!("no pass {name} is planned here")),
+        Some(planning) if planning.node != *node || planning.volume != *volume || planning.operation != operation => {
+            Err(format!("the pass {name} was planned for another copy"))
+        }
+        Some(planning) => gate.admit_part(node, certificate, volume, operation).await.map(|()| planning),
+    };
+    let planning = match admitted {
+        Ok(planning) => planning,
+        Err(refusal) => {
+            tracing::warn!(%node, %volume, pass = %name, %refusal, "no part of the pass is given out");
+            write_frame(&mut stream, &Reply::refusal(refusal)).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+    };
+    let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == compression::ZSTD));
+    let reply =
+        Reply { error: None, compression: zstd_level.map(|_| compression::ZSTD.to_string()), blocks: None, plan: None };
+    let mut over = planning.over.clone();
+    let sent = async {
+        write_frame(&mut stream, &reply).await?;
+        let reading = move |to_wire: &mut ToWire| {
+            // The pass is held by this thread for as long as it reads the snapshot.
+            let planning = planning;
+            let device = blocks::open(&planning.device, false)?;
+            blocks::send_part(&device, &planning.queue, planning.compare, planning.limit_kib, to_wire)
+        };
+        tokio::select! {
+            sent = send_blocks(&mut stream, zstd_level, reading) => sent,
+            _ = over.wait_for(|over| *over) => Err(io::Error::other("the pass is over")),
+        }
+    };
+    match sent.await {
+        Ok((read, (uncompressed, compressed))) => {
+            tracing::info!(%node, %volume, pass = %name, read, uncompressed, compressed, "a part of the pass was sent")
+        }
+        Err(error) => tracing::warn!(%node, %volume, pass = %name, %error, "a part of the pass broke"),
     }
     Ok(())
 }
@@ -593,6 +828,8 @@ pub enum PullError {
     Refused(String),
     #[error("{0} did not say what blocks it sends")]
     NoBlocks(String),
+    #[error("{0} did not say what pass it planned")]
+    NoPlan(String),
     #[error("the stream of blocks: {0}")]
     Blocks(#[source] io::Error),
 }
@@ -602,7 +839,7 @@ pub enum PullError {
 async fn ask(
     source: &Source,
     request: &Request,
-) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, bool, Option<blocks::Described>), PullError> {
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, bool, Reply), PullError> {
     let address = &source.address;
     let at = || address.clone();
     let stream = TcpStream::connect(address).await.map_err(|source| PullError::Connect { address: at(), source })?;
@@ -622,8 +859,8 @@ async fn ask(
         return Err(PullError::Refused(refusal));
     }
     match reply.compression.as_deref() {
-        None => Ok((stream, false, reply.blocks)),
-        Some(compression::ZSTD) => Ok((stream, true, reply.blocks)),
+        None => Ok((stream, false, reply)),
+        Some(compression::ZSTD) => Ok((stream, true, reply)),
         Some(other) => Err(PullError::Compression { address: at(), way: other.to_string() }),
     }
 }
@@ -660,13 +897,77 @@ pub async fn ask_blocks(blocks: &Blocks, source: &Source) -> Result<Stream, Pull
         compression: vec![compression::ZSTD.to_string()],
         operation: Some(blocks.operation.clone()),
         blocks: Some(blocks.asked.clone()),
+        plan: None,
+        part: None,
     };
     let silent = |_| PullError::Silent(source.address.clone());
-    let (remote, packed, described) =
-        tokio::time::timeout(PREPARATION, ask(source, &request)).await.map_err(silent)??;
+    let (remote, packed, reply) = tokio::time::timeout(PREPARATION, ask(source, &request)).await.map_err(silent)??;
     // An agent that knows nothing of blocks would have refused a request without a command.
-    let described = described.ok_or_else(|| PullError::NoBlocks(source.address.clone()))?;
+    let described = reply.blocks.ok_or_else(|| PullError::NoBlocks(source.address.clone()))?;
     Ok(Stream { described, remote, packed, traffic: blocks.traffic.clone() })
+}
+
+/// A pass over the blocks of a volume that the node with the data has planned, to be fetched
+/// in parts. The pass is over, there, when this is dropped.
+pub struct Pass {
+    /// What the pass brings.
+    pub described: blocks::Described,
+    /// How many parts the node with the data gives.
+    pub parts: u32,
+    name: String,
+    blocks: Blocks,
+    source: Source,
+    /// Open for as long as the pass lives; nothing comes through it.
+    _remote: tokio_rustls::client::TlsStream<TcpStream>,
+}
+
+/// Asks the node that holds the volume to plan a pass over its blocks, for `parts` parts. The
+/// node has made its snapshot when this returns. Only a node that says it plans is to be
+/// asked: another one refuses, as it has no volume of blocks to give out as files.
+pub async fn plan_blocks(blocks: &Blocks, parts: u32, source: &Source) -> Result<Pass, PullError> {
+    let request = Request {
+        node: blocks.node.clone(),
+        volume: blocks.volume.clone(),
+        args: Vec::new(),
+        compression: Vec::new(),
+        operation: Some(blocks.operation.clone()),
+        blocks: None,
+        plan: Some(Plan { parts, blocks: Some(blocks.asked.clone()) }),
+        part: None,
+    };
+    let silent = |_| PullError::Silent(source.address.clone());
+    let (remote, _, reply) = tokio::time::timeout(PREPARATION, ask(source, &request)).await.map_err(silent)??;
+    let described = reply.blocks.ok_or_else(|| PullError::NoBlocks(source.address.clone()))?;
+    let planned = reply.plan.ok_or_else(|| PullError::NoPlan(source.address.clone()))?;
+    Ok(Pass {
+        described,
+        // Whatever it says: not more than was asked for, and one at the least.
+        parts: planned.parts.clamp(1, parts.max(1)),
+        name: planned.pass,
+        blocks: blocks.clone(),
+        source: source.clone(),
+        _remote: remote,
+    })
+}
+
+impl Pass {
+    /// Asks for a part of the pass: a stream of its own, to be taken with [`Stream::read`].
+    pub async fn part(&self) -> Result<Stream, PullError> {
+        let request = Request {
+            node: self.blocks.node.clone(),
+            volume: self.blocks.volume.clone(),
+            args: Vec::new(),
+            compression: vec![compression::ZSTD.to_string()],
+            operation: Some(self.blocks.operation.clone()),
+            blocks: None,
+            plan: None,
+            part: Some(self.name.clone()),
+        };
+        let silent = |_| PullError::Silent(self.source.address.clone());
+        let (remote, packed, _) =
+            tokio::time::timeout(PREPARATION, ask(&self.source, &request)).await.map_err(silent)??;
+        Ok(Stream { described: self.described.clone(), remote, packed, traffic: self.blocks.traffic.clone() })
+    }
 }
 
 impl Stream {
@@ -717,7 +1018,16 @@ async fn bridge(
     let hello = async {
         let args: Vec<String> = read_frame(&mut local).await.map_err(PullError::Transport)?;
         let compression = vec![compression::ZSTD.to_string()];
-        let request = Request { node, volume: volume.clone(), args, compression, operation, blocks: None };
+        let request = Request {
+            node,
+            volume: volume.clone(),
+            args,
+            compression,
+            operation,
+            blocks: None,
+            plan: None,
+            part: None,
+        };
         let (stream, packed, _) = ask(&source, &request).await?;
         Ok((stream, packed))
     };
@@ -949,6 +1259,98 @@ pub fn rsh(args: &[String]) -> i32 {
     }
 }
 
+/// An agent that gives one file out as the blocks of a volume, for the tests of this crate.
+#[cfg(test)]
+pub(crate) mod served {
+    use super::*;
+
+    /// Gives the file `device` out as blocks, whole or in parts, to whoever asks for whatever
+    /// volume: everything of it.
+    pub(crate) struct OneFile {
+        pub device: PathBuf,
+        pub size_bytes: u64,
+        /// For every pass that was put away: whether this process had the file open then.
+        pub open_when_put_away: Arc<Mutex<Vec<bool>>>,
+    }
+
+    /// Whether this process has `path` open.
+    pub(crate) fn has_open(path: &Path) -> bool {
+        let open = std::fs::read_dir("/proc/self/fd").unwrap();
+        open.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok()).any(|file| file == path)
+    }
+
+    impl Gate for OneFile {
+        type Refusal = String;
+
+        async fn admit(&self, _node: &str, _certificate: &[u8], volume: &str) -> Result<PathBuf, String> {
+            Err(format!("volume {volume} is not given out as files"))
+        }
+
+        async fn admit_blocks(
+            &self,
+            _node: &str,
+            _certificate: &[u8],
+            _volume: &str,
+            _operation: &str,
+            asked: &blocks::Asked,
+        ) -> Result<Outgoing, String> {
+            let base = asked.compare.then(|| "token".to_string());
+            let described = blocks::Described { token: "token".into(), base, size_bytes: self.size_bytes };
+            let changes = vec![blocks::Change::Write(blocks::Range { offset: 0, length: self.size_bytes })];
+            let (device, put_away) = (self.device.clone(), self.open_when_put_away.clone());
+            Ok(Outgoing {
+                pass: blocks::Pass { described, device: self.device.clone(), changes },
+                after: Box::new(move || put_away.lock().unwrap().push(has_open(&device))),
+            })
+        }
+
+        async fn admit_part(
+            &self,
+            _node: &str,
+            _certificate: &[u8],
+            _volume: &str,
+            _operation: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Starts an agent that gives `device` out, not packed. Returns where it is asked, and
+    /// what it noted when it put its passes away.
+    pub(crate) async fn serve_file(device: &Path, size_bytes: u64) -> (Source, Arc<Mutex<Vec<bool>>>) {
+        let (holder, receiver) = (tls::Identity::generate().unwrap(), tls::Identity::generate().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let open_when_put_away = Arc::new(Mutex::new(Vec::new()));
+        let gate = OneFile { device: device.to_path_buf(), size_bytes, open_when_put_away: open_when_put_away.clone() };
+        let server = holder.server_config(Arc::new(|_| true)).unwrap();
+        tokio::spawn(serve(listener, server, Arc::new(gate), "rsync".into(), None));
+        let tls = receiver.client_config(holder.certificate_pem()).unwrap();
+        (Source { address, tls }, open_when_put_away)
+    }
+
+    /// A file of `size_bytes` whose bytes differ from place to place, in a directory of its own.
+    pub(crate) fn file(test: &str, size_bytes: u64) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("local-path-csi-served-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let bytes: Vec<u8> = (0..size_bytes).map(|i| (i.wrapping_mul(2654435761) >> 9) as u8 | 1).collect();
+        std::fs::write(directory.join("volume"), bytes).unwrap();
+        directory.join("volume")
+    }
+
+    /// What node `b` asks with for volume `pv-1` and operation `op-1`.
+    pub(crate) fn asking(compare: bool) -> Blocks {
+        Blocks {
+            node: "b".into(),
+            volume: "pv-1".into(),
+            operation: "op-1".into(),
+            asked: blocks::Asked { have: compare.then(|| "token".to_string()), compare, limit_kib: 0 },
+            traffic: Arc::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,5 +1461,80 @@ mod tests {
         ] {
             assert!(sender_command(&args(asked), directory).is_ok(), "{asked}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn part_is_given_only_for_the_copy_its_pass_was_planned_for() {
+        let device = served::file("planned-for", 1 << 20);
+        let (source, _) = served::serve_file(&device, 1 << 20).await;
+        let pass = plan_blocks(&served::asking(false), 1, &source).await.unwrap();
+        // The gate of this test lets everybody have a part: what refuses is the pass.
+        let part = |node: &str, volume: &str, operation: &str, pass: &str| Request {
+            node: node.into(),
+            volume: volume.into(),
+            args: Vec::new(),
+            compression: Vec::new(),
+            operation: Some(operation.into()),
+            blocks: None,
+            plan: None,
+            part: Some(pass.into()),
+        };
+        let refusal = |request: Request| {
+            let source = source.clone();
+            async move {
+                match ask(&source, &request).await {
+                    Err(PullError::Refused(refusal)) => refusal,
+                    Err(other) => panic!("{other}"),
+                    Ok(_) => panic!("a part was given out for {request:?}"),
+                }
+            }
+        };
+        let another = format!("the pass {} was planned for another copy", pass.name);
+        assert_eq!(refusal(part("b", "pv-2", "op-1", &pass.name)).await, another);
+        assert_eq!(refusal(part("b", "pv-1", "op-2", &pass.name)).await, another);
+        assert_eq!(refusal(part("c", "pv-1", "op-1", &pass.name)).await, another);
+        assert_eq!(refusal(part("b", "pv-1", "op-1", "no-such")).await, "no pass no-such is planned here");
+        assert!(ask(&source, &part("b", "pv-1", "op-1", &pass.name)).await.is_ok());
+        // A pass that is over gives out no part.
+        let name = pass.name.clone();
+        drop(pass);
+        for _ in 0..500 {
+            if matches!(ask(&source, &part("b", "pv-1", "op-1", &name)).await, Err(PullError::Refused(_))) {
+                std::fs::remove_dir_all(device.parent().unwrap()).unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("a part of a pass that is over is still given out");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_is_put_away_only_when_no_part_reads_it_any_more() {
+        // More than waits between two nodes unread: the part that sends it has to wait.
+        let size = 64 << 20;
+        let device = served::file("put-away", size);
+        let (source, put_away) = served::serve_file(&device, size).await;
+        let pass = plan_blocks(&served::asking(false), 1, &source).await.unwrap();
+        // A part that nobody reads: the node with the data holds the file open and waits.
+        let part = pass.part().await.unwrap();
+        for _ in 0..500 {
+            if served::has_open(&device) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(served::has_open(&device), "the part does not read the snapshot");
+        assert!(put_away.lock().unwrap().is_empty());
+        // The pass is given up while its part is still held.
+        drop(pass);
+        for _ in 0..500 {
+            if !put_away.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*put_away.lock().unwrap(), [false], "once, and with nobody reading");
+        drop(part);
+        std::fs::remove_dir_all(device.parent().unwrap()).unwrap();
     }
 }
