@@ -38,6 +38,7 @@ spec:
   claims: [data-db-0, wal-db-0]   # or podSelector, exactly one of the two
   targetNode: node-b
   cutoverTimeout: 30m             # how long the pods may take to let the volumes go
+  parallelism: 4                  # parts of a volume copied at a time; what the agents are set to when not given
 status:
   phase: Precopying | CuttingOver | Finishing | Succeeded | RollingBack | Failed   # none: not admitted yet
   volumes:                        # fixed at admission

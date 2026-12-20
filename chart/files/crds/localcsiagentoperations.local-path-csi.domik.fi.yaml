@@ -113,6 +113,14 @@
                     "description": "Node whose agent does the work.",
                     "type": "string"
                   },
+                  "parallelism": {
+                    "description": "How many parts of the volume travel at a time, when who asked for the work said so;\nwhat the agent is configured with when not given.",
+                    "format": "uint32",
+                    "maximum": 64.0,
+                    "minimum": 1.0,
+                    "nullable": true,
+                    "type": "integer"
+                  },
                   "sync": {
                     "description": "What `type: Sync` copies.",
                     "nullable": true,

@@ -178,7 +178,8 @@ with a [`LocalVolumeMigration`](migration.md). What differs:
   when the copy of a migration that has not gone on is no longer kept, or when the pool is
   full and a pod uses the volume: see [A pool that fills](#a-pool-that-fills).
 - **Several parts at a time.** With `transfer.parallelism` above 1 the node that receives
-  opens that many connections, and each brings another range of the snapshot. The limit of
+  opens that many connections, and each brings another range of the snapshot. A
+  [migration](migration.md#spec) may name its own number with `parallelism`. The limit of
   `transfer.bandwidthLimitKiB` is shared by the parts of a copy. One part takes a 1 Gbit/s
   link whole; more are of use on a faster link, and take about two cores each, both nodes
   counted. Both nodes need an agent that copies in parts: with an older one on either side

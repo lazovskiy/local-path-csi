@@ -52,6 +52,7 @@ pub(crate) fn sync_operation(volume: &api::LocalPathVolume) -> Option<api::Local
             verify: None,
         }),
         copy: None,
+        parallelism: None,
     };
     let mut operation =
         api::LocalCSIAgentOperation::new(&api::LocalCSIAgentOperation::sync_name(&name, generation), spec);

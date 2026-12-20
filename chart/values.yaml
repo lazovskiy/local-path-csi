@@ -89,6 +89,7 @@ transfer:
   # Parts of one volume that are copied at a time, each over a connection of its own, 1 to 64.
   # A volume of a thin pool is copied so; a volume of a directory pool is always one stream.
   # More parts use more cores of both nodes and are of use on a link faster than 1 Gbit/s.
+  # A LocalVolumeMigration may name its own number with spec.parallelism.
   parallelism: 1
   # KiB per second one copy may take, counted before compression; 0 is no limit.
   bandwidthLimitKiB: 0

@@ -884,6 +884,42 @@ check "the node it left keeps no snapshot of it" eventually 90 clean "$WIDE_ROAM
 kubectl delete pod wide-roam --wait >/dev/null
 kubectl delete pvc wide-roam --wait >/dev/null
 
+echo "== parts a migration asks for"
+# The agents are set to four parts; a migration that says two is copied in two, the warm copy
+# and the last pass alike.
+claim mover thin-xfs 400Mi
+kubectl cordon "$B" >/dev/null
+mover 1
+check "a pod of a Deployment writes to a volume of the thin pool of node A" eventually 180 mover_ready_on "$A"
+kubectl uncordon "$B" >/dev/null
+ASKED_PV="$(jp '{.spec.volumeName}' pvc mover)"
+check "it has written what the copy is to bring" eventually 60 mover_sh 'test "$(stat -c %s /data/blob)" = 104857600'
+check "and more, enough for several parts" mover_sh 'dd if=/dev/urandom of=/data/more bs=1M count=120 2>/dev/null && sync'
+ASKED="$(mover_sh 'cat /data/blob /data/more | md5sum')" || true
+# refused_with <parallelism>: the API server does not take a migration that asks for so many.
+refused_with() { local said; said="$(migrate out-of-range "$B" "parallelism: $1" 2>&1)" && return 1; grep -q "spec.parallelism" <<<"$said"; }
+check "a migration that asks for no part at all is not taken" refused_with 0
+check "nor one that asks for more than a pass is given out in" refused_with 65
+check "neither was made" gone localvolumemigration out-of-range
+migrate asked "$B" "parallelism: 2"
+check "a migration that asks for two parts succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' asked
+# asked_of <type>: what the operations of that type about the volume carry, one of each kind.
+asked_of() { kubectl get localcsiagentoperations -l "local-path-csi.domik.fi/volume=$ASKED_PV" -o jsonpath="{range .items[?(@.spec.type==\"$1\")]}{.spec.parallelism}{\"\n\"}{end}" | sort -u; }
+check "its warm copy carries what it asked for" is = 2 asked_of Copy
+check "and so does its last pass" is = 2 asked_of Sync
+check "node A planned the passes in two parts, not in the four of its configuration" agent_said "$A" "a pass over the blocks of the volume is planned .*volume=$ASKED_PV .*parts=2"
+no_four() { test -n "$ASKED_PV" && test "$(kubectl -n local-path-csi logs "$(agent_of "$A")" -c local-path-csi | grep -c "is planned .*volume=$ASKED_PV .*parts=4")" = 0; }
+check "none of them in four" no_four
+check "node B took them in two parts" agent_said "$B" "comes in parts .*volume=$ASKED_PV .*parts=2"
+check "the pod is on node B" eventually 180 mover_ready_on "$B"
+check "it finds what it wrote before the copy, whole" is = "$ASKED" mover_sh 'cat /data/blob /data/more | md5sum'
+check "node B keeps nothing half-done" clean "$ASKED_PV" "$B"
+check "node A keeps no snapshot of the volume" eventually 90 clean "$ASKED_PV" "$A"
+kubectl delete localvolumemigration asked --wait >/dev/null
+kubectl delete deployment mover --wait >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc mover --wait >/dev/null
+
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
   kubectl get localpathnodes,localpathvolumes,localvolumemigrations,localcsiagentoperations,pv,pvc,pods -A -o wide 2>&1 | tail -60
