@@ -640,6 +640,7 @@ impl Receiver {
                 operation: asked.operation.metadata.name.clone().unwrap_or_default(),
                 generation: asked.operation.spec.volume_generation,
                 migration: asked.operation.for_migration(asked.volume),
+                parallelism: asked.operation.spec.parallelism,
                 work: asked.work,
                 started: api::time(crate::unix_now()),
             };
@@ -736,6 +737,8 @@ struct Fetch {
     /// Whether the operation is done for a migration, which takes the volume whatever its
     /// mobility.
     migration: bool,
+    /// How many parts at a time the operation asks for, when it says.
+    parallelism: Option<u32>,
     work: Work,
     /// When the node started on the volume.
     started: Time,
@@ -977,7 +980,8 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         match pool.blocks() {
             Some(_) => {
                 report(context, fetch, generation, copying(received().await)).await?;
-                let parts = parts_of(&holder_capabilities, context.config.transfer.parallelism);
+                let wanted = wanted_parts(fetch.parallelism, context.config.transfer.parallelism);
+                let parts = parts_of(&holder_capabilities, wanted);
                 fetch_blocks(context, fetch, pool, &from, filesystem_of(&volume.spec), parts).await
             }
             None => {
@@ -1153,6 +1157,12 @@ fn writer(
         let mut stream = stream;
         blocks::receive(&mut stream, &device, size_bytes, None)
     }
+}
+
+/// How many parts of a volume travel at a time: what its operation `asked` for, within what a
+/// pass is given out in, or what the agent is `configured` with when the operation does not say.
+fn wanted_parts(asked: Option<u32>, configured: u32) -> u32 {
+    asked.map_or(configured, |parts| parts.clamp(1, transfer::MOST_PARTS))
 }
 
 /// In how many parts a node whose agent says `capabilities` is asked for a pass, when `wanted`
@@ -1658,5 +1668,16 @@ mod tests {
         assert_eq!(holds.kind(), std::io::ErrorKind::InvalidData);
         assert!(holds.to_string().contains(&format!("holds data at byte {size}")), "{holds}");
         std::fs::remove_dir_all(volume.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn parts_of_a_copy_are_what_its_operation_asks_for_and_else_what_the_agent_is_configured_with() {
+        assert_eq!(wanted_parts(None, 1), 1);
+        assert_eq!(wanted_parts(None, 8), 8);
+        assert_eq!(wanted_parts(Some(4), 1), 4);
+        assert_eq!(wanted_parts(Some(1), 8), 1, "an operation may ask for fewer than the agent is set to");
+        // An operation is written by a controller that may be newer than this agent.
+        assert_eq!(wanted_parts(Some(0), 8), 1);
+        assert_eq!(wanted_parts(Some(1000), 8), 64);
     }
 }

@@ -74,8 +74,9 @@ transfer:
   parallelism: 1          # parts of one volume copied at a time
 ```
 
-- `spec.parallelism` of a migration goes into its operations: `copy.parallelism` and
-  `sync.parallelism` of `LocalCSIAgentOperation`. The agent that does the operation goes by it.
+- `spec.parallelism` of a migration goes into its operations: `spec.parallelism` of every
+  `LocalCSIAgentOperation` that copies for it, the warm copy and the last passes alike. The
+  agent that does the operation goes by it.
 - An operation without it - every move of a volume that follows its pod, and a migration that
   names none - goes by `transfer.parallelism` of the node that receives. It is 1 unless set.
 - The node with the data may give fewer parts than it is asked for: a volume with little to
@@ -88,8 +89,9 @@ transfer:
 Every volume of a migration is copied with that many parts. How many volumes a node receives
 at a time is still `transfer.concurrency`.
 
-The schema of the resources takes 1 to 64. An agent takes a number outside of that for the
-nearest one inside, and does not start with `transfer.parallelism` outside of it.
+The schema of the resources takes 1 to 64, and the controller fails a migration that asks for
+another number. An agent takes a number outside of that in an operation for the nearest one
+inside, and does not start with `transfer.parallelism` outside of it.
 
 ## The wire
 
@@ -429,8 +431,8 @@ opened before the thread that writes is started. With it a warm pass of a thin v
 without a pause.
 
 A volume of a thin pool is copied in parts: `plan` and `part`, the queue, `SPAN`, the
-capability `parts`, and `transfer.parallelism`, which every copy goes by. Not implemented:
-`parallelism` of a migration and of an operation, and the parts of a tree of files; a plan
+capability `parts`, `transfer.parallelism`, and `parallelism` of a migration, which its
+operations carry to the agents. Not implemented: the parts of a tree of files; a plan
 asks for blocks, and an agent refuses one that does not. The copies of today are described in
 [Volume migration and agent operations](migration.md) and in
 [The thin-LVM backend](thin-lvm.md).

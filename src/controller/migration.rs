@@ -96,6 +96,7 @@ fn operation(
             pool: pool.clone(),
             retain_for_seconds: retain,
         }),
+        parallelism: None,
     };
     let mut operation = api::LocalCSIAgentOperation::new(&operation_name(kind, volume, client), spec);
     operation.metadata.labels = Some(
@@ -114,6 +115,13 @@ fn operation(
             block_owner_deletion: None,
         }]);
     }
+    operation
+}
+
+/// `operation` with the number of parts at a time that `parallelism` says: what a migration was
+/// asked with, or what the operation before it in its chain carries.
+fn in_parts(mut operation: api::LocalCSIAgentOperation, parallelism: Option<u32>) -> api::LocalCSIAgentOperation {
+    operation.spec.parallelism = parallelism;
     operation
 }
 
@@ -337,6 +345,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         if cutover_timeout(migration).is_none() {
             let given = migration.spec.cutover_timeout.as_deref().unwrap_or_default();
             return Ok(Err(format!("cutoverTimeout {given:?} is not a duration such as 30s, 30m or 1h")));
+        }
+        let most = crate::transfer::MOST_PARTS;
+        if let Some(given) = migration.spec.parallelism.filter(|parts| !(1..=most).contains(parts)) {
+            return Ok(Err(format!("parallelism {given} is not from 1 to {most}")));
         }
         let pods: Vec<Pod> = self.store.pods(namespace).await?.into_iter().filter(alive).collect();
 
@@ -576,7 +588,7 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             }
             for volume in missing {
                 let copy = operation(&client, api::OperationType::Copy, volume, target, retain);
-                self.store.create_operation(&copy).await?;
+                self.store.create_operation(&in_parts(copy, migration.spec.parallelism)).await?;
             }
             return Ok(());
         }
@@ -694,7 +706,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         for (_, volume) in &current {
             let sync = operations.iter().find(|op| op.syncs(volume) && op.spec.client_ref.uid == client.uid);
             match sync {
-                None => self.store.create_operation(&last_pass(&client, volume, target)).await?,
+                None => {
+                    let pass = in_parts(last_pass(&client, volume, target), migration.spec.parallelism);
+                    self.store.create_operation(&pass).await?
+                }
                 Some(sync) if sync.state() == Some(api::TransferState::Copied) => copied += 1,
                 Some(_) => {}
             }
@@ -746,7 +761,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                         }
                         Some(_) => {}
                         // The volume changed after the last pass: one more.
-                        None => self.store.create_operation(&last_pass(&client, &volume, target)).await?,
+                        None => {
+                            let pass = in_parts(last_pass(&client, &volume, target), migration.spec.parallelism);
+                            self.store.create_operation(&pass).await?
+                        }
                     }
                 }
             }
@@ -918,7 +936,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                             self.hand_over(volume, &node).await?
                         }
                         Some(_) => {}
-                        None => self.store.create_operation(&last_pass(&client, volume, &node)).await?,
+                        None => {
+                            let pass = in_parts(last_pass(&client, volume, &node), op.spec.parallelism);
+                            self.store.create_operation(&pass).await?
+                        }
                     }
                 } else {
                     self.call_back(volume, &node, &client, &operations).await?;
@@ -1009,6 +1030,7 @@ mod tests {
             pod_selector: None,
             target_node: "b".into(),
             cutover_timeout: timeout.map(str::to_string),
+            parallelism: None,
         };
         let mut migration = api::LocalVolumeMigration::new("move", spec);
         migration.metadata.namespace = Some("default".into());
@@ -1525,5 +1547,107 @@ mod tests {
         assert!(message.contains("node affinity of an earlier version"), "{message}");
         assert!(message.contains("hack/convert-pv.sh"), "{message}");
         assert!(store.operations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parts_a_migration_asks_for_go_with_every_operation_it_makes() {
+        let (service, store) = cluster(&["data"]).await;
+        let mut wide = migration(&["data"], None);
+        wide.spec.parallelism = Some(4);
+        store.add_migration(wide);
+
+        service.migrate_once(NOW).await;
+        service.migrate_once(NOW).await;
+        let copy = operation_named(&store, "pv-data-copy-uid-of-m").expect("a warm copy is asked for");
+        assert_eq!(copy.spec.parallelism, Some(4), "the warm copy");
+
+        agents(&store);
+        until_phase(&service, &store, NOW, false, api::MigrationPhase::CuttingOver).await;
+        service.migrate_once(NOW).await;
+        service.migrate_once(NOW).await;
+        let mut replacement = pod("app-1", "b", &["data"], Some("ReplicaSet"));
+        replacement.metadata.creation_timestamp = Some(api::time(NOW + 1));
+        store.add_pod("default", replacement);
+        service.migrate_once(NOW + 5).await;
+        let generation = store.get("pv-data").unwrap().metadata.generation.unwrap();
+        let sync = operation_named(&store, &format!("pv-data-sync-{generation}")).expect("the last pass");
+        assert_eq!(sync.spec.parallelism, Some(4), "the last pass");
+    }
+
+    #[tokio::test]
+    async fn migration_that_does_not_say_its_parts_leaves_them_to_the_agents() {
+        let (service, store) = cluster(&["data"]).await;
+        store.add_migration(migration(&["data"], None));
+        service.migrate_once(NOW).await;
+        service.migrate_once(NOW).await;
+        let copy = operation_named(&store, "pv-data-copy-uid-of-m").expect("a warm copy is asked for");
+        assert_eq!(copy.spec.parallelism, None);
+        let written = serde_json::to_value(&copy.spec).unwrap();
+        assert!(written.get("parallelism").is_none(), "an agent is not told what nobody asked for: {written}");
+    }
+
+    #[tokio::test]
+    async fn migration_with_parts_out_of_range_is_refused_and_touches_nothing() {
+        for (given, why) in [(0, "parallelism 0 is not from 1 to 64"), (65, "parallelism 65 is not from 1 to 64")] {
+            let (service, store) = cluster(&["data"]).await;
+            let mut asked = migration(&["data"], None);
+            asked.spec.parallelism = Some(given);
+            store.add_migration(asked);
+            service.migrate_once(NOW).await;
+            let status = status(&store);
+            assert_eq!(status.phase, Some(api::MigrationPhase::Failed), "{given}: {status:?}");
+            assert_eq!(status.message.as_deref(), Some(why));
+            assert!(store.operations.lock().unwrap().is_empty(), "{given}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pass_made_after_the_migration_is_gone_goes_in_the_parts_of_the_one_before_it() {
+        let (service, store) = cluster(&["data", "wal"]).await;
+        let mut wide = migration(&["data", "wal"], None);
+        wide.spec.parallelism = Some(4);
+        store.add_migration(wide);
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
+        // The fence, the eviction, the last passes.
+        for _ in 0..3 {
+            service.migrate_once(NOW).await;
+            agents(&store);
+        }
+        // One volume is handed over, the last pass of the other is not there, and the migration
+        // was deleted: the group is completed without it.
+        service.hand_over(&store.get("pv-data").unwrap(), "b").await.unwrap();
+        let generation = store.get("pv-wal").unwrap().metadata.generation.unwrap();
+        let last = format!("pv-wal-sync-{generation}");
+        assert!(store.operations.lock().unwrap().remove(&last).is_some(), "the last pass was asked for");
+        store.migrations.lock().unwrap().clear();
+        service.migrate_once(NOW).await;
+        let pass = operation_named(&store, &last).expect("the pass is asked for again");
+        assert_eq!(pass.spec.parallelism, Some(4), "as the warm copy of the volume was");
+    }
+
+    #[tokio::test]
+    async fn pass_asked_for_again_while_the_migration_finishes_goes_in_its_parts() {
+        let (service, store) = cluster(&["data", "wal"]).await;
+        let mut wide = migration(&["data", "wal"], None);
+        wide.spec.parallelism = Some(4);
+        store.add_migration(wide);
+        until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
+        // The fence, the eviction, the last passes.
+        for _ in 0..3 {
+            service.migrate_once(NOW).await;
+            agents(&store);
+        }
+        // The controller stopped after it began to hand over: one volume is on the target, and
+        // the last pass of the other is not there any more.
+        service.hand_over(&store.get("pv-data").unwrap(), "b").await.unwrap();
+        for migration in store.migrations.lock().unwrap().values_mut() {
+            migration.status.get_or_insert_with(Default::default).phase = Some(api::MigrationPhase::Finishing);
+        }
+        let generation = store.get("pv-wal").unwrap().metadata.generation.unwrap();
+        let last = format!("pv-wal-sync-{generation}");
+        assert!(store.operations.lock().unwrap().remove(&last).is_some(), "the last pass was asked for");
+        service.migrate_once(NOW).await;
+        let pass = operation_named(&store, &last).expect("the pass is asked for again");
+        assert_eq!(pass.spec.parallelism, Some(4));
     }
 }

@@ -134,6 +134,11 @@ mod compiled {
         /// What `type: Copy` copies.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub copy: Option<CopySpec>,
+        /// How many parts of the volume travel at a time, when who asked for the work said so;
+        /// what the agent is configured with when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 64))]
+        pub parallelism: Option<u32>,
     }
 
     /// A request to move volumes and the pods that use them to another node. The spec does not
@@ -164,6 +169,11 @@ mod compiled {
         /// `1h`. When they have not, the move is called back. `30m` when not given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cutover_timeout: Option<String>,
+        /// How many parts of a volume are copied at a time, from 1 to 64. What the agents are
+        /// configured with (`transfer.parallelism`) when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 64))]
+        pub parallelism: Option<u32>,
     }
 }
 
@@ -1214,6 +1224,7 @@ mod tests {
                 volume_generation,
                 sync: Some(SyncSpec { source_node: source.into(), pool: "default".into(), verify: None }),
                 copy: None,
+                parallelism: None,
             };
             LocalCSIAgentOperation::new("pv-1-sync", spec)
         };

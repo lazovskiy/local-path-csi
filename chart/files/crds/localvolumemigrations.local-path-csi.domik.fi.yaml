@@ -68,6 +68,14 @@
                     "nullable": true,
                     "type": "string"
                   },
+                  "parallelism": {
+                    "description": "How many parts of a volume are copied at a time, from 1 to 64. What the agents are\nconfigured with (`transfer.parallelism`) when not given.",
+                    "format": "uint32",
+                    "maximum": 64.0,
+                    "minimum": 1.0,
+                    "nullable": true,
+                    "type": "integer"
+                  },
                   "podSelector": {
                     "description": "Pods of the namespace whose claims of this driver to move, instead of `claims`. They\nhave to run on one node.",
                     "properties": {
