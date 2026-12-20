@@ -43,7 +43,7 @@ use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::{blocks, compression, tls};
+use crate::{blocks, compression, tls, tree};
 
 /// Environment variable that tells `local-path-csi rsh` the socket of its agent.
 pub const SOCKET_ENV: &str = "LOCAL_PATH_CSI_RSH_SOCKET";
@@ -197,16 +197,33 @@ async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -
 /// `L`, `k` and `K` (it would follow symbolic links out of the volume).
 pub const SENDER_FLAGS: &str = "lWHogDtpAXrcS";
 
+/// The short options the sender of a part of a tree is started with: those of [`SENDER_FLAGS`]
+/// with `R` in place of `r`. The sender goes by a list of names, each relative to the
+/// directory, and does not walk the tree.
+pub const PART_FLAGS: &str = "lWHogDtpAXRcS";
+
 /// Whether `option` is a cluster of short options a volume is fetched with. `e` takes the rest
 /// of the cluster as its value: the capabilities of the receiver, which are not options.
 fn known_cluster(option: &str) -> bool {
-    let Some(cluster) = option.strip_prefix('-').filter(|cluster| !cluster.is_empty()) else { return false };
+    cluster_of(option, SENDER_FLAGS).is_some()
+}
+
+/// The flags of `option` when it is a cluster of short options out of `known`, with the
+/// capabilities of the receiver left out.
+///
+/// An `e` with nothing after it is no such cluster: rsync would take the next argument for its
+/// value - the dot before the directory - and the sender would then read the names it is given
+/// from where it was started, not from the directory.
+fn cluster_of<'a>(option: &'a str, known: &str) -> Option<&'a str> {
+    let cluster = option.strip_prefix('-').filter(|cluster| !cluster.is_empty() && !cluster.starts_with('-'))?;
     let (flags, capabilities) = match cluster.split_once('e') {
+        Some((_, "")) => return None,
         Some((flags, capabilities)) => (flags, capabilities),
         None => (cluster, ""),
     };
-    flags.bytes().all(|flag| SENDER_FLAGS.as_bytes().contains(&flag))
-        && capabilities.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    let fine = flags.bytes().all(|flag| known.as_bytes().contains(&flag))
+        && capabilities.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
+    fine.then_some(flags)
 }
 
 /// Why the command a node asks for is not run.
@@ -216,6 +233,10 @@ pub enum BadCommand {
     NotASender,
     #[error("rsync option {0:?} is not one a volume is fetched with")]
     Option(String),
+    #[error("the request names no list of a part")]
+    NoList,
+    #[error("the pass has no part {0}")]
+    NoPart(u32),
 }
 
 /// Turns the command a receiving rsync asks for into the one that is run. Only a sender is ever
@@ -250,6 +271,79 @@ pub fn sender_command(args: &[String], directory: &Path) -> Result<Vec<OsString>
     source.push("/");
     command.push(source);
     Ok(command)
+}
+
+/// Turns the command a receiving rsync asks for a part of a pass with into the one that is run.
+/// As with [`sender_command`], only a sender is started, only with options a receiver of this
+/// driver sends, over `directory` and not the one of the request. Of the list the request
+/// names only the number of its part is taken: `list` says where the list of that part is, and
+/// a path of the request is never read.
+pub fn part_command(
+    args: &[String],
+    directory: &Path,
+    list: impl Fn(u32) -> Option<PathBuf>,
+) -> Result<Vec<OsString>, BadCommand> {
+    let [program, server, sender, options @ .., dot, _path] = args else {
+        return Err(BadCommand::NotASender);
+    };
+    if program != "rsync" || server != "--server" || sender != "--sender" || dot != "." {
+        return Err(BadCommand::NotASender);
+    }
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let mut command: Vec<OsString> = vec!["rsync".into(), "--server".into(), "--sender".into()];
+    let (mut listed, mut ended_by_zero, mut relative) = (false, false, false);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let unknown = || BadCommand::Option(option.clone());
+        match option.strip_prefix("--") {
+            Some(long) if long == "files-from" || long.starts_with("files-from=") => {
+                // The number comes as the next argument, or after an equals sign.
+                let part = match long.strip_prefix("files-from=") {
+                    Some(part) => Some(part),
+                    None => options.next().map(String::as_str),
+                };
+                let part = part.filter(|part| number(part)).and_then(|part| part.parse::<u32>().ok());
+                let part = part.filter(|_| !listed).ok_or(BadCommand::NoList)?;
+                command.push("--files-from".into());
+                command.push(list(part).ok_or(BadCommand::NoPart(part))?.into());
+                listed = true;
+            }
+            Some(long) => {
+                let known = long == "numeric-ids"
+                    || long == "ignore-missing-args"
+                    || long == "from0"
+                    || long.strip_prefix("bwlimit=").is_some_and(number)
+                    || long.strip_prefix("timeout=").is_some_and(number);
+                if !known {
+                    return Err(unknown());
+                }
+                ended_by_zero |= long == "from0";
+                command.push(option.into());
+            }
+            None => {
+                let flags = cluster_of(option, PART_FLAGS).ok_or_else(unknown)?;
+                relative |= flags.contains('R');
+                command.push(option.into());
+            }
+        }
+    }
+    // A list of names that are ended by a zero byte and relative to the directory, or nothing.
+    if !listed || !ended_by_zero || !relative {
+        return Err(BadCommand::NoList);
+    }
+    command.push(".".into());
+    let mut source = directory.as_os_str().to_os_string();
+    source.push("/");
+    command.push(source);
+    Ok(command)
+}
+
+/// A volume that is given out as a tree of files, in parts.
+pub struct Tree {
+    /// The directory of the volume.
+    pub directory: PathBuf,
+    /// The directory the lists of its passes are kept in: outside the volume.
+    pub lists: PathBuf,
 }
 
 /// Decides who may fetch what.
@@ -295,6 +389,20 @@ pub trait Gate: Send + Sync + 'static {
         std::future::ready(Err(format!("volume {volume} is not given out as blocks")))
     }
 
+    /// The same for a volume `node` asks a pass over the files of to be planned for: the
+    /// directory to give out and where the lists of the pass are kept, or the reason for the
+    /// refusal as the node that asked is told it. A gate that plans no pass gives none.
+    fn admit_tree(
+        &self,
+        node: &str,
+        certificate: &[u8],
+        volume: &str,
+        operation: &str,
+    ) -> impl Future<Output = Result<Tree, String>> + Send {
+        let _ = (node, certificate, operation);
+        std::future::ready(Err(format!("no pass over the files of volume {volume} is planned here")))
+    }
+
     /// Whether `node` may have a part of a pass over `volume` that was planned for `operation`.
     /// Nothing is prepared: the pass was, when it was planned. A gate that plans no pass gives
     /// out no part of one.
@@ -315,16 +423,36 @@ struct Planning {
     node: String,
     volume: String,
     operation: String,
-    /// The device of the snapshot.
-    device: PathBuf,
-    queue: blocks::Queue,
-    compare: bool,
-    /// KiB per second each part may take of the network; zero is no limit.
-    limit_kib: u64,
+    given: Given,
     /// Becomes true when the pass is over: its parts stop.
     over: tokio::sync::watch::Receiver<bool>,
     /// Gone when nothing reads the snapshot for this pass any more.
     _reading: tokio::sync::mpsc::Sender<()>,
+}
+
+/// What the parts of a pass bring.
+enum Given {
+    /// Chunks of the queue of a snapshot.
+    Blocks {
+        /// The device of the snapshot.
+        device: PathBuf,
+        queue: blocks::Queue,
+        compare: bool,
+        /// KiB per second each part may take of the network; zero is no limit.
+        limit_kib: u64,
+    },
+    /// The files of a directory that the list of the part names. The lists are removed when
+    /// nothing holds the pass any more.
+    Tree { directory: PathBuf, lists: tree::Lists },
+}
+
+/// What each of `parts` parts of a copy may take of `limit_kib`, the KiB per second of the whole
+/// copy. Zero is no limit, so a share is never zero unless the limit is.
+fn share_of(limit_kib: u64, parts: u32) -> u64 {
+    match limit_kib {
+        0 => 0,
+        limit => (limit / u64::from(parts.max(1))).max(1),
+    }
 }
 
 /// The passes this agent gives out in parts, by their names.
@@ -415,10 +543,14 @@ async fn give_out<G: Gate>(
     let certificate = certificate.ok_or("the peer presented no certificate")?;
 
     if let Some(plan) = request.plan.clone() {
-        return give_out_plan(stream, gate, passes, request, plan, &certificate).await;
+        return match plan.blocks.clone() {
+            Some(asked) => give_out_plan(stream, gate, passes, request, plan, asked, &certificate).await,
+            None => give_out_plan_of_tree(stream, gate, passes, request, plan, &certificate).await,
+        };
     }
     if let Some(pass) = request.part.clone() {
-        return give_out_part(stream, gate, passes, request, pass, &certificate, zstd_level).await;
+        let with = Sending { rsync: &rsync, zstd_level };
+        return give_out_part(stream, gate, passes, request, pass, &certificate, with).await;
     }
     if let Some(asked) = request.blocks.clone() {
         return give_out_blocks(stream, gate, request, asked, &certificate, zstd_level).await;
@@ -432,17 +564,7 @@ async fn give_out<G: Gate>(
         Ok(directory) => sender_command(&request.args, &directory).map_err(|bad| bad.to_string()),
         Err(refusal) => Err(refusal.to_string()),
     };
-    let started = admitted.and_then(|command| {
-        Command::new(&rsync)
-            .args(&command[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", rsync.display()))
-    });
-    let mut child = match started {
+    let child = match admitted.and_then(|command| start_sender(&rsync, &command, None)) {
         Ok(child) => child,
         Err(refusal) => {
             tracing::warn!(node = %request.node, volume = %request.volume, %refusal, "volume not given out");
@@ -451,6 +573,35 @@ async fn give_out<G: Gate>(
             return Ok(());
         }
     };
+    send_files(stream, child, &request, zstd_level, None).await
+}
+
+/// Starts the sender `command` of rsync, with its three streams kept; in the directory `within`
+/// when one is given.
+fn start_sender(rsync: &Path, command: &[OsString], within: Option<&Path>) -> Result<tokio::process::Child, String> {
+    let mut sender = Command::new(rsync);
+    if let Some(directory) = within {
+        sender.current_dir(directory);
+    }
+    sender
+        .args(&command[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", rsync.display()))
+}
+
+/// Tells the node that asked that its sender runs, and joins the sender `child` to it until
+/// one of them ends, or until `over` says that the pass the sender is a part of has ended.
+async fn send_files(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    mut child: tokio::process::Child,
+    request: &Request,
+    zstd_level: Option<i32>,
+    over: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // An agent that does not name zstd is one that cannot unpack it.
     let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == compression::ZSTD));
     let reply =
@@ -465,6 +616,14 @@ async fn give_out<G: Gate>(
     let mut upstream = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut from_peer, &mut stdin).await;
     });
+    let ended = async {
+        match over {
+            Some(mut over) => {
+                let _ = over.wait_for(|over| *over).await;
+            }
+            None => std::future::pending().await,
+        }
+    };
     let traffic = compression::Traffic::default();
     let sent = {
         let passing = async {
@@ -484,6 +643,7 @@ async fn give_out<G: Gate>(
                 Ok(sent) => sent,
                 Err(_) => Err(io::Error::other("the other node closed the connection in the middle of the volume")),
             },
+            _ = ended => Err(io::Error::other("the pass is over")),
         }
     };
     match sent {
@@ -607,18 +767,13 @@ async fn give_out_plan<G: Gate>(
     passes: Passes,
     request: Request,
     plan: Plan,
+    asked: blocks::Asked,
     certificate: &[u8],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (node, volume) = (&request.node, &request.volume);
     let operation = request.operation.as_deref().unwrap_or_default();
     let name = random_name()?;
-    let admitted = match plan.blocks {
-        Some(asked) => {
-            gate.admit_blocks(node, certificate, volume, operation, &asked).await.map(|outgoing| (outgoing, asked))
-        }
-        None => Err(format!("no pass over the files of volume {volume} is planned here")),
-    };
-    let (Outgoing { pass, after }, asked) = match admitted {
+    let Outgoing { pass, after } = match gate.admit_blocks(node, certificate, volume, operation, &asked).await {
         Ok(admitted) => admitted,
         Err(refusal) => {
             tracing::warn!(%node, %volume, %refusal, "no pass over the volume is planned");
@@ -631,21 +786,14 @@ async fn give_out_plan<G: Gate>(
     let queue = blocks::Queue::new(&pass.changes, described.size_bytes, asked.compare);
     // More parts than chunks would have nothing to send.
     let parts = plan.parts.clamp(1, MOST_PARTS).min(queue.chunks().max(1) as u32);
-    let limit_kib = match asked.limit_kib {
-        0 => 0,
-        // A share of zero would be no limit.
-        limit => (limit / u64::from(parts)).max(1),
-    };
+    let limit_kib = share_of(asked.limit_kib, parts);
     let (stop, over) = tokio::sync::watch::channel(false);
     let (reading, mut read) = tokio::sync::mpsc::channel::<()>(1);
     let planning = Planning {
         node: node.clone(),
         volume: volume.clone(),
         operation: operation.to_string(),
-        device: pass.device,
-        queue,
-        compare: asked.compare,
-        limit_kib,
+        given: Given::Blocks { device: pass.device, queue, compare: asked.compare, limit_kib },
         over,
         _reading: reading,
     };
@@ -673,6 +821,87 @@ async fn give_out_plan<G: Gate>(
     told.map_err(Into::into)
 }
 
+/// Plans a pass over the files of a volume that is given out in parts: the tree is walked
+/// once, and its names are written to one list per part. Nothing is sent here. The pass lives
+/// until the node that asked closes this connection, or the connection breaks: then the walk
+/// is stopped if it still goes on, the parts are stopped, and the lists are removed.
+async fn give_out_plan_of_tree<G: Gate>(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    gate: Arc<G>,
+    passes: Passes,
+    request: Request,
+    plan: Plan,
+    certificate: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (node, volume) = (&request.node, &request.volume);
+    let operation = request.operation.as_deref().unwrap_or_default();
+    let name = random_name()?;
+    let mut byte = [0u8; 1];
+    let walked = match gate.admit_tree(node, certificate, volume, operation).await {
+        Ok(Tree { directory, lists }) => {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let walk = {
+                let (root, name, stop, parts) = (directory.clone(), name.clone(), stop.clone(), plan.parts);
+                crate::blocking(move || tree::walk(&root, &lists, &name, parts.clamp(1, MOST_PARTS), &stop))
+            };
+            tokio::pin!(walk);
+            tokio::select! {
+                walked = &mut walk => walked.map(|lists| (directory, lists)).map_err(|e| format!("the files of volume {volume} cannot be listed: {e}")),
+                // The node that asked has given up waiting, or is gone: nobody wants the lists.
+                _ = stream.read(&mut byte) => {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = walk.await;
+                    tracing::info!(%node, %volume, "the node that asked for a pass over the files of the volume did not wait for it");
+                    return Ok(());
+                }
+            }
+        }
+        Err(refusal) => Err(refusal),
+    };
+    let (directory, lists) = match walked {
+        Ok(walked) => walked,
+        Err(refusal) => {
+            tracing::warn!(%node, %volume, %refusal, "no pass over the volume is planned");
+            write_frame(&mut stream, &Reply::refusal(refusal)).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+    };
+    let parts = lists.parts();
+    let (stop, over) = tokio::sync::watch::channel(false);
+    let (reading, mut read) = tokio::sync::mpsc::channel::<()>(1);
+    let planning = Planning {
+        node: node.clone(),
+        volume: volume.clone(),
+        operation: operation.to_string(),
+        given: Given::Tree { directory, lists },
+        over,
+        _reading: reading,
+    };
+    passes_of(&passes).insert(name.clone(), Arc::new(planning));
+    tracing::info!(%node, %volume, pass = %name, parts, "a pass over the files of the volume is planned");
+    let reply =
+        Reply { error: None, compression: None, blocks: None, plan: Some(Planned { pass: name.clone(), parts }) };
+    let told = write_frame(&mut stream, &reply).await;
+    if told.is_ok() {
+        // Nothing is said here any more: the connection is read until it ends.
+        let _ = stream.read(&mut byte).await;
+    }
+    passes_of(&passes).remove(&name);
+    let _ = stop.send(true);
+    // Until every part has let go of the lists: they are removed with the last of them.
+    let _ = read.recv().await;
+    tracing::info!(%node, %volume, pass = %name, "the pass over the files of the volume is over");
+    told.map_err(Into::into)
+}
+
+/// What a part is sent with: the rsync binary, for a part of a tree, and the level the data is
+/// compressed with on its way.
+struct Sending<'a> {
+    rsync: &'a Path,
+    zstd_level: Option<i32>,
+}
+
 /// Gives out a part of a pass that was planned: chunks of its queue, as long as there are any.
 async fn give_out_part<G: Gate>(
     mut stream: tokio_rustls::server::TlsStream<TcpStream>,
@@ -681,8 +910,9 @@ async fn give_out_part<G: Gate>(
     request: Request,
     name: String,
     certificate: &[u8],
-    zstd_level: Option<i32>,
+    with: Sending<'_>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let Sending { rsync, zstd_level } = with;
     let (node, volume) = (&request.node, &request.volume);
     let operation = request.operation.as_deref().unwrap_or_default();
     let planning = passes_of(&passes).get(&name).cloned();
@@ -693,8 +923,18 @@ async fn give_out_part<G: Gate>(
         }
         Some(planning) => gate.admit_part(node, certificate, volume, operation).await.map(|()| planning),
     };
-    let planning = match admitted {
-        Ok(planning) => planning,
+    // The sender of a part of a tree is started here: what it is asked with may be refused too.
+    let admitted = admitted.and_then(|planning| match &planning.given {
+        Given::Blocks { .. } => Ok((planning, None)),
+        Given::Tree { directory, lists } => part_command(&request.args, directory, |part| lists.list(part))
+            .map_err(|bad| bad.to_string())
+            // In the directory of the volume: a name of the list that is not found under the
+            // directory the sender is given is then not found anywhere else either.
+            .and_then(|command| start_sender(rsync, &command, Some(directory)))
+            .map(|child| (planning, Some(child))),
+    });
+    let (planning, sender) = match admitted {
+        Ok(admitted) => admitted,
         Err(refusal) => {
             tracing::warn!(%node, %volume, pass = %name, %refusal, "no part of the pass is given out");
             write_frame(&mut stream, &Reply::refusal(refusal)).await?;
@@ -702,6 +942,12 @@ async fn give_out_part<G: Gate>(
             return Ok(());
         }
     };
+    if let Some(child) = sender {
+        // The pass, and with it its lists, is held until the sender has ended.
+        let sent = send_files(stream, child, &request, zstd_level, Some(planning.over.clone())).await;
+        drop(planning);
+        return sent;
+    }
     let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == compression::ZSTD));
     let reply =
         Reply { error: None, compression: zstd_level.map(|_| compression::ZSTD.to_string()), blocks: None, plan: None };
@@ -711,8 +957,11 @@ async fn give_out_part<G: Gate>(
         let reading = move |to_wire: &mut ToWire| {
             // The pass is held by this thread for as long as it reads the snapshot.
             let planning = planning;
-            let device = blocks::open(&planning.device, false)?;
-            blocks::send_part(&device, &planning.queue, planning.compare, planning.limit_kib, to_wire)
+            let Given::Blocks { device, queue, compare, limit_kib } = &planning.given else {
+                return Err(io::Error::other("the pass is not one over blocks"));
+            };
+            let device = blocks::open(device, false)?;
+            blocks::send_part(&device, queue, *compare, *limit_kib, to_wire)
         };
         tokio::select! {
             sent = send_blocks(&mut stream, zstd_level, reading) => sent,
@@ -1011,6 +1260,7 @@ async fn bridge(
     node: String,
     volume: String,
     operation: Option<String>,
+    part: Option<String>,
     traffic: Arc<compression::Traffic>,
 ) -> Result<(), PullError> {
     let (mut local, _) = listener.accept().await.map_err(PullError::NoTransport)?;
@@ -1018,16 +1268,8 @@ async fn bridge(
     let hello = async {
         let args: Vec<String> = read_frame(&mut local).await.map_err(PullError::Transport)?;
         let compression = vec![compression::ZSTD.to_string()];
-        let request = Request {
-            node,
-            volume: volume.clone(),
-            args,
-            compression,
-            operation,
-            blocks: None,
-            plan: None,
-            part: None,
-        };
+        let request =
+            Request { node, volume: volume.clone(), args, compression, operation, blocks: None, plan: None, part };
         let (stream, packed, _) = ask(&source, &request).await?;
         Ok((stream, packed))
     };
@@ -1077,6 +1319,18 @@ pub fn checking_options(bwlimit_kib: u64, checksum: bool) -> Vec<String> {
     options
 }
 
+/// The options the receiving rsync is run with for `part` of a pass that is given out in
+/// parts: those of [`checking_options`], but the far side reads the list of the part instead of
+/// walking the tree, and nothing is removed - what is gone from the source is on no list. A
+/// name that is gone since the list was written is passed over. What is asked of the far side
+/// for them is what [`part_command`] lets through.
+pub fn part_options(bwlimit_kib: u64, checksum: bool, part: u32) -> Vec<String> {
+    let mut options = checking_options(bwlimit_kib, checksum);
+    options.retain(|option| option != "--delete");
+    options.extend([format!("--files-from=:{part}"), "--from0".to_string(), "--ignore-missing-args".to_string()]);
+    options
+}
+
 /// Reads `output` to its end and returns how many lines it had. Bytes are counted, not text: a
 /// line that is no UTF-8 - rsync prints the names of files as they are - is a line all the same.
 /// Taken for the end of the output, it would leave the rest unread and uncounted: rsync would
@@ -1123,17 +1377,49 @@ pub struct Purpose {
     pub checksum: bool,
 }
 
+/// A part of a pass that the node with the data has planned.
+struct Part<'a> {
+    /// The name of the pass.
+    pass: &'a str,
+    /// Which of its parts, counted from 1.
+    number: u32,
+    /// KiB per second this part may take of the network; zero is no limit.
+    bwlimit_kib: u64,
+    /// The tree is written to while it is copied: names of the list may lead elsewhere by now,
+    /// and what could not be brought is left to the pass over the whole tree that follows.
+    in_use: bool,
+}
+
+/// What rsync ends with when some of what it was to bring could not be brought.
+const PARTIAL: i32 = 23;
+
 /// One run of rsync over the volume; returns how many entries it had to bring in line.
 async fn pass(pull: &Pull, source: &Source, purpose: &Purpose, checksum: bool) -> Result<u64, PullError> {
+    run(pull, source, purpose, checksum, None).await
+}
+
+/// One run of rsync: over the whole tree of the volume, or over the names of `part`. Returns
+/// how many entries it had to bring in line.
+async fn run(
+    pull: &Pull,
+    source: &Source,
+    purpose: &Purpose,
+    checksum: bool,
+    part: Option<Part<'_>>,
+) -> Result<u64, PullError> {
     let socket = random_name().map_err(PullError::SocketName)?;
     let listener = listen(&socket).map_err(PullError::Socket)?;
     let mut remote_shell = pull.rsh.as_os_str().to_os_string();
     remote_shell.push(" rsh");
     let mut destination = pull.destination.as_os_str().to_os_string();
     destination.push("/");
+    let options = match &part {
+        Some(part) => part_options(part.bwlimit_kib, checksum, part.number),
+        None => checking_options(pull.bwlimit_kib, checksum),
+    };
     let mut command = Command::new(&pull.rsync);
     command
-        .args(checking_options(pull.bwlimit_kib, checksum))
+        .args(options)
         .arg("-e")
         .arg(remote_shell)
         // The far side decides what it gives out: host and path are placeholders.
@@ -1155,8 +1441,9 @@ async fn pass(pull: &Pull, source: &Source, purpose: &Purpose, checksum: bool) -
     let transport = tokio::spawn({
         let (source, node, volume, refusal) = (source.clone(), pull.node.clone(), pull.volume.clone(), refusal.clone());
         let (operation, traffic) = (purpose.operation.clone(), pull.traffic.clone());
+        let pass = part.as_ref().map(|part| part.pass.to_string());
         async move {
-            if let Err(e) = bridge(listener, source, node, volume, operation, traffic).await {
+            if let Err(e) = bridge(listener, source, node, volume, operation, pass, traffic).await {
                 *refusal.lock().unwrap() = Some(e);
             }
         }
@@ -1177,8 +1464,80 @@ async fn pass(pull: &Pull, source: &Source, purpose: &Purpose, checksum: bool) -
         Some(0) => Ok(changed),
         // Files that vanished while they were being copied: the volume is being written to.
         Some(VANISHED) => Ok(changed.max(1)),
+        Some(PARTIAL) if part.is_some_and(|part| part.in_use) => {
+            tracing::info!(volume = %pull.volume, %complaints, "a part of the volume in use left something for the pass that follows");
+            Ok(changed.max(1))
+        }
         _ => Err(PullError::Failed { status, complaints }),
     }
+}
+
+/// A pass over the files of a volume that the node with the data gives out in parts, for as
+/// long as it is kept: dropped, it ends the pass there.
+struct Listed {
+    name: String,
+    parts: u32,
+    _remote: tokio_rustls::client::TlsStream<TcpStream>,
+}
+
+/// Asks the node with the data to plan a pass over the files of the volume in `parts` parts.
+/// It walks the tree for that, which takes as long as the tree is large.
+async fn plan_tree(pull: &Pull, source: &Source, purpose: &Purpose, parts: u32) -> Result<Listed, PullError> {
+    let request = Request {
+        node: pull.node.clone(),
+        volume: pull.volume.clone(),
+        args: Vec::new(),
+        compression: Vec::new(),
+        operation: purpose.operation.clone(),
+        blocks: None,
+        plan: Some(Plan { parts, blocks: None }),
+        part: None,
+    };
+    let silent = |_| PullError::Silent(source.address.clone());
+    let (remote, _, reply) = tokio::time::timeout(PREPARATION, ask(source, &request)).await.map_err(silent)??;
+    let planned = reply.plan.ok_or_else(|| PullError::NoPlan(source.address.clone()))?;
+    Ok(Listed { name: planned.pass, parts: planned.parts.clamp(1, MOST_PARTS), _remote: remote })
+}
+
+/// Brings the files of the volume in `wanted` parts at a time, each a run of rsync over the
+/// names of its list. Nothing is removed from the copy, and nothing is known of what is not
+/// on a list: a pass over the whole tree has to follow. Returns how many parts the node with
+/// the data gave, or `None` when it planned none: the tree is then copied as without parts.
+///
+/// With `in_use` the tree is written to meanwhile, and a part that could not bring some of
+/// its names has not failed.
+async fn bring_parts(
+    pull: &Pull,
+    source: &Source,
+    purpose: &Purpose,
+    checksum: bool,
+    wanted: u32,
+    in_use: bool,
+) -> Result<Option<u32>, PullError> {
+    let listed = match plan_tree(pull, source, purpose, wanted).await {
+        Ok(listed) => listed,
+        Err(error) => {
+            tracing::warn!(volume = %pull.volume, %error, "no pass over the files of the volume was planned: it is copied without parts");
+            return Ok(None);
+        }
+    };
+    let parts = listed.parts;
+    tracing::info!(volume = %pull.volume, parts, checksum, "the files of the volume come in parts");
+    let bwlimit_kib = share_of(pull.bwlimit_kib, parts);
+    let runs = (1..=parts).map(|number| {
+        let part = Part { pass: &listed.name, number, bwlimit_kib, in_use };
+        run(pull, source, purpose, checksum, Some(part))
+    });
+    // A part that fails ends the others: their runs are dropped, and with them their processes.
+    let changed: u64 = futures_util::future::try_join_all(runs).await?.into_iter().sum();
+    tracing::info!(volume = %pull.volume, parts, changed, "the parts of the volume have ended");
+    Ok(Some(parts))
+}
+
+/// Whether the directory the volume is copied into has nothing in it yet.
+async fn empty(directory: &Path) -> bool {
+    let directory = directory.to_path_buf();
+    crate::blocking(move || std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_none())).await
 }
 
 /// Copies the volume into `pull.destination`, and makes sure that the copy is complete: the
@@ -1201,6 +1560,56 @@ pub async fn finish(pull: &Pull, source: &Source, purpose: &Purpose) -> Result<u
         }
     }
     Err(PullError::KeepsChanging(PASSES))
+}
+
+/// [`finish`] with the bulk of the volume brought in `parts` parts at a time, when the node
+/// with the data plans them: see [`bring_parts`].
+///
+/// - A copy that compares contents starts with a pass over the whole tree, which removes what
+///   the source has removed since an earlier copy, so that the parts have the room. The parts
+///   then compare the contents of every file of the source, and the passes after them go by
+///   size and time as the later passes of [`finish`] do.
+/// - Any other copy is brought in parts only into a directory with nothing in it: with
+///   something there already, the parts would bring little.
+pub async fn finish_in_parts(pull: &Pull, source: &Source, purpose: &Purpose, parts: u32) -> Result<u32, PullError> {
+    if !purpose.checksum {
+        if parts > 1 && empty(&pull.destination).await {
+            bring_parts(pull, source, purpose, false, parts, false).await?;
+        }
+        return finish(pull, source, purpose).await;
+    }
+    if parts <= 1 {
+        return finish(pull, source, purpose).await;
+    }
+    let changed = pass(pull, source, purpose, false).await?;
+    tracing::info!(volume = %pull.volume, changed, "pass over the volume before its parts");
+    if bring_parts(pull, source, purpose, true, parts, false).await?.is_none() {
+        return finish(pull, source, purpose).await;
+    }
+    // Every file of the source has been compared by its contents: the rest is as the passes
+    // of a copy that compares none.
+    let by_size_and_time = Purpose { operation: purpose.operation.clone(), checksum: false };
+    finish(pull, source, &by_size_and_time).await
+}
+
+/// [`warm`] with the bulk of the volume brought in `parts` parts at a time, when the copy has
+/// nothing in it yet and the node with the data plans them: see [`bring_parts`]. The parts take
+/// the place of the first pass. The copy has to end with a pass that compares contents: see
+/// the design of the copy in parts.
+pub async fn warm_in_parts(
+    pull: &Pull,
+    source: &Source,
+    purpose: &Purpose,
+    passes: u32,
+    parts: u32,
+) -> Result<(), PullError> {
+    if parts > 1
+        && empty(&pull.destination).await
+        && bring_parts(pull, source, purpose, false, parts, true).await?.is_some()
+    {
+        return warm(pull, source, purpose, passes.saturating_sub(1).max(1)).await;
+    }
+    warm(pull, source, purpose, passes).await
 }
 
 /// Copies the volume into `pull.destination` while it is in use: `passes` passes, each bringing
@@ -1536,5 +1945,85 @@ mod tests {
         assert_eq!(*put_away.lock().unwrap(), [false], "once, and with nobody reading");
         drop(part);
         std::fs::remove_dir_all(device.parent().unwrap()).unwrap();
+    }
+
+    /// What rsync 3.5.2 asks of the far side for [`part_options`] of part 3.
+    const PART: &str = "rsync --server --sender -lWHogDtpAXRSe.LsfxCIvu --timeout=300 --ignore-missing-args \
+                        --numeric-ids --files-from 3 --from0 . volume/";
+
+    fn list(part: u32) -> Option<PathBuf> {
+        (1..=4).contains(&part).then(|| PathBuf::from(format!("/pool/lists/pass/{part}")))
+    }
+
+    #[test]
+    fn sender_of_a_part_reads_the_list_of_the_pass_and_the_directory_of_the_gate() {
+        let command = part_command(&args(PART), Path::new("/pool/volumes/pv-1/data"), list).unwrap();
+        let command: Vec<&str> = command.iter().map(|word| word.to_str().unwrap()).collect();
+        let expected = "rsync --server --sender -lWHogDtpAXRSe.LsfxCIvu --timeout=300 --ignore-missing-args \
+                        --numeric-ids --files-from /pool/lists/pass/3 --from0 . /pool/volumes/pv-1/data/";
+        assert_eq!(command, expected.split_whitespace().collect::<Vec<_>>());
+        // With contents compared, a limit, and the number after an equals sign.
+        let checking = PART.replace("XRS", "XRcS").replace("--files-from 3", "--bwlimit=100 --files-from=4");
+        let command = part_command(&args(&checking), Path::new("/d"), list).unwrap();
+        assert!(command.windows(2).any(|pair| pair[0] == "--files-from" && pair[1] == "/pool/lists/pass/4"));
+    }
+
+    #[test]
+    fn part_is_asked_for_by_its_number_and_by_nothing_else() {
+        let refused = |command: &str| part_command(&args(command), Path::new("/d"), list).unwrap_err();
+        // A path is never read, whatever it is.
+        for path in ["/etc/shadow", "../1", "1/../../x", "", "-1", "+1", "1x"] {
+            let asked = PART.replace("--files-from 3", &format!("--files-from={path}"));
+            assert_eq!(refused(&asked), BadCommand::NoList, "{path:?}");
+        }
+        assert_eq!(refused(&PART.replace("--files-from 3", "--files-from /etc/shadow")), BadCommand::NoList);
+        // A part the pass does not have.
+        assert_eq!(refused(&PART.replace("--files-from 3", "--files-from 5")), BadCommand::NoPart(5));
+        assert_eq!(refused(&PART.replace("--files-from 3", "--files-from 0")), BadCommand::NoPart(0));
+        // One list, of names ended by a zero byte and relative to the directory.
+        assert_eq!(refused(&PART.replace("--from0", "--files-from 2 --from0")), BadCommand::NoList);
+        assert_eq!(refused(&PART.replace(" --from0", "")), BadCommand::NoList);
+        assert_eq!(refused(&PART.replace(" --files-from 3", "")), BadCommand::NoList);
+        assert_eq!(refused(&PART.replace("XRS", "XS")), BadCommand::NoList);
+        // No walk of the tree, no arguments read from the connection, no link followed.
+        for (flag, cluster) in [("r", "-lWHogDtpAXRrSe.LsfxCIvu"), ("s", "-lWHogDtpAXRsS"), ("L", "-LlWHogDtpAXRS")] {
+            let asked = PART.replace("-lWHogDtpAXRSe.LsfxCIvu", cluster);
+            assert_eq!(refused(&asked), BadCommand::Option(cluster.to_string()), "{flag}");
+        }
+        assert_eq!(
+            refused(&PART.replace("--from0", "--from0 --copy-links")),
+            BadCommand::Option("--copy-links".into())
+        );
+        assert_eq!(refused("rsync --server -R --files-from 1 --from0 . x"), BadCommand::NotASender);
+        // An option that takes the next argument for its value would take the dot, and the
+        // sender would read the names of the list from where it was started.
+        for cluster in ["-e", "-lWHogDtpAXRSe"] {
+            let asked = format!("{} {cluster} . volume/", PART.trim_end_matches(" . volume/"));
+            assert_eq!(refused(&asked), BadCommand::Option(cluster.to_string()));
+            let whole = format!("rsync --server --sender -lWHogDtpAXrSe.LsfxCIvu {cluster} . /x/");
+            assert_eq!(sender_command(&args(&whole), Path::new("/d")), Err(BadCommand::Option(cluster.to_string())));
+        }
+        // And a whole tree is not asked for with a list.
+        assert!(sender_command(&args(PART), Path::new("/d")).is_err());
+    }
+
+    #[test]
+    fn parts_share_the_limit_of_their_copy() {
+        assert_eq!(share_of(0, 4), 0, "no limit is no limit for a part either");
+        assert_eq!(share_of(10240, 4), 2560);
+        assert_eq!(share_of(10240, 1), 10240);
+        assert_eq!(share_of(3, 4), 1, "a share of zero would be no limit");
+        assert_eq!(share_of(100, 0), 100);
+    }
+
+    #[test]
+    fn part_is_fetched_with_what_its_sender_is_let_through_with() {
+        let options = part_options(0, false, 3);
+        assert!(!options.iter().any(|option| option == "--delete"), "a list names nothing that is gone: {options:?}");
+        for expected in ["--files-from=:3", "--from0", "--ignore-missing-args", "-aHAXS", "--numeric-ids"] {
+            assert!(options.iter().any(|option| option == expected), "{expected} is not among {options:?}");
+        }
+        assert!(part_options(50, true, 1).iter().any(|option| option == "--checksum"));
+        assert!(part_options(50, true, 1).iter().any(|option| option == "--bwlimit=50"));
     }
 }

@@ -34,6 +34,7 @@ pub mod tls;
 #[allow(unsafe_code)]
 pub mod tools;
 pub mod transfer;
+pub mod tree;
 pub mod volumes;
 
 /// CSI gRPC bindings generated from `proto/csi.proto`.

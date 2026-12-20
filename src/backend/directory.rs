@@ -90,6 +90,10 @@ impl Backend for Directory {
         Ok(is_directory(&data)?.then_some(data))
     }
 
+    fn lists(&self) -> Option<PathBuf> {
+        Some(volumes::lists_dir(&self.pool))
+    }
+
     fn mounted_at(&self, mountinfo: &str, volume: &str) -> Vec<PathBuf> {
         pool::binds_of(mountinfo, &volumes::data_dir(&self.pool, volume))
     }

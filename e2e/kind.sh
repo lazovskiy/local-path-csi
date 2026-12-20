@@ -1100,6 +1100,86 @@ check "the agent sees it without a restart" eventually 60 is = NoQuota pool_stat
 node_sh "${WORKERS[0]}" 'umount /mnt/local-path-csi/absent'
 check "and sees it go" eventually 60 is = NotMountpoint pool_state "${WORKERS[0]}" absent
 
+echo "== directories in parts"
+# Four parts of a volume at a time. The driver learns of it with an upgrade, so the checks
+# above ran with one part, which is what a cluster has unless it is told otherwise.
+check "the driver is told of four parts with an upgrade" helm upgrade local-path-csi chart --namespace local-path-csi -f "$WORK/values.yaml" "${NAMES[@]}" --set transfer.parallelism=4
+check "its agents come up with it" kubectl -n local-path-csi rollout status daemonset/local-path-csi-agent --timeout=240s
+kubectl -n local-path-csi rollout status deployment/local-path-csi-controller --timeout=240s >/dev/null || true
+pools_ready() { test "$(pool_state "$A" default)/$(pool_state "$B" default)" = Ready/Ready; }
+check "and report their pools again" eventually 120 pools_ready
+# agent_said <node> <pattern>: a line of the log of the agent of the node matches. The log is
+# read whole first: a grep that ends at its first match would end kubectl with a broken pipe.
+agent_said() { local log; log="$(kubectl -n local-path-csi logs "$(agent_of "$1")" -c local-path-csi)" && grep -Eq -- "$2" <<<"$log"; }
+# agent_never_said <node> <pattern>: the log of the agent of the node can be read and has no such line.
+agent_never_said() { local log; log="$(kubectl -n local-path-csi logs "$(agent_of "$1")" -c local-path-csi)" && test -n "$log" && ! grep -Eq -- "$2" <<<"$log"; }
+# plant <pod>: a tree of 48 files in 6 directories under /data/tree, about 21 MiB, with a link
+# of each kind and modes the kubelet leaves alone.
+plant() {
+  kubectl exec "$1" -- sh -c 'umask 002 && mkdir -p /data/tree && cd /data/tree &&
+    for d in 1 2 3 4 5 6; do mkdir -p d$d/sub && for f in 1 2 3 4 5 6 7 8; do dd if=/dev/urandom of=d$d/sub/f$f bs=100k count=$f 2>/dev/null || exit 1; done; done &&
+    mkdir hollow && ln d1/sub/f1 d2/hard && ln -s ../d1 d3/link && touch -d "2020-01-02 03:04:05" d4/sub/f4 && sync'
+}
+# tree_sum <pod>: names, modes, owners, times, link counts and contents of everything in /data/tree.
+tree_sum() {
+  kubectl exec "$1" -- sh -c 'cd /data/tree && { find . | sort | while read -r f; do stat -c "%n %a %u %g %Y %h %F" "$f"; done
+    find . -type f | sort | while read -r f; do stat -c "%s" "$f"; md5sum "$f"; done; }' | md5sum | cut -d" " -f1
+}
+# lists_left <node>: how many lists of passes the node keeps in its pool.
+lists_left() { node_sh "$1" 'ls /mnt/local-path-csi/lists 2>/dev/null | wc -l'; }
+
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: mover}
+spec: {accessModes: [ReadWriteOnce], storageClassName: local-floating, resources: {requests: {storage: 100Mi}}}
+YAML
+kubectl cordon "$B" >/dev/null
+mover 1
+check "a pod of a Deployment writes to a volume on node A" eventually 180 mover_ready_on "$A"
+kubectl uncordon "$B" >/dev/null
+WIDE_PV="$(jp '{.spec.volumeName}' pvc mover)"
+check "it has a tree of files for the copy to bring" plant deploy/mover
+WIDE="$(tree_sum deploy/mover)" || true
+migrate wide "$B"
+check "a migration of the volume succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' wide
+check "node A planned a pass over the files in four parts" agent_said "$A" "a pass over the files of the volume is planned .*volume=$WIDE_PV .*parts=4"
+check "node B took the warm copy in parts" agent_said "$B" "the files of the volume come in parts .*volume=$WIDE_PV .*parts=4 .*checksum=false"
+check "and compared the contents in parts on its last pass" agent_said "$B" "the files of the volume come in parts .*volume=$WIDE_PV .*parts=4 .*checksum=true"
+check "the volume is on node B" is = "$B/$B/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$WIDE_PV"
+check "and so is the pod" eventually 180 mover_ready_on "$B"
+check "it finds what the pod on node A wrote first" is = first kubectl exec deploy/mover -- head -1 /data/log
+check "and every file of the tree as it was: contents, owners, modes, times, links" is = "$WIDE" tree_sum deploy/mover
+check "node A keeps no list of a pass that is over" eventually 30 is = 0 lists_left "$A"
+check "node B keeps nothing half-done" node_sh "$B" "test -d /mnt/local-path-csi/volumes/$WIDE_PV/data && test -z \"\$(ls /mnt/local-path-csi/incoming)\""
+
+# A migration that asks for one part is copied as before parts, whatever the agents are set to.
+migrate narrow "$A" "parallelism: 1"
+check "a migration that asks for one part succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' narrow
+check "node B, which had the data, planned no pass for it" agent_never_said "$B" "a pass over the files of the volume is planned .*volume=$WIDE_PV "
+check "the pod is on node A again" eventually 180 mover_ready_on "$A"
+check "with every file of the tree as it was" is = "$WIDE" tree_sum deploy/mover
+kubectl delete localvolumemigration wide narrow --wait=true >/dev/null
+kubectl delete deployment mover --wait=true >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc mover --wait=true >/dev/null
+
+# A volume that follows its pod: nothing has it mounted while it is copied.
+claim_and_pod wide-roam local-floating "$A"
+check "a pod with a floating volume starts on node A" kubectl wait pod/wide-roam --for=condition=Ready --timeout=180s
+WIDE_ROAM_PV="$(jp '{.spec.volumeName}' pvc wide-roam)"
+check "it has a tree of files for the copy to bring" plant wide-roam
+WIDE_ROAM="$(tree_sum wide-roam)" || true
+kubectl delete pod wide-roam --wait=true >/dev/null
+claim_and_pod wide-roam local-floating "$B"
+check "a pod that can run on the other node only starts there" kubectl wait pod/wide-roam --for=condition=Ready --timeout=300s
+check "the volume has followed it" is = "$B/$B/1/Ready" lv '{.spec.node}/{.status.node}/{.status.moves}/{.status.phase}' "$WIDE_ROAM_PV"
+check "in four parts" agent_said "$B" "the files of the volume come in parts .*volume=$WIDE_ROAM_PV .*parts=4 .*checksum=false"
+check "every file arrived as it was: contents, owners, modes, times, links" is = "$WIDE_ROAM" tree_sum wide-roam
+check "node A keeps no list of a pass that is over" eventually 30 is = 0 lists_left "$A"
+kubectl delete pod wide-roam --wait=true >/dev/null
+kubectl delete pvc wide-roam --wait=true >/dev/null
+
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
   kubectl get localpathnodes,localpathvolumes,pv,pvc,pods -A -o wide 2>&1 | tail -40

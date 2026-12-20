@@ -8,16 +8,23 @@ on a thread of its own and does not stop taking the stream for it.
 
 ### Copy a volume in parts, in parallel
 
-Every backend should be able to split what it copies into parts and to copy the parts at the
-same time, so that a warm pass takes what several cores, a wide link and fast disks give:
+Done for both kinds of pool: a thin volume travels as ranges of a snapshot over several
+streams, a directory as shares of its files over several runs of rsync. `transfer.parallelism`
+and `parallelism` of a migration say how many.
 
-- a thin volume: the ranges of a snapshot, or of the difference of two snapshots, over several
-  streams;
-- a directory: the list of files over several rsync processes.
+One stream of blocks, with nothing in its way on a fast machine, carries about 1 GB/s, and four
+carry about 3 GB/s. On a real cluster with a 1 Gbit/s link four parts of a thin volume took the
+link as one does (925-930 Mbit/s), with 0.7 to 0.8 of a core and 60 to 90 MiB of memory in the
+agent of each node, where one stream took 0.5 to 0.6 of a core and 23 to 28 MiB.
 
-Today each side of a block stream is one thread that waits for the disk and hashes with
-SHA-256, and one task that does zstd and TLS together. With nothing in its way, on a fast
-machine, such a stream carries about 1 GB/s. Not measured: a real link faster than 1 Gbit/s.
+Left to do:
+
+- measure a real link faster than 1 Gbit/s;
+- measure a directory volume in parts on a real cluster: the downtime of a migration with one
+  part and with four;
+- try a copy of a directory in parts at the limit of its quota: several parts may each have a
+  file written anew next to the old one at a time;
+- a pass that lost a part is made again from its start; it could go on from where it broke.
 
 The design of the check and of the parts is in
 [docs/design/parallel-copy.md](docs/design/parallel-copy.md), with what was measured for it.

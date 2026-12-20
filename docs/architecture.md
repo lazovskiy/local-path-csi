@@ -156,6 +156,7 @@ Each pool that is a directory has this layout on the node:
 | `<pool>/volumes/<pv>/volume.json` | The passport: a description of the volume, kept next to the data. |
 | `<pool>/trash/<pv>.<expiry>/` | A deleted volume, or the copy of a volume that moved to another node. It is kept until `<expiry>`, in Unix seconds. |
 | `<pool>/incoming/<pv>/` | The copy of a volume that is moving to this node. |
+| `<pool>/lists/<pass>/` | The names of the files of a volume that is being copied to another node in parts, one list per part. Removed when the copy ends, and at the start of the agent. |
 
 A pool that is a thin pool of LVM keeps each volume as a logical volume, and the description of
 the volume in its tags. See [Pools on thin LVM](thin-lvm.md#the-trash).

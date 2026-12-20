@@ -22,6 +22,7 @@ use crate::{config, quota};
 const VOLUMES: &str = "volumes";
 const TRASH: &str = "trash";
 const INCOMING: &str = "incoming";
+const LISTS: &str = "lists";
 const DATA: &str = "data";
 const PASSPORT: &str = "volume.json";
 
@@ -32,6 +33,12 @@ pub fn valid_name(name: &str) -> bool {
 
 fn volume_dir(pool: &config::Pool, volume: &str) -> PathBuf {
     pool.path.join(VOLUMES).join(volume)
+}
+
+/// Where the lists of the passes that give the volumes of the pool out in parts are kept:
+/// next to the volumes, and counted against none of them.
+pub fn lists_dir(pool: &config::Pool) -> PathBuf {
+    pool.path.join(LISTS)
 }
 
 /// Directory mounted into the pod.

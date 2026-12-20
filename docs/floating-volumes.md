@@ -165,8 +165,19 @@ them to the replica that is left.
 
 - A node receives `transfer.concurrency` volumes at a time. `transfer.bandwidthLimitKiB` limits
   the speed of each copy.
-- A volume of a [thin pool](thin-lvm.md#volumes-that-move) is copied in `transfer.parallelism`
-  parts at a time. A volume of a directory pool is copied as one stream.
+- A volume is copied in `transfer.parallelism` parts at a time; `1` unless set. The parts share
+  `transfer.bandwidthLimitKiB`.
+  - A volume of a [thin pool](thin-lvm.md#volumes-that-move): each part brings another range
+    of the snapshot.
+  - A volume of a directory pool: the node with the data lists the files of the volume, and
+    each part is one more rsync on both nodes, over its share of the files. Only the bulk comes
+    in parts - the copy of a volume that follows its pod and the first copy of a
+    [migration](migration.md), when they start empty, and the pass of a migration that compares
+    contents. The passes that follow are one rsync over the whole volume, as with one part. The
+    files are listed once per such copy, which reads the names of the whole volume before the
+    first byte travels.
+  - Both nodes need an agent that copies in parts: with an older one on either side the volume
+    travels as one stream.
 - The agent of the node that holds the data compresses it with zstd. rsync itself sends files
   uncompressed. To see how much compression saves, compare
   `local_path_csi_transfer_uncompressed_bytes_total` and
