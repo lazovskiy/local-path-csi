@@ -837,7 +837,7 @@ says_parts() { jp '{.status.capabilities}' localpathnode "$1" | grep -q '"parts"
 both_say_parts() { says_parts "$A" && says_parts "$B"; }
 check "the agents of both nodes say that they copy in parts" eventually 60 both_say_parts
 # agent_said <node> <pattern>: a line of the log of the agent of the node matches.
-agent_said() { kubectl -n local-path-csi logs "$(agent_of "$1")" -c local-path-csi | grep -Eq -- "$2"; }
+agent_said() { local log; log="$(kubectl -n local-path-csi logs "$(agent_of "$1")" -c local-path-csi)" && grep -Eq -- "$2" <<<"$log"; }
 claim mover thin-xfs 400Mi
 kubectl cordon "$B" >/dev/null
 mover 1

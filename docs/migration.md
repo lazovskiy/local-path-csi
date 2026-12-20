@@ -38,7 +38,7 @@ kubectl -n prod describe lvmig move-db        # the events tell every step
 | `podSelector` | Pods of the namespace whose claims of this driver to move. Set either this or `claims`, not both. |
 | `targetNode` | The node to move to. Required. |
 | `cutoverTimeout` | How long the pods may take to stop after they are evicted, for example `30s`, `30m`, `1h`. Default `30m`. After that the migration is called back. |
-| `parallelism` | How many parts of a volume are copied at the same time, `1` to `64`. Default: `transfer.parallelism` of the chart. Only a volume of a [thin pool](thin-lvm.md#volumes-that-move) is copied in parts. |
+| `parallelism` | How many parts of a volume are copied at the same time, `1` to `64`. Default: `transfer.parallelism` of the chart. See [Transfer settings](floating-volumes.md#transfer-settings) for what comes in parts. |
 
 The spec cannot be changed. To change a migration, delete it and create another.
 

@@ -235,9 +235,17 @@ pub struct Holder {
 
 impl Holder {
     pub fn new(client: kube::Client, node: String, config: Arc<config::Config>) -> Self {
+        let pools = backend::Pools::new(&config);
+        // The lists of the passes an agent before this one was giving out: nobody asks for
+        // their parts any more.
+        for lists in pools.iter().filter_map(|pool| pool.lists()) {
+            if let Err(error) = crate::tree::sweep(&lists) {
+                tracing::warn!(directory = %lists.display(), %error, "cannot remove the lists of earlier passes");
+            }
+        }
         Self {
             node,
-            pools: backend::Pools::new(&config),
+            pools,
             volumes: Api::all(client.clone()),
             nodes: Api::all(client.clone()),
             operations: Api::all(client),
@@ -307,6 +315,29 @@ impl transfer::Gate for Holder {
             crate::blocking(move || snapshot(&pools, &holder, &pool_name, &volume, &asked, at_rest)).await
         };
         // A refusal crosses the wire as a text.
+        admitted.await.map_err(|refusal: Refusal| refusal.to_string())
+    }
+
+    async fn admit_tree(
+        &self,
+        node: &str,
+        certificate: &[u8],
+        volume: &str,
+        operation: &str,
+    ) -> Result<transfer::Tree, String> {
+        let admitted = async {
+            self.known(node, certificate, volume).await?;
+            let _publishing_waits = locks::volume(volume).await;
+            let (record, at_rest) = self.allowed(node, volume, operation).await?;
+            let directory = self.directory(&record.spec.pool, volume, at_rest).await?;
+            let pool = self.pools.get(&record.spec.pool).and_then(|pool| pool.lists());
+            let lists = pool.ok_or_else(|| Refusal::NotFiles {
+                volume: volume.to_string(),
+                pool: record.spec.pool.clone(),
+                holder: self.node.clone(),
+            })?;
+            Ok(transfer::Tree { directory, lists })
+        };
         admitted.await.map_err(|refusal: Refusal| refusal.to_string())
     }
 
@@ -992,7 +1023,9 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
                     prepared.await.map_err(task)?.map_err(CopyError::Prepare)?
                 };
                 report(context, fetch, generation, copying(received().await)).await?;
-                fetch_files(context, fetch, destination, &from).await.map(|()| Proof::default())
+                let wanted = wanted_parts(fetch.parallelism, context.config.transfer.parallelism);
+                let parts = parts_of(&holder_capabilities, wanted);
+                fetch_files(context, fetch, destination, &from, parts).await.map(|()| Proof::default())
             }
         }
     };
@@ -1045,7 +1078,10 @@ async fn fetch_files(
     fetch: &Fetch,
     destination: PathBuf,
     from: &transfer::Source,
+    parts: Option<u32>,
 ) -> Result<(), CopyError> {
+    // One part is the copy of before; so is a node with the data that plans no parts.
+    let parts = parts.unwrap_or(1);
     let request = transfer::Pull {
         rsync: context.rsync.clone(),
         rsh: context.rsh.clone(),
@@ -1058,11 +1094,15 @@ async fn fetch_files(
     let fetched = match fetch.work {
         Work::Sync { checksum } => {
             let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum };
-            transfer::finish(&request, from, &purpose).await.map(|_| ())
+            transfer::finish_in_parts(&request, from, &purpose, parts).await.map(|_| ())
         }
         Work::Copy => {
             let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum: false };
-            transfer::warm(&request, from, &purpose, WARM_PASSES).await
+            // A tree in use is copied in parts only when what follows compares contents. The
+            // last pass of a migration does: the controller asks every one for `Checksum`. No
+            // other client makes a `Copy` today; one that did would get one part.
+            let parts = if fetch.migration { parts } else { 1 };
+            transfer::warm_in_parts(&request, from, &purpose, WARM_PASSES, parts).await
         }
     };
     fetched.map_err(|e| CopyError::Pull { node: fetch.source.clone(), source: e })

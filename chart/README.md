@@ -173,7 +173,7 @@ Each item of `storageClasses` creates one StorageClass. The chart declares `loca
 |---|---|---|
 | `transfer.port` | `9754` | Port on which the agents send volumes to each other. The agent pods must reach each other on it. |
 | `transfer.concurrency` | `1` | Volumes that one node receives at the same time. The rest wait. |
-| `transfer.parallelism` | `1` | Parts of one volume of a thin pool that are copied at the same time, `1` to `64`. A volume of a directory pool is always copied as one stream. A `LocalVolumeMigration` may name its own number with `spec.parallelism`. |
+| `transfer.parallelism` | `1` | Parts of one volume that are copied at the same time, `1` to `64`: ranges of a thin volume, or shares of the files of a directory volume, each with an rsync of its own. A `LocalVolumeMigration` may name its own number with `spec.parallelism`. |
 | `transfer.bandwidthLimitKiB` | `0` (no limit) | KiB per second that one copy may use, counted before compression. |
 | `transfer.compression` | `zstd` | Compression of the data between the nodes: `zstd` or `none`. |
 | `transfer.compressionLevel` | `1` | zstd level. Up to `19` compresses more and runs slower. `-1` to `-7` run faster and compress less. |

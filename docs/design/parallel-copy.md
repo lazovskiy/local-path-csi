@@ -125,6 +125,8 @@ The receiver waits for the answer to a plan as long as it waits for a snapshot t
 (`PREPARATION`, 180 s). When none came, a pass over blocks fails as it does today when no
 snapshot came in that time, and is made again. For a tree the receiver closes the connection,
 which stops the walk on the node with the data, and copies the tree as today, without parts.
+It does the same when a plan of a tree is refused or cannot be asked for: what a pass over the
+whole tree is refused for, that pass tells.
 
 The connection of a plan is silent for as long as the copy takes. It is watched over like every
 connection of a copy: TCP keepalive finds a node that is gone in about a minute and a half.
@@ -134,8 +136,9 @@ connection of a copy: TCP keepalive finds a node that is gone in about a minute 
 - A pass over blocks is planned with `Gate::admit_blocks` of today: it returns the snapshot,
   what the copy lacks of it, and what is to be done when the pass is over. `transfer::serve`
   makes the queue of it. `transfer::Gate` gets one call, `admit_part`, which checks a `part`
-  against the node and the operation. A plan of a tree will need a call of its own, for the
-  lists. The calls of today stay for the requests of today.
+  against the node and the operation. A plan of a tree has a call of its own, `admit_tree`: it
+  returns the directory of the volume and the directory for the lists. The calls of today stay
+  for the requests of today.
 - `transfer::serve` keeps the passes that are planned, by name, for as long as the connection
   of each is open, and hands the parts their share.
 - `blocks::Volumes` does not change: the snapshot of a plan is the `snapshot` of today, the
@@ -233,17 +236,22 @@ descriptor.
 ### The lists
 
 The agent of the node with the data walks the tree of the volume once per `plan`, following no
-symbolic link, and writes one list per part, names ended by a zero byte, into a directory of
+symbolic link - every directory is opened by its name in the open directory above it, so a
+link put where a directory was is not followed either - and writes one list per part, names ended by a zero byte, into a directory of
 the pool next to its volumes: outside the volume, so not counted against it. What is on the
 list of which part:
 
-- regular files are dealt out by size, each to the part that has the least so far;
+- regular files are dealt out by size, each to the part that has the least so far. A file
+  counts for its size and 4 KiB more: a part with a million empty files has work to do;
 - a file with more than one link goes where the first of its links went: rsync keeps links only
   among the files of one run, and two parts would make two files of one;
 - everything else - directories, symbolic links, devices, sockets - is on the first list. The
   directories a file is in are made by the part that brings the file.
 
-The lists are removed when the pass ends, and what a dead agent left is removed at its start.
+The lists of a pass are `<pool>/lists/<pass>/<part>`, parts counted from 1. They are removed
+when the pass ends and its last part has ended, and what a dead agent left is removed at its
+start. A tree with fewer files than parts were asked for is given out in as many parts as it
+has files for.
 
 ### Who says what is given out
 
@@ -252,7 +260,12 @@ read the list, and rsync asks the far side for `--files-from <number> --from0`. 
 the data takes the number from that command, checks that the pass has such a part, and runs its
 sender with the path of its own list instead. It takes no name of a file from the receiver, and
 no path of a list. The command of a part is checked like the command of today
-(`transfer::sender_command`), with these options and `R` in place of `r` among the short ones.
+(`transfer::sender_command`), with these options and `R` in place of `r` among the short ones:
+it is `transfer::part_command`. A whole tree is never given out to a command with a list, and
+a part never to a command without one. An `e` with no capabilities after it is refused in both:
+rsync would take the dot before the directory for its value, and a sender that goes by a list
+would then read the names from where it was started. The sender of a part is started in the
+directory of the volume besides.
 
 ### A link put in after the walk
 
@@ -278,7 +291,7 @@ That is allowed, for what comes of it:
   is copied at rest.
 
 So what is copied in parts while pods write must end with a pass that compares contents. The
-agent gives no plan of a tree in use to a `Copy` that is not of a migration.
+agent that receives asks for no plan of a tree in use for a `Copy` that is not of a migration.
 
 A part of a tree in use that ends with 23 or 24 has not failed: files come and go under it.
 The pass over the whole tree that follows has to end as it does today.
@@ -382,6 +395,9 @@ asked for and runs it in place with the list replaced.
    leads: with the link brought first, the part with `a/secret` made a directory of it; with
    `a/secret` brought first, the part with the link ended with 23, "could not make way for new
    symlink". See [A link put in after the walk](#a-link-put-in-after-the-walk).
+9. **The time of what is no regular file is brought to the second.** Of a directory or a pipe
+   whose time of change is right to the second, rsync leaves the fraction of the second as it
+   is, with a list and without. The tests compare such times to the second.
 
 ### One device, several threads
 
@@ -432,7 +448,11 @@ without a pause.
 
 A volume of a thin pool is copied in parts: `plan` and `part`, the queue, `SPAN`, the
 capability `parts`, `transfer.parallelism`, and `parallelism` of a migration, which its
-operations carry to the agents. Not implemented: the parts of a tree of files; a plan
-asks for blocks, and an agent refuses one that does not. The copies of today are described in
+operations carry to the agents.
+
+A volume of a directory pool is copied in parts: the walk and the lists (`src/tree.rs`), the
+plan of a tree, the sender of a part, and the sequences of
+[What is copied in parts](#what-is-copied-in-parts). Not tried: a copy in parts at the limit of
+its quota. The copies are described in
 [Volume migration and agent operations](migration.md) and in
 [The thin-LVM backend](thin-lvm.md).

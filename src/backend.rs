@@ -182,6 +182,13 @@ pub trait Backend: Send + Sync {
     /// What a pod is given of the volume, when the volume is there.
     fn source(&self, volume: &str) -> io::Result<Option<PathBuf>>;
 
+    /// Where the lists of names are kept that the volumes of the pool are given out in parts by,
+    /// when its volumes are trees of files: a directory of the pool outside every volume. See
+    /// [`crate::tree`].
+    fn lists(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Where the volume is mounted for pods: a volume mounted somewhere is in use.
     fn mounted_at(&self, mountinfo: &str, volume: &str) -> Vec<PathBuf>;
 
