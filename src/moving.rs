@@ -309,6 +309,14 @@ impl transfer::Gate for Holder {
         // A refusal crosses the wire as a text.
         admitted.await.map_err(|refusal: Refusal| refusal.to_string())
     }
+
+    async fn admit_part(&self, node: &str, certificate: &[u8], volume: &str, operation: &str) -> Result<(), String> {
+        let admitted = async {
+            self.known(node, certificate, volume).await?;
+            self.allowed(node, volume, operation).await.map(|_| ())
+        };
+        admitted.await.map_err(|refusal: Refusal| refusal.to_string())
+    }
 }
 
 impl Holder {
@@ -944,6 +952,7 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
     }
 
     let holder = context.nodes.get_opt(source).await?.and_then(|n| n.status).unwrap_or_default();
+    let holder_capabilities = holder.capabilities;
     let (Some(address), Some(certificate)) = (holder.transfer_address, holder.transfer_certificate) else {
         return Err(CopyError::NoAddress(source.to_string()));
     };
@@ -968,7 +977,8 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         match pool.blocks() {
             Some(_) => {
                 report(context, fetch, generation, copying(received().await)).await?;
-                fetch_blocks(context, fetch, pool, &from, filesystem_of(&volume.spec)).await
+                let parts = parts_of(&holder_capabilities, context.config.transfer.parallelism);
+                fetch_blocks(context, fetch, pool, &from, filesystem_of(&volume.spec), parts).await
             }
             None => {
                 let mode = volume.spec.mode().ok_or_else(|| CopyError::DirMode(volume.spec.dir_mode.clone()))?;
@@ -1070,6 +1080,7 @@ async fn fetch_blocks(
     pool: &Arc<dyn backend::Backend>,
     from: &transfer::Source,
     filesystem: Option<String>,
+    parts: Option<u32>,
 ) -> Result<Proof, CopyError> {
     let try_mount = || async {
         let Some(filesystem) = filesystem.clone() else { return Ok(()) };
@@ -1086,14 +1097,14 @@ async fn fetch_blocks(
     let mut proof = Proof::default();
     for number in 1..=passes {
         try_mount().await?;
-        let (token, received) = block_pass(context, fetch, pool, from).await?;
+        let (token, received) = block_pass(context, fetch, pool, from, parts).await?;
         let (written, discarded) = (received.written_bytes, received.discarded_bytes);
         tracing::info!(volume = %fetch.name, pass = number, %token, written, discarded, "pass over the blocks of the volume");
         proof.token = Some(token);
     }
     try_mount().await?;
     if fetch.work == Work::Copy {
-        let compared = compare_blocks(context, fetch, pool, from).await?;
+        let compared = compare_blocks(context, fetch, pool, from, parts).await?;
         tracing::info!(volume = %fetch.name, compared, "the copy holds what the snapshot of the volume holds");
         proof.verified_at = Some(api::time(crate::unix_now()));
     }
@@ -1144,13 +1155,82 @@ fn writer(
     }
 }
 
-/// One pass: brings the copy from the snapshot it equals, or from nothing, to a new snapshot
-/// of the volume. Returns the uuid of that snapshot.
+/// In how many parts a node whose agent says `capabilities` is asked for a pass, when `wanted`
+/// are wanted: a node that does not say it plans is asked as before, for one stream.
+fn parts_of(capabilities: &[String], wanted: u32) -> Option<u32> {
+    capabilities.iter().any(|capability| capability == api::CAPABILITY_PARTS).then_some(wanted)
+}
+
+/// What a pass that the node with the data has started comes as.
+enum Coming {
+    /// One stream with everything.
+    Whole(transfer::Stream),
+    /// A plan, to be taken in parts.
+    Parts(transfer::Pass),
+}
+
+impl Coming {
+    /// Asks the node with the data for a pass: for a plan in `parts` parts when it makes
+    /// plans, for one stream when it does not.
+    async fn ask(
+        request: &transfer::Blocks,
+        parts: Option<u32>,
+        from: &transfer::Source,
+    ) -> Result<Self, transfer::PullError> {
+        match parts {
+            Some(parts) => transfer::plan_blocks(request, parts, from).await.map(Coming::Parts),
+            None => transfer::ask_blocks(request, from).await.map(Coming::Whole),
+        }
+    }
+
+    fn described(&self) -> &blocks::Described {
+        match self {
+            Coming::Whole(stream) => &stream.described,
+            Coming::Parts(pass) => &pass.described,
+        }
+    }
+}
+
+/// Takes every part of `pass` at the same time, each with what `work` makes for it, and puts
+/// together what they did. The first part that fails ends the others. Parts that all ended
+/// well have still not brought the pass unless their chunks cover the volume, `size_bytes`.
+async fn take_parts<W>(
+    pass: &transfer::Pass,
+    size_bytes: u64,
+    work: impl Fn() -> W,
+) -> Result<blocks::Received, transfer::PullError>
+where
+    W: FnOnce(&mut dyn std::io::Read) -> std::io::Result<(blocks::Received, Vec<blocks::Range>)> + Send + 'static,
+{
+    let parts = (0..pass.parts).map(|_| {
+        let work = work();
+        async move { pass.part().await?.read(work).await }
+    });
+    let taken = futures_util::future::try_join_all(parts).await?;
+    let mut received = blocks::Received::default();
+    let mut spans = Vec::new();
+    for (part, chunks) in taken {
+        received.written_bytes += part.written_bytes;
+        received.discarded_bytes += part.discarded_bytes;
+        received.compared_bytes += part.compared_bytes;
+        spans.extend(chunks);
+    }
+    if !blocks::covers(&spans, size_bytes) {
+        let short = std::io::Error::other("the parts of the pass did not bring the whole of the volume");
+        return Err(transfer::PullError::Blocks(short));
+    }
+    Ok(received)
+}
+
+/// Brings the copy of the volume up to a new snapshot of it, and returns the snapshot. The
+/// copy equals no snapshot while the stream is applied: a pass that fails leaves a copy the
+/// next one starts from nothing with.
 async fn block_pass(
     context: &Context,
     fetch: &Fetch,
     pool: &Arc<dyn backend::Backend>,
     from: &transfer::Source,
+    parts: Option<u32>,
 ) -> Result<(String, blocks::Received), CopyError> {
     let name = fetch.name.clone();
     let pulled = |e| CopyError::Pull { node: fetch.source.clone(), source: e };
@@ -1159,9 +1239,9 @@ async fn block_pass(
         move |volumes| volumes.base(&name)
     })
     .await?;
-    let stream =
-        transfer::ask_blocks(&blocks_request(context, fetch, have.clone(), false), from).await.map_err(pulled)?;
-    let described = stream.described.clone();
+    let coming =
+        Coming::ask(&blocks_request(context, fetch, have.clone(), false), parts, from).await.map_err(pulled)?;
+    let described = coming.described().clone();
     // The other node sends what a copy that equals `base` lacks. It does not have the snapshot
     // this copy equals when it names none: then it sends everything, into an empty copy.
     if described.base.is_some() && described.base != have {
@@ -1184,7 +1264,22 @@ async fn block_pass(
     .await?;
     // Opened here, before a thread of the pass is started: see `writer`.
     let device = crate::blocking(move || blocks::open(&device, true)).await.map_err(CopyError::Copy)?;
-    let received = stream.read(writer(device, size_bytes)).await.map_err(pulled)?;
+    let received = match coming {
+        Coming::Whole(stream) => stream.read(writer(device, size_bytes)).await.map_err(pulled)?,
+        Coming::Parts(planned) => {
+            tracing::info!(volume = %name, parts = planned.parts, "the pass over the blocks of the volume comes in parts");
+            // Every thread of every part has this one descriptor.
+            let device = Arc::new(device);
+            let part = || {
+                let device = device.clone();
+                move |stream: &mut dyn std::io::Read| {
+                    let mut stream = stream;
+                    blocks::receive_part(&mut stream, &device, size_bytes, None)
+                }
+            };
+            take_parts(&planned, size_bytes, part).await.map_err(pulled)?
+        }
+    };
     let token = described.token.clone();
     of_copy(pool, move |volumes| volumes.confirm(&name, &token, &pass)).await?;
     Ok((described.token, received))
@@ -1197,6 +1292,7 @@ async fn compare_blocks(
     fetch: &Fetch,
     pool: &Arc<dyn backend::Backend>,
     from: &transfer::Source,
+    parts: Option<u32>,
 ) -> Result<u64, CopyError> {
     let name = fetch.name.clone();
     let pulled = |e| CopyError::Pull { node: fetch.source.clone(), source: e };
@@ -1210,14 +1306,18 @@ async fn compare_blocks(
         move |volumes| volumes.copy(&name)
     })
     .await?;
-    let stream = transfer::ask_blocks(&blocks_request(context, fetch, have, true), from).await.map_err(pulled)?;
-    let compared = stream
-        .read(move |stream| {
-            let device = blocks::open(&copy.device, false)?;
-            let mut stream = stream;
-            blocks::receive(&mut stream, &device, copy.size_bytes, Some(&copy.mapped))
-        })
-        .await;
+    let coming = Coming::ask(&blocks_request(context, fetch, have, true), parts, from).await.map_err(pulled)?;
+    let compared = match coming {
+        Coming::Whole(stream) => {
+            let comparing = stream.read(move |stream| {
+                let device = blocks::open(&copy.device, false)?;
+                let mut stream = stream;
+                blocks::receive(&mut stream, &device, copy.size_bytes, Some(&copy.mapped))
+            });
+            comparing.await
+        }
+        Coming::Parts(planned) => compare_parts(&planned, copy).await,
+    };
     match compared {
         Ok(received) => Ok(received.compared_bytes),
         Err(transfer::PullError::Blocks(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -1229,6 +1329,31 @@ async fn compare_blocks(
         }
         Err(error) => Err(pulled(error)),
     }
+}
+
+/// Compares `copy` with the snapshot of `planned`, in parts. The parts compare the volume, from
+/// its first byte to its last; what the copy is larger by must hold nothing, and is looked at
+/// here.
+async fn compare_parts(planned: &transfer::Pass, copy: blocks::Copy) -> Result<blocks::Received, transfer::PullError> {
+    let size_bytes = planned.described.size_bytes;
+    let blocks::Copy { device, size_bytes: copy_bytes, mapped } = copy;
+    let device = crate::blocking(move || blocks::open(&device, false)).await.map_err(transfer::PullError::Blocks)?;
+    let (device, mapped) = (Arc::new(device), Arc::new(mapped));
+    let part = || {
+        let (device, mapped) = (device.clone(), mapped.clone());
+        move |stream: &mut dyn std::io::Read| {
+            let mut stream = stream;
+            // A copy that is smaller than its volume is refused at the chunk it lacks.
+            blocks::receive_part(&mut stream, &device, size_bytes.min(copy_bytes), Some(&mapped))
+        }
+    };
+    let received = take_parts(planned, size_bytes, part).await?;
+    if copy_bytes > size_bytes {
+        let past = blocks::Range { offset: size_bytes, length: copy_bytes - size_bytes };
+        let nothing = crate::blocking(move || blocks::holds_nothing(&device, &mapped, past)).await;
+        nothing.map_err(transfer::PullError::Blocks)?;
+    }
+    Ok(received)
 }
 
 #[cfg(test)]
@@ -1450,5 +1575,88 @@ mod tests {
             Some(Work::Sync { checksum: true }),
             "what is not known is checked"
         );
+    }
+
+    #[test]
+    fn node_is_asked_for_a_plan_only_when_its_agent_says_it_plans() {
+        let says = |capabilities: &[&str]| capabilities.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert_eq!(parts_of(&says(&["operations", "parts"]), 4), Some(4));
+        // One part is a plan as well: the same path, whatever the number.
+        assert_eq!(parts_of(&says(&["parts"]), 1), Some(1));
+        assert_eq!(parts_of(&says(&["operations"]), 4), None);
+        assert_eq!(parts_of(&[], 4), None);
+    }
+
+    /// What a part of a pass does with its stream.
+    type Part =
+        Box<dyn FnOnce(&mut dyn std::io::Read) -> std::io::Result<(blocks::Received, Vec<blocks::Range>)> + Send>;
+
+    /// Makes what a part does with its stream into `device`, a volume of `size_bytes`.
+    fn part_into(device: &Arc<std::fs::File>, size_bytes: u64) -> impl Fn() -> Part {
+        let device = device.clone();
+        move || {
+            let device = device.clone();
+            Box::new(move |stream: &mut dyn std::io::Read| {
+                let mut stream = stream;
+                blocks::receive_part(&mut stream, &device, size_bytes, None)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parts_that_all_end_well_make_a_pass_only_when_they_cover_the_volume() {
+        use transfer::served;
+        let size = 8 << 20;
+        let volume = served::file("covered", size);
+        let copy = volume.with_file_name("copy");
+        // Larger than the volume, as a copy in a pool of larger blocks is.
+        std::fs::write(&copy, vec![0u8; size as usize + 4096]).unwrap();
+        let (source, _) = served::serve_file(&volume, size).await;
+        let device = Arc::new(blocks::open(&copy, true).unwrap());
+
+        let pass = transfer::plan_blocks(&served::asking(false), 4, &source).await.unwrap();
+        let received = take_parts(&pass, size, part_into(&device, size)).await.unwrap();
+        assert_eq!(received.written_bytes, size);
+        assert!(std::fs::read(&copy).unwrap()[..size as usize] == std::fs::read(&volume).unwrap());
+        drop(pass);
+
+        // The same parts, of a volume that is said to be larger than what they brought.
+        let pass = transfer::plan_blocks(&served::asking(false), 4, &source).await.unwrap();
+        let short = take_parts(&pass, size + 4096, part_into(&device, size)).await.unwrap_err();
+        let transfer::PullError::Blocks(short) = short else { panic!("{short}") };
+        assert!(short.to_string().contains("did not bring the whole of the volume"), "{short}");
+        // Not the kind that says the copy differs: nothing is known of what did not come.
+        assert_ne!(short.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(volume.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn comparison_in_parts_looks_at_what_a_copy_has_past_its_volume() {
+        use transfer::served;
+        let size: u64 = 8 << 20;
+        let volume = served::file("past", size);
+        let copy_path = volume.with_file_name("copy");
+        let (source, _) = served::serve_file(&volume, size).await;
+        let compare = |tail: u8| {
+            let (source, copy_path, volume) = (source.clone(), copy_path.clone(), volume.clone());
+            async move {
+                let mut bytes = std::fs::read(&volume).unwrap();
+                bytes.extend(vec![tail; 4096]);
+                std::fs::write(&copy_path, bytes).unwrap();
+                // Everything of a copy that is a file counts as mapped.
+                let copy = blocks::Copy {
+                    device: copy_path,
+                    size_bytes: size + 4096,
+                    mapped: vec![blocks::Range { offset: 0, length: size + 4096 }],
+                };
+                let pass = transfer::plan_blocks(&served::asking(true), 2, &source).await.unwrap();
+                compare_parts(&pass, copy).await
+            }
+        };
+        assert_eq!(compare(0).await.unwrap().compared_bytes, size);
+        let transfer::PullError::Blocks(holds) = compare(7).await.unwrap_err() else { panic!("not of the blocks") };
+        assert_eq!(holds.kind(), std::io::ErrorKind::InvalidData);
+        assert!(holds.to_string().contains(&format!("holds data at byte {size}")), "{holds}");
+        std::fs::remove_dir_all(volume.parent().unwrap()).unwrap();
     }
 }

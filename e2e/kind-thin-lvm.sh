@@ -827,6 +827,63 @@ kubectl delete pod sick --wait >/dev/null
 kubectl delete pvc sick --wait >/dev/null
 check "the volume is removed with its claim" eventually 120 lacks "$A" "vol\.$SICK_PV"
 
+echo "== copies in parts"
+# Four parts of a volume at a time. The driver learns of it with an upgrade, so the checks
+# above ran with one part, which is what a cluster has unless it is told otherwise.
+helm upgrade local-path-csi chart --namespace local-path-csi -f "$WORK/values.yaml" -f "$WORK/room.yaml" --set transfer.parallelism=4 >/dev/null || true
+kubectl -n local-path-csi rollout status daemonset/local-path-csi-agent --timeout=240s >/dev/null || true
+kubectl -n local-path-csi rollout status deployment/local-path-csi-controller --timeout=240s >/dev/null || true
+says_parts() { jp '{.status.capabilities}' localpathnode "$1" | grep -q '"parts"'; }
+both_say_parts() { says_parts "$A" && says_parts "$B"; }
+check "the agents of both nodes say that they copy in parts" eventually 60 both_say_parts
+# agent_said <node> <pattern>: a line of the log of the agent of the node matches.
+agent_said() { kubectl -n local-path-csi logs "$(agent_of "$1")" -c local-path-csi | grep -Eq -- "$2"; }
+claim mover thin-xfs 400Mi
+kubectl cordon "$B" >/dev/null
+mover 1
+check "a pod of a Deployment writes to a volume of the thin pool of node A" eventually 180 mover_ready_on "$A"
+kubectl uncordon "$B" >/dev/null
+WIDE_PV="$(jp '{.spec.volumeName}' pvc mover)"
+check "it has written what the copy is to bring" eventually 60 mover_sh 'test "$(stat -c %s /data/blob)" = 104857600'
+# With the blob of the Deployment, more than three chunks of 64 MiB.
+check "and more, enough for four parts" mover_sh 'dd if=/dev/urandom of=/data/more bs=1M count=120 2>/dev/null && sync'
+WIDE="$(mover_sh 'cat /data/blob /data/more | md5sum')" || true
+migrate wide "$B"
+check "a migration of the volume succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' wide
+check "node A planned its passes" agent_said "$A" "a pass over the blocks of the volume is planned .*volume=$WIDE_PV .*parts=4"
+check "node B took them in four parts" agent_said "$B" "comes in parts .*volume=$WIDE_PV .*parts=4"
+check "the volume is on node B" is = "$B/$B/Ready" lv '{.spec.node}/{.status.node}/{.status.phase}' "$WIDE_PV"
+check "and so is the pod" eventually 180 mover_ready_on "$B"
+check "it finds what the pod on node A wrote first" is = first mover_sh 'head -1 /data/log'
+check "and what it wrote before the copy, whole" is = "$WIDE" mover_sh 'cat /data/blob /data/more | md5sum'
+check "every line of the log is whole: nothing was cut in the middle" mover_sh 'test "$(grep -cv "^first$" /data/log)" = "$(grep -c "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$" /data/log)"'
+check "node B keeps nothing half-done" clean "$WIDE_PV" "$B"
+check "node A keeps no snapshot of the volume" eventually 90 clean "$WIDE_PV" "$A"
+kubectl delete localvolumemigration wide --wait >/dev/null
+kubectl delete deployment mover --wait >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc mover --wait >/dev/null
+
+claim wide-roam thin-floating 400Mi
+pod_on wide-roam wide-roam "$A"
+check "a pod with a Floating volume of a thin pool starts" running wide-roam
+WIDE_ROAM_PV="$(jp '{.spec.volumeName}' pvc wide-roam)"
+# With modes the kubelet leaves alone, as the volume that follows its pod above.
+pod_sh wide-roam 'umask 002 && cd /data && dd if=/dev/urandom of=blob bs=1M count=150 2>/dev/null && echo payload > file && sync' || true
+BEFORE="$(fingerprint wide-roam)" || true
+WIDE_ROAM="$(pod_sh wide-roam 'md5sum < /data/blob')" || true
+kubectl delete pod wide-roam --wait >/dev/null
+pod_on wide-roam wide-roam "$B"
+check "a pod that can run on the other node only starts there" running wide-roam
+check "the volume has followed it" is = "$B/$B/1/Ready" lv '{.spec.node}/{.status.node}/{.status.moves}/{.status.phase}' "$WIDE_ROAM_PV"
+check "in parts, as many as it has chunks for" agent_said "$B" "comes in parts .*volume=$WIDE_ROAM_PV .*parts=[34]"
+check "what the pod wrote arrived whole" is = "$WIDE_ROAM" pod_sh wide-roam 'md5sum < /data/blob'
+check "every file arrived as it was: contents, owners, modes, times" is = "$BEFORE" fingerprint wide-roam
+check "the node that received it keeps nothing half-done" clean "$WIDE_ROAM_PV" "$B"
+check "the node it left keeps no snapshot of it" eventually 90 clean "$WIDE_ROAM_PV" "$A"
+kubectl delete pod wide-roam --wait >/dev/null
+kubectl delete pvc wide-roam --wait >/dev/null
+
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
   kubectl get localpathnodes,localpathvolumes,localvolumemigrations,localcsiagentoperations,pv,pvc,pods -A -o wide 2>&1 | tail -60

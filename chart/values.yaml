@@ -86,6 +86,10 @@ transfer:
   port: 9754
   # Volumes one node receives at a time; the rest wait for their turn.
   concurrency: 1
+  # Parts of one volume that are copied at a time, each over a connection of its own, 1 to 64.
+  # A volume of a thin pool is copied so; a volume of a directory pool is always one stream.
+  # More parts use more cores of both nodes and are of use on a link faster than 1 Gbit/s.
+  parallelism: 1
   # KiB per second one copy may take, counted before compression; 0 is no limit.
   bandwidthLimitKiB: 0
   # How the node that holds the data compresses it on its way: zstd or none.

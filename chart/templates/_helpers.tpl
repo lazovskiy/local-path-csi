@@ -60,7 +60,7 @@ capabilities:
 {{- if hasKey . "overcommit" }}{{ $_ := set $pool "overcommit" (.overcommit | float64) }}{{ end }}
 {{- $pools = append $pools $pool }}
 {{- end }}
-{{- $transfer := dict "port" (.Values.transfer.port | int64) "concurrency" (.Values.transfer.concurrency | int64) "bandwidthLimitKiB" (.Values.transfer.bandwidthLimitKiB | int64) "keepSource" (.Values.transfer.keepSource | toString) "compression" (.Values.transfer.compression | toString) "compressionLevel" (.Values.transfer.compressionLevel | int64) }}
+{{- $transfer := dict "port" (.Values.transfer.port | int64) "concurrency" (.Values.transfer.concurrency | int64) "parallelism" (.Values.transfer.parallelism | int64) "bandwidthLimitKiB" (.Values.transfer.bandwidthLimitKiB | int64) "keepSource" (.Values.transfer.keepSource | toString) "compression" (.Values.transfer.compression | toString) "compressionLevel" (.Values.transfer.compressionLevel | int64) }}
 {{- dict "pools" $pools "projectIdBase" (.Values.projectIdBase | int64) "transfer" $transfer | toJson }}
 {{- end }}
 

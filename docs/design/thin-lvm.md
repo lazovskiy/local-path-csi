@@ -380,6 +380,11 @@ further: the node that sends is not kept waiting for a check. At most one check 
 the one that is being made; a stream further ahead waits. A pass has ended when its `END` came
 and every check was made.
 
+Between two agents that both copy in parts, a pass and a comparison travel over several
+connections, each with the records above inside chunks that start with a `SPAN`: see
+[Copying a volume in parts](parallel-copy.md#blocks). The stream above is what an agent gets
+from one that does not say `parts` among its capabilities, and gives to one that asks for it.
+
 Both sides open their device with `O_DIRECT`. A thin pool lets go only the whole chunks of a
 discard, and two pools need not have chunks of one size: hence the zeros. The stream is
 compressed and paced as a copy of files is (`transfer.compression`,

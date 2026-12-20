@@ -181,7 +181,8 @@ exists; the operations of a deleted volume go with it.
 
 ### LocalPathNode
 
-`status.capabilities` lists what the agent of the node can do: `operations`, `fence`. The
+`status.capabilities` lists what the agent of the node can do: `operations`, `fence`, and
+`parts` of [Copying a volume in parts](parallel-copy.md#agents-of-two-versions). The
 controller starts no operation on a node that has not declared `operations`, and no migration
 until both nodes have. Agents and the controller are upgraded together: a move waits until the
 agents on both of its nodes run the new version.

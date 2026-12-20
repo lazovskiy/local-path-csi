@@ -1295,3 +1295,206 @@ fn copy_is_not_made_anew_while_the_pass_before_has_its_device_open() {
     target.discard_incoming(volume).unwrap();
     remove_pool("pool-held");
 }
+
+/// One pass of `volume` from `source` to `target` in `parts` parts that run at the same time,
+/// the way two agents that copy in parts make it. Returns what the node with the volume said
+/// of the pass, what the parts did to the copy, and how many chunks they brought.
+fn pass_in_parts(
+    source: &ThinLvm,
+    target: &ThinLvm,
+    volume: &str,
+    at_rest: bool,
+    parts: usize,
+) -> std::io::Result<(blocks::Described, blocks::Received, usize)> {
+    let have = target.base(volume)?;
+    let pass = source.snapshot(volume, have.as_deref(), at_rest)?;
+    let described = pass.described.clone();
+    let device = target.open(volume, described.size_bytes, described.base.is_none(), PASS)?;
+    let copy = blocks::open(&device, true)?;
+    let snapshot = blocks::open(&pass.device, false)?;
+    let queue = blocks::Queue::new(&pass.changes, described.size_bytes, false);
+    // Each part is a pipe between a thread that reads the snapshot and one that writes the copy.
+    let taken: Vec<std::io::Result<(blocks::Received, Vec<blocks::Range>)>> = std::thread::scope(|threads| {
+        let (queue, snapshot, copy, size) = (&queue, &snapshot, &copy, described.size_bytes);
+        let receiving: Vec<_> = (0..parts)
+            .map(|_| {
+                let (from, mut to) = std::io::pipe().unwrap();
+                threads.spawn(move || blocks::send_part(snapshot, queue, false, 0, &mut to).map(drop));
+                threads.spawn(move || blocks::receive_part(&mut std::io::BufReader::new(from), copy, size, None))
+            })
+            .collect();
+        receiving.into_iter().map(|part| part.join().unwrap()).collect()
+    });
+    drop(snapshot);
+    source.rest(volume);
+    let mut received = blocks::Received::default();
+    let mut chunks = Vec::new();
+    for part in taken {
+        let (part, brought) = part?;
+        received.written_bytes += part.written_bytes;
+        received.discarded_bytes += part.discarded_bytes;
+        chunks.extend(brought);
+    }
+    assert!(blocks::covers(&chunks, described.size_bytes), "the pass is not whole: {chunks:?}");
+    target.confirm(volume, &described.token, PASS)?;
+    Ok((described, received, chunks.len()))
+}
+
+/// Compares the whole of the copy of `volume` on `target` with the snapshot it equals on
+/// `source`, in `parts` parts that run at the same time.
+fn compare_in_parts(source: &ThinLvm, target: &ThinLvm, volume: &str, parts: usize) -> std::io::Result<u64> {
+    let token = target.base(volume)?.expect("the copy equals a snapshot");
+    let kept = source.kept(volume, &token)?;
+    let size = kept.described.size_bytes;
+    let copy = target.copy(volume)?;
+    let device = blocks::open(&copy.device, false)?;
+    let snapshot = blocks::open(&kept.device, false)?;
+    let queue = blocks::Queue::new(&kept.changes, size, true);
+    let taken: Vec<std::io::Result<(blocks::Received, Vec<blocks::Range>)>> = std::thread::scope(|threads| {
+        let (queue, snapshot, device, mapped) = (&queue, &snapshot, &device, copy.mapped.as_slice());
+        let comparing: Vec<_> = (0..parts)
+            .map(|_| {
+                let (from, mut to) = std::io::pipe().unwrap();
+                threads.spawn(move || blocks::send_part(snapshot, queue, true, 0, &mut to).map(drop));
+                threads
+                    .spawn(move || blocks::receive_part(&mut std::io::BufReader::new(from), device, size, Some(mapped)))
+            })
+            .collect();
+        comparing.into_iter().map(|part| part.join().unwrap()).collect()
+    });
+    drop(snapshot);
+    source.rest(volume);
+    let (mut compared, mut chunks) = (0, Vec::new());
+    for part in taken {
+        let (part, brought) = part?;
+        compared += part.compared_bytes;
+        chunks.extend(brought);
+    }
+    assert!(blocks::covers(&chunks, size), "the comparison is not of the whole volume: {chunks:?}");
+    // What the copy is larger by than the volume holds nothing.
+    blocks::holds_nothing(&device, &copy.mapped, blocks::Range { offset: size, length: copy.size_bytes - size })?;
+    Ok(compared)
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn volume_travels_to_another_thin_pool_in_parts() {
+    use std::os::unix::fs::FileExt;
+    let (source, target) = (backend(), other_pool("pool-parts"));
+    let volume = "pv-parts";
+    let size = 256 * MIB;
+    let made = passport(volume, "ext4", size, &[]);
+    ensure(&source, &made).unwrap();
+    let at = self::target("parts-source");
+    publish(&source, volume, &at, false, &[]).unwrap();
+    // More than two chunks of 64 MiB.
+    let first = noise(1, 150 * MIB as usize);
+    write_file(&at.join("first"), &first);
+
+    // Everything the snapshot has, while a pod has the volume, over three parts.
+    let (whole, brought, chunks) = pass_in_parts(&source, &target, volume, false, 3).unwrap();
+    assert_eq!((whole.base.as_deref(), whole.size_bytes), (None, size));
+    assert!(brought.written_bytes >= 150 * MIB && brought.written_bytes < size, "{brought:?}");
+    assert!(chunks >= 3, "{chunks} chunks");
+    assert_eq!(target.base(volume).unwrap().as_deref(), Some(whole.token.as_str()));
+    let compared = compare_in_parts(&source, &target, volume, 3).unwrap();
+    assert!(compared >= 150 * MIB, "{compared} bytes were compared");
+
+    // A block of the copy changes under it: the first one, which every filesystem has, and
+    // one in the last megabytes the volume has mapped.
+    let copy = target.copy(volume).unwrap();
+    let device = fs::OpenOptions::new().read(true).write(true).open(&copy.device).unwrap();
+    let last = copy.mapped.last().expect("the copy has blocks").end() - 4096;
+    for at in [0, last] {
+        let mut original = vec![0u8; 4096];
+        device.read_exact_at(&mut original, at).unwrap();
+        let changed: Vec<u8> = original.iter().map(|byte| !byte).collect();
+        device.write_all_at(&changed, at).unwrap();
+        device.sync_all().unwrap();
+        let differs = compare_in_parts(&source, &target, volume, 3).unwrap_err();
+        assert_eq!(differs.kind(), ErrorKind::InvalidData, "byte {at}: {differs}");
+        device.write_all_at(&original, at).unwrap();
+        device.sync_all().unwrap();
+    }
+    drop(device);
+    compare_in_parts(&source, &target, volume, 3).unwrap();
+
+    // The pod goes on: the next pass brings what differs, and lets go what the volume let go.
+    let second = noise(2, 4 * MIB as usize);
+    write_file(&at.join("second"), &second);
+    fs::remove_file(at.join("first")).unwrap();
+    assert!(Command::new("fstrim").arg(&at).status().unwrap().success());
+    let (delta, changed, _) = pass_in_parts(&source, &target, volume, false, 3).unwrap();
+    assert_eq!(delta.base.as_deref(), Some(whole.token.as_str()));
+    assert!(changed.written_bytes >= 4 * MIB && changed.written_bytes < brought.written_bytes, "{changed:?}");
+    assert!(changed.discarded_bytes >= 100 * MIB, "the blocks of the removed file: {changed:?}");
+    compare_in_parts(&source, &target, volume, 3).unwrap();
+
+    // The last pass, at rest, with more parts than it has chunks.
+    write_file(&at.join("third"), b"written before the pod was gone");
+    unpublish(&at);
+    let (last, _, chunks) = pass_in_parts(&source, &target, volume, true, 8).unwrap();
+    assert_eq!(last.base.as_deref(), Some(delta.token.as_str()));
+    assert!(chunks < 8, "{chunks} chunks");
+
+    // The copy becomes the volume, with what the volume held.
+    target.seal_incoming(volume, &api::Passport { moves: 1, ..made.clone() }.to_json()).unwrap();
+    source.remove(volume).unwrap();
+    target.accept(volume).unwrap();
+    let at = self::target("parts-target");
+    publish(&target, volume, &at, false, &[]).unwrap();
+    assert!(fs::read(at.join("second")).unwrap() == second);
+    assert_eq!(fs::read(at.join("third")).unwrap(), b"written before the pod was gone");
+    assert!(!at.join("first").exists());
+    unpublish(&at);
+    target.remove(volume).unwrap();
+    remove_pool("pool-parts");
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn pass_in_parts_that_lost_a_part_leaves_a_copy_that_starts_anew() {
+    let (source, target) = (backend(), other_pool("pool-lost"));
+    let volume = "pv-lost";
+    let size = 256 * MIB;
+    ensure(&source, &passport(volume, "ext4", size, &[])).unwrap();
+    let at = self::target("lost-source");
+    publish(&source, volume, &at, false, &[]).unwrap();
+    write_file(&at.join("first"), &noise(1, 100 * MIB as usize));
+    let (whole, _, _) = pass_in_parts(&source, &target, volume, false, 2).unwrap();
+    assert_eq!(target.base(volume).unwrap().as_deref(), Some(whole.token.as_str()));
+
+    // The next pass has two parts. One arrives whole; the connection of the other breaks in
+    // the middle of a chunk.
+    write_file(&at.join("second"), &noise(2, 100 * MIB as usize));
+    let pass = source.snapshot(volume, Some(&whole.token), false).unwrap();
+    let described = pass.described.clone();
+    let snapshot = blocks::open(&pass.device, false).unwrap();
+    let queue = blocks::Queue::new(&pass.changes, described.size_bytes, false);
+    assert!(queue.chunks() >= 2, "{} chunks", queue.chunks());
+    let mut stream = Vec::new();
+    blocks::send_part(&snapshot, &queue, false, 0, &mut stream).unwrap();
+    drop(snapshot);
+    source.rest(volume);
+    let device = target.open(volume, described.size_bytes, described.base.is_none(), "1.1").unwrap();
+    let copy = blocks::open(&device, true).unwrap();
+    let cut = &stream[..stream.len() / 2];
+    let died = blocks::receive_part(&mut &cut[..], &copy, described.size_bytes, None).unwrap_err();
+    assert_eq!(died.kind(), ErrorKind::UnexpectedEof, "{died}");
+    drop(copy);
+
+    // Nobody confirmed the pass: the copy equals no snapshot, whatever of it was written.
+    assert_eq!(target.base(volume).unwrap(), None);
+    assert!(!tags_of_copy(volume).contains("base="), "{}", tags_of_copy(volume));
+    // So the next pass brings everything, and the copy is what the volume holds.
+    let (again, brought, _) = pass_in_parts(&source, &target, volume, false, 2).unwrap();
+    assert_eq!(again.base, None);
+    assert!(brought.written_bytes >= 200 * MIB, "{brought:?}");
+    compare_in_parts(&source, &target, volume, 2).unwrap();
+
+    unpublish(&at);
+    target.discard_incoming(volume).unwrap();
+    source.forget(volume).unwrap();
+    source.remove(volume).unwrap();
+    remove_pool("pool-lost");
+}

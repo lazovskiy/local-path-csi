@@ -120,18 +120,20 @@ a whole stream. A receiver asks for a plan only of a node that
 since it said so.
 
 The receiver waits for the answer to a plan as long as it waits for a snapshot today
-(`PREPARATION`, 180 s). When none came it closes the connection, which stops the walk on the
-node with the data, and copies the tree as today, without parts.
+(`PREPARATION`, 180 s). When none came, a pass over blocks fails as it does today when no
+snapshot came in that time, and is made again. For a tree the receiver closes the connection,
+which stops the walk on the node with the data, and copies the tree as today, without parts.
 
 The connection of a plan is silent for as long as the copy takes. It is watched over like every
 connection of a copy: TCP keepalive finds a node that is gone in about a minute and a half.
 
 ### Who does what in the code
 
-- `transfer::Gate` gets two calls next to `admit_blocks`: one that plans a pass and returns
-  what was planned - the queue of a snapshot, or the lists of a tree - with what is to be done
-  when the pass is over, and one that checks a `part` against the node and the operation. The
-  calls of today stay for the requests of today.
+- A pass over blocks is planned with `Gate::admit_blocks` of today: it returns the snapshot,
+  what the copy lacks of it, and what is to be done when the pass is over. `transfer::serve`
+  makes the queue of it. `transfer::Gate` gets one call, `admit_part`, which checks a `part`
+  against the node and the operation. A plan of a tree will need a call of its own, for the
+  lists. The calls of today stay for the requests of today.
 - `transfer::serve` keeps the passes that are planned, by name, for as long as the connection
   of each is open, and hands the parts their share.
 - `blocks::Volumes` does not change: the snapshot of a plan is the `snapshot` of today, the
@@ -160,7 +162,7 @@ When the queue is empty every connection ends.
 
 | Record | What the receiver does |
 |---|---|
-| `SPAN`, the range of a chunk | Starts a chunk. Records up to the next `CHECK` are inside the range. |
+| `SPAN`, the range of a chunk | Starts a chunk. Records up to the next `CHECK` are inside the range, and the range is hashed with them. |
 | `WRITE`, `DISCARD`, `SAME` | As [today](thin-lvm.md#the-stream). |
 | `CHECK`, with a SHA-256 | Ends the chunk: what was written is handed over to be checked. |
 | `END`, with a SHA-256 | The queue was empty. The hash is of nothing: every chunk has ended with its `CHECK`. A stream without `END` was cut short. |
@@ -173,8 +175,8 @@ Every part has a thread that writes and a thread that checks.
   its range, what was written and let go, the hash of the sender - to the checker, and goes on
   with the next chunk.
 - The checker syncs the device, reads back what the chunk wrote, hashes it and compares.
-- At most two chunks wait for the checker. With more, the writer waits: a checker that cannot
-  keep up slows the part down, and memory does not grow.
+- At most one chunk waits for the checker besides the one it is at. With more, the writer
+  waits: a checker that cannot keep up slows the part down, and memory does not grow.
 - A hash that differs fails the part, and with it the pass. A part has ended well when the
   stream ended with `END` and every chunk it brought was checked.
 
@@ -424,6 +426,11 @@ device over a file in memory.
 The read-back on a thread of its own, in the one stream of today, and the device of a copy
 opened before the thread that writes is started. With it a warm pass of a thin volume took
 920-928 Mbit/s of a link that gives iperf 931-935, and the node that receives took the stream
-without a pause. Parts are not implemented. The copies of today are described in
+without a pause.
+
+A volume of a thin pool is copied in parts: `plan` and `part`, the queue, `SPAN`, the
+capability `parts`, and `transfer.parallelism`, which every copy goes by. Not implemented:
+`parallelism` of a migration and of an operation, and the parts of a tree of files; a plan
+asks for blocks, and an agent refuses one that does not. The copies of today are described in
 [Volume migration and agent operations](migration.md) and in
 [The thin-LVM backend](thin-lvm.md).
