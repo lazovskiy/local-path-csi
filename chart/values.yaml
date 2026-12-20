@@ -46,6 +46,12 @@ pools:
   #   volumeGroup: vg-data        # {node} stands for the name of the node: vg-{node}
   #   thinPool: pool              # made by you: lvcreate --type thin-pool --zero y ... vg-data
   #   overcommit: 1.0             # volume sizes may add up to the size of the thin pool times this
+  #   data:                       # percent of the data of the thin pool that is written
+  #     reclaimAt: 90             # from here the trash goes early and no volume in use is copied
+  #     closeAt: 95               # from here the pool takes no more volumes; below 100
+  #   metadata:                   # the same for the metadata of the thin pool
+  #     reclaimAt: 60
+  #     closeAt: 70               # below 75: LVM makes no snapshot in a small pool past that
 
 # Project ids of volumes are allocated from this number up.
 projectIdBase: 1000000

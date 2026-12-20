@@ -101,14 +101,20 @@ pub fn room_owed<'a>(pool: &config::Pool, volumes: impl IntoIterator<Item = &'a 
 
 /// Bytes the trash of a pool has to leave free: `owed`, what its volumes may still write, and
 /// for a pool that says how full it is (see [`backend::Fill`]) what keeps it from being short of
-/// data. With the metadata short the whole trash goes: nothing says what an entry holds of it.
-pub fn room_kept(fill: Option<&backend::Fill>, capacity_bytes: u64, owed: u64) -> u64 {
+/// data by `limits`. With the metadata short the whole trash goes: nothing says what an entry
+/// holds of it.
+pub fn room_kept_by(limits: &config::FillLimits, fill: Option<&backend::Fill>, capacity_bytes: u64, owed: u64) -> u64 {
     let Some(fill) = fill else { return owed };
-    if fill.short() == Some(backend::Lack::Metadata) {
+    if fill.short_by(limits) == Some(backend::Lack::Metadata) {
         return u64::MAX;
     }
-    let reserve = (100.0 - backend::Fill::SHORT_OF_DATA) / 100.0;
+    let reserve = (100.0 - limits.short_of_data) / 100.0;
     owed.max((capacity_bytes as f64 * reserve).ceil() as u64)
+}
+
+/// [`room_kept_by`] the limits of a pool that is told none.
+pub fn room_kept(fill: Option<&backend::Fill>, capacity_bytes: u64, owed: u64) -> u64 {
+    room_kept_by(&config::FillLimits::default(), fill, capacity_bytes, owed)
 }
 
 /// Whether the snapshots of a volume stay in its pool: while a copy is made of them (see
@@ -729,7 +735,7 @@ impl Agent {
                     tracing::warn!(pool = %pool.name, %error, "cannot tell how full the pool is");
                     None
                 });
-                let room = room_kept(fill.as_ref(), status.capacity_bytes, owed);
+                let room = room_kept_by(&backend.fill_limits(), fill.as_ref(), status.capacity_bytes, owed);
                 // What the pool says now, when it says: the volumes were gone over since the
                 // pools were examined.
                 let available = fill.map(|fill| fill.data_available_bytes(status.capacity_bytes));
@@ -1072,7 +1078,8 @@ impl Agent {
             tracing::warn!(%pool, %error, "cannot tell how full the pool is");
             None
         });
-        let full = full.and_then(|fill| fill.full());
+        let limits = backend.fill_limits();
+        let full = full.and_then(|fill| fill.full_by(&limits));
         let operations: Api<api::LocalCSIAgentOperation> = Api::all(self.client.clone());
         for name in snapshotted {
             let in_use = |b: &dyn backend::Backend, name: &str| {
@@ -1497,6 +1504,20 @@ mod tests {
         let trash = [(entry("pv-old", 100), None), (entry("pv-kept", 5000), None)];
         let purged = |room| volumes::purge_candidates(&trash, 1000, GIB, room);
         assert_eq!(purged(room_owed(&plain, &unmeasured)), [entry("pv-old", 100)]);
+    }
+
+    #[test]
+    fn trash_gives_way_where_the_pool_is_told_to_make_room() {
+        let fill = |data_percent, metadata_percent| backend::Fill { data_percent, metadata_percent, metadata_bytes: 0 };
+        let limits = config::FillLimits { short_of_data: 70.0, short_of_metadata: 30.0, ..Default::default() };
+        // Three tenths of the pool are kept free, not one.
+        assert_eq!(room_kept_by(&limits, Some(&fill(50.0, 10.0)), 100 * GIB, 0), 30 * GIB);
+        assert_eq!(room_kept_by(&limits, Some(&fill(50.0, 10.0)), 100 * GIB, 40 * GIB), 40 * GIB);
+        // Short of metadata where it is told to be, and the whole trash goes.
+        assert_eq!(room_kept_by(&limits, Some(&fill(50.0, 30.0)), 100 * GIB, 0), u64::MAX);
+        assert_eq!(room_kept(Some(&fill(50.0, 30.0)), 100 * GIB, 0), 10 * GIB);
+        // A pool that does not say how full it is has no levels.
+        assert_eq!(room_kept_by(&limits, None, 100 * GIB, 3 * GIB), 3 * GIB);
     }
 
     #[test]

@@ -44,9 +44,90 @@ impl Pool {
 /// What stands for the name of the node in the volume group of a thin pool.
 const NODE: &str = "{node}";
 
+/// From what percent written a thin pool gives way: see [`crate::backend::Fill`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillLimits {
+    /// From here on the trash of the pool gives way, and no snapshot is made of a volume in use.
+    pub short_of_data: f64,
+    pub short_of_metadata: f64,
+    /// From here on the pool takes no more volumes, until it is short of nothing, and keeps no
+    /// snapshot of a volume in use.
+    pub full_of_data: f64,
+    pub full_of_metadata: f64,
+}
+
+impl Default for FillLimits {
+    fn default() -> Self {
+        Self::USUAL
+    }
+}
+
+impl FillLimits {
+    /// The limits of a pool that is told none.
+    pub const USUAL: Self =
+        Self { short_of_data: 90.0, short_of_metadata: 60.0, full_of_data: 95.0, full_of_metadata: 70.0 };
+
+    /// LVM itself makes no thin volume and no snapshot in a pool with less than a quarter of
+    /// its metadata left, or less than 4 MiB when that is less: LVM 2.03.31 refused at 75% of
+    /// 4 MiB, and with all the data written. A pool is closed before that: the last pass over
+    /// a volume that leaves the node needs a snapshot.
+    pub const MOST_METADATA: f64 = 75.0;
+    pub const MOST_DATA: f64 = 100.0;
+
+    /// Whether the limits are ones a pool can live by: room is made before the pool is closed,
+    /// and the pool is closed before LVM refuses a snapshot in it.
+    pub fn valid(&self) -> bool {
+        let in_order = |short: f64, full: f64, most: f64| short > 0.0 && short < full && full < most;
+        in_order(self.short_of_data, self.full_of_data, Self::MOST_DATA)
+            && in_order(self.short_of_metadata, self.full_of_metadata, Self::MOST_METADATA)
+    }
+}
+
+/// The two levels of the data or of the metadata of a thin pool, as the configuration has them.
+#[derive(Deserialize, Clone, Copy, Debug, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Levels {
+    reclaim_at: Option<f64>,
+    close_at: Option<f64>,
+}
+
+/// A thin pool as the configuration has it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThinPoolFile {
+    name: String,
+    volume_group: String,
+    thin_pool: String,
+    #[serde(default = "one")]
+    overcommit: f64,
+    #[serde(default)]
+    data: Levels,
+    #[serde(default)]
+    metadata: Levels,
+}
+
+impl From<ThinPoolFile> for ThinPool {
+    fn from(file: ThinPoolFile) -> Self {
+        let default = FillLimits::default();
+        let fill = FillLimits {
+            short_of_data: file.data.reclaim_at.unwrap_or(default.short_of_data),
+            full_of_data: file.data.close_at.unwrap_or(default.full_of_data),
+            short_of_metadata: file.metadata.reclaim_at.unwrap_or(default.short_of_metadata),
+            full_of_metadata: file.metadata.close_at.unwrap_or(default.full_of_metadata),
+        };
+        Self {
+            name: file.name,
+            volume_group: file.volume_group,
+            thin_pool: file.thin_pool,
+            overcommit: file.overcommit,
+            fill,
+        }
+    }
+}
+
 /// A pool whose volumes are thin logical volumes of LVM: see [`crate::backend::thin_lvm`].
 #[derive(Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(from = "ThinPoolFile")]
 pub struct ThinPool {
     pub name: String,
     /// The volume group of the pool. `{node}` in it stands for the name of the node: a group
@@ -55,8 +136,10 @@ pub struct ThinPool {
     /// The thin pool of the group the volumes are made in.
     pub thin_pool: String,
     /// Volume sizes may add up to the size of the thin pool times this ratio.
-    #[serde(default = "one")]
     pub overcommit: f64,
+    /// From what percent written the pool gives way: `data` and `metadata` of the
+    /// configuration, each with `reclaimAt` and `closeAt`.
+    pub fill: FillLimits,
 }
 
 impl ThinPool {
@@ -189,6 +272,10 @@ pub enum ConfigError {
     Backend { pool: String, backend: String },
     #[error("pool {0}: a name, a volumeGroup and a thinPool that LVM takes for names are required")]
     ThinPoolWithoutNames(String),
+    #[error(
+        "pool {0}: reclaimAt must be above 0 and below closeAt, closeAt of data below 100 and closeAt of metadata below 75"
+    )]
+    FillLimits(String),
     #[error("transfer: concurrency must be at least 1")]
     NoConcurrency,
     #[error("transfer: compressionLevel must be from {lowest} to {highest} and not 0")]
@@ -222,6 +309,9 @@ impl Config {
                     let group = pool.volume_group.replace(NODE, "node");
                     if pool.name.is_empty() || !lvm_name(&group) || !lvm_name(&pool.thin_pool) {
                         return Err(ConfigError::ThinPoolWithoutNames(pool.name.clone()));
+                    }
+                    if !pool.fill.valid() {
+                        return Err(ConfigError::FillLimits(pool.name.clone()));
                     }
                     config.thin_pools.push(pool.clone());
                     (pool.name, pool.overcommit)
@@ -385,6 +475,7 @@ mod tests {
             volume_group: "lpcsi-{node}".into(),
             thin_pool: "pool".into(),
             overcommit: 2.0,
+            fill: FillLimits::default(),
         };
         assert_eq!(config.thin_pools, [thin]);
 
@@ -420,5 +511,48 @@ mod tests {
         ] {
             assert!(Config::parse(json).is_err(), "{json}");
         }
+    }
+
+    #[test]
+    fn thin_pool_gives_way_where_it_is_told_to_and_where_it_is_not_told_at_the_usual_levels() {
+        let pool = |levels: &str| {
+            let json = format!(
+                r#"{{"pools":[{{"name":"fast","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool"{levels}}}]}}"#
+            );
+            Config::parse(&json).map(|config| config.thin_pools[0].fill)
+        };
+        let usual =
+            FillLimits { short_of_data: 90.0, full_of_data: 95.0, short_of_metadata: 60.0, full_of_metadata: 70.0 };
+        assert_eq!(pool("").unwrap(), usual);
+        assert_eq!(pool(r#","data":{},"metadata":{}"#).unwrap(), usual);
+        // One level is set, the other stays.
+        let set = pool(r#","data":{"reclaimAt":70},"metadata":{"closeAt":65.5}"#).unwrap();
+        assert_eq!(set, FillLimits { short_of_data: 70.0, full_of_metadata: 65.5, ..usual });
+        let set = pool(r#","data":{"reclaimAt":80,"closeAt":85},"metadata":{"reclaimAt":40,"closeAt":50}"#).unwrap();
+        let told =
+            FillLimits { short_of_data: 80.0, full_of_data: 85.0, short_of_metadata: 40.0, full_of_metadata: 50.0 };
+        assert_eq!(set, told);
+
+        // Room is made before the pool is closed, and the pool is closed before LVM refuses a
+        // snapshot in it.
+        for levels in [
+            r#","data":{"reclaimAt":95}"#,
+            r#","data":{"reclaimAt":96,"closeAt":96}"#,
+            r#","data":{"closeAt":100}"#,
+            r#","data":{"reclaimAt":0}"#,
+            r#","data":{"reclaimAt":-5}"#,
+            r#","metadata":{"closeAt":75}"#,
+            r#","metadata":{"reclaimAt":70}"#,
+            r#","metadata":{"closeAt":60}"#,
+        ] {
+            let refused = pool(levels).unwrap_err();
+            assert!(matches!(&refused, ConfigError::FillLimits(name) if name == "fast"), "{levels}: {refused:?}");
+        }
+        // A key that is no level is a typo.
+        assert!(matches!(pool(r#","data":{"closeAtPercent":90}"#).unwrap_err(), ConfigError::Json(_)));
+        assert!(matches!(pool(r#","fill":{}"#).unwrap_err(), ConfigError::Json(_)));
+        // The levels are of a thin pool: a directory has none.
+        let directory = r#"{"pools":[{"name":"default","path":"/mnt/pool","data":{"closeAt":90}}]}"#;
+        assert!(matches!(Config::parse(directory).unwrap_err(), ConfigError::Json(_)));
     }
 }
