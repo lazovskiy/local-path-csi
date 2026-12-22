@@ -108,6 +108,17 @@ impl<S: store::Store> ControllerService<S> {
                 return Err(unwanted());
             }
             let volume = self.with_data_node(volume).await?;
+            // A migration has sent the volume to its target, and a pod asks for it on a third
+            // node: the volume is the migration's until it is handed over or called back. Sent on
+            // from here it would be a new generation of the volume, and the last pass the
+            // migration has copied one of an earlier generation - the mark of a migration that is
+            // over.
+            if let Some(migration) = self.migration_of(&volume).await? {
+                return Err(Status::failed_precondition(format!(
+                    "volume {name} is being migrated to node {}",
+                    migration.spec.node
+                )));
+            }
             let (pool, size) = (&volume.spec.pool, volume.spec.size_bytes);
             let sent = {
                 let _placing = self.placing.lock().await;

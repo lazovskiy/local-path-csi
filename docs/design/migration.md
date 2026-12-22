@@ -165,6 +165,9 @@ migration's:
 - the controller does not call the move back when no pod waits for the volume on the target,
   when a pod comes back to the source (`ControllerPublishVolume` there refuses), or when the
   attachment on the target goes;
+- `ControllerPublishVolume` on a third node refuses it and does not send it on: sent again it
+  would be a new generation of the volume, and the pass the migration has copied one of an
+  earlier generation;
 - the controller asks for no `Sync` of its own, and never hands the volume over on the `Sync` of
   a migration: the migration hands its volumes over, all of a group at once;
 - the agents copy the volume whatever its mobility, and the agent of the target keeps the warm

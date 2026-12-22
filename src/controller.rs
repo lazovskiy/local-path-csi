@@ -1836,6 +1836,50 @@ mod tests {
         assert_eq!(free(&service, "b").await, 15 * GIB);
     }
 
+    /// A migration has sent the volume to node b and its last pass is copied. A pod that asks for
+    /// the volume on a third node does not send it on: the volume stays the migration's, as it
+    /// was sent, and once it is handed over it follows the pod as any floating volume does.
+    #[tokio::test(start_paused = true)]
+    async fn volume_a_migration_has_sent_away_is_not_sent_on_to_a_third_node() {
+        use crate::api;
+        use crate::api::testing;
+        let (service, store) = floating_at_rest(GIB).await;
+        store.add_pool("c", "default", 100 * GIB);
+        let before = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
+        let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", before, "a");
+        store
+            .operations
+            .lock()
+            .unwrap()
+            .insert("pv-1-copy".into(), testing::reported(copy, api::TransferState::Copied, Some(0)));
+        store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
+        let sent = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
+        let sync =
+            testing::operation(&format!("pv-1-sync-{sent}"), api::OperationType::Sync, "b", "m-1", "pv-1", sent, "a");
+        store
+            .operations
+            .lock()
+            .unwrap()
+            .insert("pv-1-sync".into(), testing::reported(sync, api::TransferState::Copied, Some(0)));
+
+        // A call that is not refused waits for the volume to arrive, and would wait for good.
+        let answer = tokio::time::timeout(Duration::from_secs(60), service.publish("pv-1", "c")).await;
+        let error = answer.expect("the call is answered, not left to wait").unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{}", error.message());
+        assert!(error.message().contains("being migrated to node b"), "{}", error.message());
+        let volume = store.get("pv-1").unwrap();
+        assert_eq!((volume.spec.node.as_str(), volume.data_node()), ("b", "a"), "the volume goes where it was sent");
+        assert_eq!(volume.metadata.generation.unwrap_or(0), sent, "and is the volume the last pass has copied");
+        assert!(volume.migration(store.operations.lock().unwrap().values()).is_some(), "the migration has it still");
+
+        // The migration hands the volume over: the pod on node c is one any floating volume follows.
+        assert!(store.commit_move(&volume, "b").await.unwrap());
+        store.report_ready("pv-1", "b");
+        let _publishing = publishing(&service, "c");
+        until(&store, "the volume sets out for the pod", |v| v.spec.node == "c").await;
+        assert_eq!(store.get("pv-1").unwrap().data_node(), "b");
+    }
+
     /// A migration has sent the volume to node b after its warm copy. The move is the migration's:
     /// no pod calls it back, nothing else copies the volume or hands it over, and the volume is
     /// not deleted under it. Once the migration is cancelled, the move is an ordinary one again.
