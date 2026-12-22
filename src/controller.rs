@@ -1889,6 +1889,58 @@ mod tests {
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
     }
 
+    /// A migration has sent the volume to node b, its last pass is copied, and the volume is not
+    /// handed over yet. A new size would be a new generation of the volume: the pass would be
+    /// one of an earlier generation, the migration taken for one that is over, and the pass the
+    /// pod on node b then asks for would take the name of the one the migration waits for.
+    #[tokio::test(start_paused = true)]
+    async fn volume_a_migration_has_sent_away_does_not_grow_until_it_is_handed_over() {
+        use crate::api;
+        use crate::api::testing;
+        let (service, store) = floating_at_rest(GIB).await;
+        let before = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
+        let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", before, "a");
+        store
+            .operations
+            .lock()
+            .unwrap()
+            .insert("pv-1-copy".into(), testing::reported(copy, api::TransferState::Copied, Some(0)));
+        store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
+        let sent = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
+        let name = format!("pv-1-sync-{sent}");
+        let sync = testing::operation(&name, api::OperationType::Sync, "b", "m-1", "pv-1", sent, "a");
+        store
+            .operations
+            .lock()
+            .unwrap()
+            .insert(name.clone(), testing::reported(sync, api::TransferState::Copied, Some(0)));
+        // A pod waits for the volume on node b all along.
+        let _reconciler = relocating(&service, true);
+
+        let error = service.controller_expand_volume(expand("pv-1", 2 * GIB)).await.unwrap_err();
+        // Not FAILED_PRECONDITION, which tells the resizer to stop asking while a pod has the volume.
+        assert_eq!(error.code(), Code::Unavailable, "{}", error.message());
+        assert!(error.message().contains("being migrated to node b"), "{}", error.message());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let volume = store.get("pv-1").unwrap();
+        assert_eq!(volume.spec.size_bytes, GIB);
+        assert_eq!(volume.metadata.generation.unwrap_or(0), sent, "the volume is the one the pass copied");
+        assert_eq!((volume.spec.node.as_str(), volume.data_node()), ("b", "a"), "and the migration's to hand over");
+        let names: Vec<String> = store.operations.lock().unwrap().keys().cloned().collect();
+        assert_eq!(names.len(), 2, "no pass is asked for the volume itself: {names:?}");
+
+        // Handed over, the volume grows as any other.
+        assert!(store.commit_move(&volume, "b").await.unwrap());
+        let growing = {
+            let service = service.clone();
+            tokio::spawn(async move { service.controller_expand_volume(expand("pv-1", 2 * GIB)).await })
+        };
+        until(&store, "the new size is on record", |v| v.spec.size_bytes == 2 * GIB).await;
+        store.report_ready("pv-1", "b");
+        let grown = growing.await.unwrap().unwrap().into_inner();
+        assert_eq!(grown.capacity_bytes as u64, 2 * GIB);
+    }
+
     #[tokio::test]
     async fn volume_whose_name_cannot_be_a_part_of_a_node_label_is_refused() {
         let (service, store) = service();
