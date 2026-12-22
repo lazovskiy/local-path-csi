@@ -57,6 +57,7 @@ what was tried on a cluster before the code that relies on it.
 - [Volume migration and agent operations](design/migration.md)
 - [The thin-LVM backend](design/thin-lvm.md)
 - [Copying a volume in parts](design/parallel-copy.md)
+- [A volume changes its StorageClass](design/storage-class-change.md)
 
 ## Generated code
 
