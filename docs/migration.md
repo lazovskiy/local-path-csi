@@ -107,6 +107,9 @@ The migration fails at once, before anything is copied, when:
 The pods of the claims that went to the target are evicted. Their controller starts them again,
 and they go to the node with the data.
 
+A claim that is made larger while its volume is on the way to the target grows once the volume
+is handed over or the move is called back; until then its `Resizing` condition stays.
+
 Once one volume of a migration is handed over, there is no way back. If you delete the migration
 then, the controller hands over its other volumes as well: the volumes of a pod are never split
 between two nodes.

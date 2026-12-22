@@ -200,6 +200,18 @@ impl<S: store::Store> ControllerService<S> {
             // it is sent, and where a chain of operations copies it.
             let (pool, more) = (&volume.spec.pool, requested - current);
             let operations = self.store.operations().await?;
+            // A volume a migration has sent to its target stays as it is until it is handed
+            // over. A new size is a new generation of the volume: the last pass that was copied
+            // would be one of an earlier generation, the migration would be taken for one that
+            // is over, and a pass asked for the volume itself could take the name of the pass
+            // the migration waits for.
+            if let Some(migration) = volume.migration(operations.iter()) {
+                let client = &migration.spec.client_ref;
+                return Err(Status::unavailable(format!(
+                    "volume {name} is being migrated to node {} by {} {}: it grows once the migration is over",
+                    migration.spec.node, client.kind, client.name
+                )));
+            }
             let mut nodes: Vec<&str> = [Some(volume.data_node()), volume.destination()].into_iter().flatten().collect();
             nodes.extend(copy_targets(&volume, &operations));
             nodes.sort_unstable();

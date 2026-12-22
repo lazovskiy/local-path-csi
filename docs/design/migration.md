@@ -311,9 +311,11 @@ The reservation is the size of the volume, not what the copy holds. The agent of
 counts a copy a `Copy` keeps when it decides how much of the trash to empty.
 The check of the room and the creation of the `Copy` run under the same lock as `CreateVolume`
 and expansion, and the write waits until the cache of the controller shows the operation. An
-expansion during a migration checks the room on the target too. `GetCapacity`, the nodes offered
-to a `Floating` volume that is let go, and the metric of free bytes go through the same
-accounting.
+expansion during the warm copy of a migration checks the room on the target too. From the fence
+to the handover a volume does not grow: `ControllerExpandVolume` answers `UNAVAILABLE`, and the
+resizer asks again. A new size there would be a new generation of the volume after its last
+pass, by which the chain of the migration is told. `GetCapacity`, the nodes offered to a
+`Floating` volume that is let go, and the metric of free bytes go through the same accounting.
 
 The reservation is released when the chain closes. The agent removing an expired copy does not
 release it.
