@@ -44,7 +44,7 @@ mod compiled {
     };
 
     /// A volume: a directory in a pool on one node. Named after its PersistentVolume.
-    #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
+    #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
     #[kube(group = "local-path-csi.domik.fi", version = "v1alpha1", kind = "LocalPathVolume")]
     #[kube(status = "LocalPathVolumeStatus", shortname = "lpv")]
     #[kube(doc = "A directory in a pool on one node, named after its PersistentVolume.")]
@@ -450,6 +450,10 @@ pub struct CopySpec {
     /// How long the copy is kept after it is complete, waiting for the `Sync` of its chain.
     /// The room it takes stays reserved until the chain is closed.
     pub retain_for_seconds: u64,
+    /// Of a copy that is made on the node of the data, for a volume that changes its
+    /// StorageClass: the volume as it is to be. The copy is made by it, in its pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<LocalPathVolumeSpec>,
 }
 
 /// What the agent that does an operation reports.
@@ -537,15 +541,27 @@ impl LocalCSIAgentOperation {
         }
     }
 
+    /// The volume as it is to be, of a `Copy` made for a volume that changes its StorageClass.
+    pub fn description(&self) -> Option<&LocalPathVolumeSpec> {
+        self.spec.copy.as_ref().filter(|_| self.spec.kind == OperationType::Copy)?.description.as_ref()
+    }
+
+    /// Whether the operation copies a volume on the node that holds it: the data does not leave
+    /// its node, the volume changes its StorageClass.
+    pub fn in_place(&self) -> bool {
+        self.source_node() == Some(self.spec.node.as_str())
+    }
+
     /// Whether this is a `Copy` of `volume` as it is now: the volume has neither changed nor
-    /// moved since the copy was asked for, and is not being deleted.
+    /// moved since the copy was asked for, and is not being deleted. A copy on the node of the
+    /// data is one only for a volume that changes its StorageClass.
     pub fn copies(&self, volume: &LocalPathVolume) -> bool {
         let spec = &self.spec;
         spec.kind == OperationType::Copy
             && Some(spec.volume.as_str()) == volume.metadata.name.as_deref()
             && Some(spec.volume_generation) == volume.metadata.generation
             && self.source_node() == Some(volume.data_node())
-            && spec.node != volume.data_node()
+            && (spec.node != volume.data_node() || self.description().is_some())
             && volume.metadata.deletion_timestamp.is_none()
     }
 
@@ -625,6 +641,27 @@ impl Passport {
     }
 }
 
+/// What of the description of a volume says where and how its data is kept, and what a
+/// StorageClass gives a volume.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Described {
+    pub pool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+    #[serde(default)]
+    pub mobility: Mobility,
+    pub dir_mode: String,
+    #[serde(default, rename = "inodesPerGiB")]
+    pub inodes_per_gib: u64,
+    #[serde(default)]
+    pub delete_grace_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_options: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Claim {
@@ -680,6 +717,10 @@ pub struct LocalPathVolumeStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "conditions_schema")]
     pub conditions: Vec<Condition>,
+    /// The volume as its data is, while that is not what the spec says: the volume changes its
+    /// StorageClass, and its data is still kept as before. Written by the controller only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Described>,
 }
 
 /// The condition that tells whether the directory of a volume is there with the limits of its
@@ -886,6 +927,35 @@ impl LocalPathVolumeSpec {
     pub fn is_device(&self) -> bool {
         self.fs_type.is_some() || self.volume_mode != VolumeMode::Filesystem
     }
+
+    /// The part of the description a StorageClass gives: see [`Described`].
+    pub fn described(&self) -> Described {
+        Described {
+            pool: self.pool.clone(),
+            storage_class: self.storage_class.clone(),
+            mobility: self.mobility,
+            dir_mode: self.dir_mode.clone(),
+            inodes_per_gib: self.inodes_per_gib,
+            delete_grace_seconds: self.delete_grace_seconds,
+            fs_type: self.fs_type.clone(),
+            mount_options: self.mount_options.clone(),
+        }
+    }
+
+    /// This description with what a StorageClass gives taken from `described`.
+    pub fn with(&self, described: &Described) -> Self {
+        Self {
+            pool: described.pool.clone(),
+            storage_class: described.storage_class.clone(),
+            mobility: described.mobility,
+            dir_mode: described.dir_mode.clone(),
+            inodes_per_gib: described.inodes_per_gib,
+            delete_grace_seconds: described.delete_grace_seconds,
+            fs_type: described.fs_type.clone(),
+            mount_options: described.mount_options.clone(),
+            ..self.clone()
+        }
+    }
 }
 
 impl LocalPathVolume {
@@ -914,9 +984,31 @@ impl LocalPathVolume {
         self.status.as_ref().map(|s| s.moves).unwrap_or(0)
     }
 
-    /// The node the volume is on its way to, when it is not where its data is.
+    /// The volume as its data is, while the volume changes its StorageClass: what the spec was
+    /// before. `None` for a volume whose data is as its spec says.
+    pub fn changing(&self) -> Option<&Described> {
+        let from = self.status.as_ref()?.from.as_ref()?;
+        (*from != self.spec.described()).then_some(from)
+    }
+
+    /// The pool that has the data: the one of before while the volume changes its StorageClass.
+    pub fn data_pool(&self) -> &str {
+        self.changing().map_or(self.spec.pool.as_str(), |from| from.pool.as_str())
+    }
+
+    /// The volume as the agent of its node keeps it: with the description its data has, while
+    /// that is not the one of the spec.
+    pub fn as_kept(&self) -> Cow<'_, Self> {
+        match self.changing() {
+            Some(from) => Cow::Owned(Self { spec: self.spec.with(from), ..self.clone() }),
+            None => Cow::Borrowed(self),
+        }
+    }
+
+    /// The node the volume is on its way to, when it is not where or what it has to be: sent to
+    /// another node than the one of its data, or to another StorageClass on that node.
     pub fn destination(&self) -> Option<&str> {
-        Some(self.spec.node.as_str()).filter(|node| *node != self.data_node())
+        Some(self.spec.node.as_str()).filter(|node| *node != self.data_node() || self.changing().is_some())
     }
 
     /// An operation of the migration that takes the volume where it is sent now, while that
@@ -1071,8 +1163,12 @@ pub(crate) mod testing {
         let mut spec: LocalCSIAgentOperationSpec = serde_json::from_value(spec).unwrap();
         match kind {
             OperationType::Copy => {
-                spec.copy =
-                    Some(CopySpec { source_node: source.into(), pool: "default".into(), retain_for_seconds: 600 })
+                spec.copy = Some(CopySpec {
+                    source_node: source.into(),
+                    pool: "default".into(),
+                    retain_for_seconds: 600,
+                    description: None,
+                })
             }
             OperationType::Sync => {
                 spec.sync = Some(SyncSpec { source_node: source.into(), pool: "default".into(), verify: None })
@@ -1390,6 +1486,86 @@ mod tests {
             follows.spec.client_ref.name = "pv-1".into();
             assert!(!follows.for_migration(&sent));
             assert_eq!(sent.migration(&[follows]), None, "the volume follows its pod");
+        }
+
+        /// The volume of the tests, sent to pool `fast` of its node: fenced, its data as before.
+        fn changing() -> LocalPathVolume {
+            let mut volume = volume();
+            volume.spec.node = "a".into();
+            let was = volume.spec.described();
+            volume.spec.pool = "fast".into();
+            volume.spec.storage_class = Some("fast".into());
+            volume.status.get_or_insert_with(Default::default).from = Some(was);
+            volume
+        }
+
+        #[test]
+        fn volume_that_changes_its_storage_class_is_kept_as_its_data_is() {
+            let volume = changing();
+            let was = volume.changing().expect("the description of the data is not the one of the spec");
+            assert_eq!(was.pool, "default");
+            assert_eq!((volume.spec.pool.as_str(), volume.data_pool()), ("fast", "default"));
+            assert_eq!(volume.destination(), Some("a"), "on its way, to the node it is on");
+            let kept = volume.as_kept();
+            assert_eq!((kept.spec.pool.as_str(), kept.spec.storage_class.as_deref()), ("default", None));
+            assert_eq!((kept.spec.node.as_str(), kept.spec.size_bytes), ("a", volume.spec.size_bytes));
+            assert_eq!(kept.metadata, volume.metadata);
+
+            // Handed over or called back: the record of before is gone, or says what the spec says.
+            let mut over = volume.clone();
+            over.status.as_mut().unwrap().from = None;
+            assert_eq!((over.changing(), over.data_pool(), over.destination()), (None, "fast", None));
+            assert_eq!(over.as_kept().spec, over.spec);
+            let mut back = volume.clone();
+            back.spec = back.spec.with(&was.clone());
+            assert_eq!((back.changing(), back.data_pool(), back.destination()), (None, "default", None));
+        }
+
+        #[test]
+        fn description_of_a_volume_goes_into_a_spec_and_comes_back() {
+            let volume = changing();
+            let (was, is) = (volume.changing().cloned().unwrap(), volume.spec.described());
+            assert_ne!(was, is);
+            let back = volume.spec.with(&was);
+            assert_eq!(back.described(), was);
+            assert_eq!(
+                (back.node, back.size_bytes, back.claim),
+                (volume.spec.node, volume.spec.size_bytes, volume.spec.claim)
+            );
+            let status = serde_json::to_value(volume.status.as_ref().unwrap()).unwrap();
+            assert_eq!(status["from"]["pool"], "default");
+            let plain = serde_json::to_value(LocalPathVolumeStatus::default()).unwrap();
+            assert!(plain.get("from").is_none(), "a volume that does not change says nothing of before");
+        }
+
+        #[test]
+        fn copy_inside_a_node_is_one_that_carries_the_description_the_volume_is_to_have() {
+            let mut volume = volume();
+            volume.spec.node = "a".into();
+            let generation = volume.metadata.generation.unwrap();
+            let mut copy = testing::operation("c", OperationType::Copy, "a", "m-1", "pv-1", generation, "a");
+            assert!(copy.in_place());
+            assert!(!copy.copies(&volume), "a node does not copy a volume from itself as it is");
+            let becomes = LocalPathVolumeSpec { pool: "fast".into(), ..volume.spec.clone() };
+            copy.spec.copy.as_mut().unwrap().description = Some(becomes.clone());
+            assert_eq!(copy.description(), Some(&becomes));
+            assert!(copy.copies(&volume));
+            let between = testing::operation("c", OperationType::Copy, "b", "m-1", "pv-1", generation, "a");
+            assert!(!between.in_place() && between.description().is_none() && between.copies(&volume));
+
+            // Fenced, the volume is the migration's by the last pass on its own node.
+            let volume = changing();
+            let generation = volume.metadata.generation.unwrap();
+            let pass = testing::operation("s", OperationType::Sync, "a", "m-1", "pv-1", generation, "a");
+            assert!(volume.migration([&copy, &pass]).is_some());
+            let done = testing::reported(pass.clone(), TransferState::Copied, None);
+            assert!(volume.migration([&copy, &done]).is_some(), "until it is handed over");
+            let cancel = testing::reported(
+                testing::operation("x", OperationType::Cancel, "a", "m-1", "pv-1", generation, ""),
+                TransferState::Completed,
+                None,
+            );
+            assert!(volume.migration([&copy, &pass, &cancel]).is_none());
         }
 
         #[test]

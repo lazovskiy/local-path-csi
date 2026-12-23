@@ -142,6 +142,25 @@ pub fn kept_copy(
     })
 }
 
+/// Whether a `Copy` keeps a copy of `volume` in `pool` of `node` for a volume that is to change
+/// its StorageClass: the copy is made in the pool the volume is to be in, not in the one it has.
+pub fn copied_into(
+    volume: &api::LocalPathVolume,
+    node: &str,
+    pool: &str,
+    operations: &[Arc<api::LocalCSIAgentOperation>],
+    unix_now: u64,
+) -> bool {
+    let all = || operations.iter().map(AsRef::as_ref);
+    all().any(|operation| {
+        operation.spec.node == node
+            && operation.description().is_some_and(|becomes| becomes.pool == pool)
+            && operation.copies(volume)
+            && operation.retained(unix_now)
+            && !operation.cancelled(all())
+    })
+}
+
 /// Whether a copy of `volume` on another node is still made of what this node, `node`, has of
 /// it: `operations`, the ones of the volume, have a `Sync` that takes the volume from here and
 /// is not done, or a `Copy` from here whose chain is neither closed nor called off, and whose
@@ -725,15 +744,21 @@ impl Agent {
             };
             for (status, backend) in ready {
                 let pool = backend.pool();
-                if let Err(e) = self.clear_incoming(backend, &all, &busy, &kept).await {
+                let warm = |volume: &api::LocalPathVolume| {
+                    copied_into(volume, &self.node, &pool.name, &asked, crate::unix_now())
+                };
+                if let Err(e) = self.clear_incoming(backend, &all, &busy, &kept, &warm).await {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot remove the copies nobody waits for");
                 }
                 // Room for the volumes that live here, for the ones on their way here, and for the
                 // copies kept here.
-                let mine = all.iter().filter(|v| v.spec.pool == pool.name);
-                let mine =
-                    mine.filter(|v| v.data_node() == self.node || moving::wanted(v, &self.node).is_some() || kept(v));
+                let here = |v: &api::LocalPathVolume| v.data_node() == self.node;
+                let mine = all.iter().filter(|v| {
+                    (v.data_pool() == pool.name && here(v))
+                        || (v.spec.pool == pool.name && (here(v) || moving::wanted(v, &self.node).is_some() || kept(v)))
+                        || copied_into(v, &self.node, &pool.name, &asked, crate::unix_now())
+                });
                 let owed = room_owed(pool, mine.map(|v| v.as_ref()));
                 let fill = on_disk(backend, |b| b.fill()).await.unwrap_or_else(|error| {
                     tracing::warn!(pool = %pool.name, %error, "cannot tell how full the pool is");
@@ -777,6 +802,18 @@ impl Agent {
         measure: bool,
     ) -> Result<(), Error> {
         let name = volume.metadata.name.clone().ok_or(Error::Unnamed)?;
+        if volume.changing().is_some()
+            && let Some(copy) = self.pools.get(&volume.spec.pool)
+            && on_disk(copy, with(&name, |b, n| b.arrived(n))).await.unwrap_or(false)
+        {
+            // Its last pass is copied: the volume is handed over to the copy, or called back,
+            // and which of the two the record says a moment later. Kept now, the data would be
+            // given the passport of a record that may be behind.
+            return Ok(());
+        }
+        // While a volume changes its StorageClass its data is kept as it was.
+        let kept = volume.as_kept();
+        let volume: &api::LocalPathVolume = &kept;
         let pool = self.pools.get(&volume.spec.pool).filter(|backend| backend.valid_name(&name));
         let pool_state = pools.iter().find(|p| p.name == volume.spec.pool);
         let usable = pool.filter(|_| pool_state.is_some_and(|p| p.state == api::PoolState::Ready));
@@ -791,9 +828,15 @@ impl Agent {
         {
             // The volume was handed over to this node: its copy becomes the volume.
             let read = self.volumes.get_opt(&name).await?;
-            if !still_the_same(volume, read.as_ref()) || read.is_some_and(|read| read.data_node() != self.node) {
+            let Some(read) = read.filter(|read| still_the_same(volume, Some(read))) else { return Ok(()) };
+            // A copy is the volume only by a record that says so: the data is on this node, in
+            // this pool, and the volume is not sent to another StorageClass.
+            if read.data_node() != self.node || read.changing().is_some() || read.spec.pool != volume.spec.pool {
                 return Ok(());
             }
+            // What the volume was before it changed its StorageClass goes first: the two may
+            // want one name.
+            self.put_away_former(&read, pool).await?;
             on_disk(pool, with(&name, |b, n| b.accept(n))).await?;
             metrics::count(&self.counters.accepted);
             tracing::info!(volume = %name, pool = %pool.pool().name, "the copy that arrived is the volume now");
@@ -819,8 +862,13 @@ impl Agent {
             || (matches!(action, Action::Ensure { .. }) && !exists)
         {
             match self.volumes.get_opt(&name).await? {
+                // A record that names another pool for the data by now is acted on by the pass
+                // that reads it from the cache.
+                Some(read) if still_the_same(volume, Some(&read)) && read.data_pool() != volume.spec.pool => {
+                    return Ok(());
+                }
                 Some(read) if still_the_same(volume, Some(&read)) => {
-                    fresh = read;
+                    fresh = read.as_kept().into_owned();
                     volume = &fresh;
                     action = plan(volume, pool_state.filter(|_| pool.is_some()), exists);
                 }
@@ -979,9 +1027,18 @@ impl Agent {
         complained: &mut HashSet<String>,
     ) -> Result<(), Error> {
         let pool = backend.pool();
+        // On another node, or on this one in another pool: a volume that has changed its
+        // StorageClass leaves what it was in the pool of before. Two pools of one path are one
+        // directory, and what is in it is the volume.
+        let same_path = |other: &str| self.pools.get(other).is_some_and(|other| other.pool().path == pool.path);
         let elsewhere = |volume: &api::LocalPathVolume| {
             let holder = volume.status.as_ref().and_then(|s| s.node.as_deref());
-            volume.spec.pool == pool.name && holder.is_some_and(|holder| holder != self.node)
+            let recorded = volume.status.as_ref().is_some_and(|s| s.from.is_some());
+            match holder {
+                Some(holder) if holder != self.node => volume.spec.pool == pool.name,
+                Some(_) => !recorded && volume.spec.pool != pool.name && !same_path(&volume.spec.pool),
+                None => false,
+            }
         };
         for name in on_disk(backend, |b| b.list()).await? {
             let cached = all.iter().find(|v| v.metadata.name.as_deref() == Some(name.as_str()));
@@ -990,7 +1047,10 @@ impl Agent {
             if !still_the_same(cached, Some(&fresh)) || !elsewhere(&fresh) {
                 continue;
             }
-            let holder = fresh.data_node().to_string();
+            let holder = match fresh.data_node() {
+                node if node == self.node => format!("pool {} of this node", fresh.spec.pool),
+                node => format!("node {node}"),
+            };
             // Of two copies the one that has seen fewer moves is the older. A copy that is not
             // older than what the cluster believes in is evidence of a rollback: it stays.
             let passport = on_disk(backend, with(&name, |b, n| b.passport(n))).await;
@@ -998,7 +1058,7 @@ impl Agent {
             if passport.is_none_or(|passport| passport.moves >= fresh.moves()) {
                 if complained.insert(format!("copy:{}/{name}", pool.name)) {
                     let note = format!(
-                        "pool {} on node {} has a copy of the volume that is not older than the one on node {holder}: it is left alone",
+                        "pool {} on node {} has a copy of the volume that is not older than the one in {holder}: it is left alone",
                         pool.name, self.node
                     );
                     tracing::warn!(volume = %name, "{note}");
@@ -1016,19 +1076,71 @@ impl Agent {
                 }),
             )
             .await?;
-            tracing::info!(volume = %name, pool = %pool.name, %holder, keep_seconds = keep, "the volume has moved: its copy here is put away");
+            tracing::info!(volume = %name, pool = %pool.name, now_in = %holder, keep_seconds = keep, "the volume has moved: its copy here is put away");
             if keep == 0 {
                 metrics::count(&self.counters.removed);
                 continue;
             }
             metrics::count(&self.counters.trashed);
             let note = format!(
-                "the volume is on node {holder} now: the copy it left in pool {} on node {} is kept in the trash until {}",
+                "the volume is in {holder} now: the copy it left in pool {} on node {} is kept in the trash until {}",
                 pool.name,
                 self.node,
                 api::timestamp(expires)
             );
             self.events.volume(&fresh, &events::Notice::normal("MovedToTrash", &note)).await;
+        }
+        Ok(())
+    }
+
+    /// Puts away what `volume`, which was handed over to its copy in `pool` of this node, was in
+    /// the other pools of the node: the data of before a change of StorageClass, older by its
+    /// passport than the record. Kept in the trash as the copy a move leaves behind is.
+    async fn put_away_former(
+        &self,
+        volume: &api::LocalPathVolume,
+        pool: &Arc<dyn backend::Backend>,
+    ) -> Result<(), Error> {
+        let name = volume.metadata.name.clone().ok_or(Error::Unnamed)?;
+        let others = self.pools.iter().filter(|other| {
+            other.pool().name != pool.pool().name && other.pool().path != pool.pool().path && other.valid_name(&name)
+        });
+        for other in others {
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+            if other.examine(&mountinfo).state != api::PoolState::Ready
+                || !on_disk(other, with(&name, |b, n| b.exists(n))).await?
+            {
+                continue;
+            }
+            let passport = on_disk(other, with(&name, |b, n| b.passport(n))).await;
+            let passport = passport.ok().and_then(|json| api::Passport::parse(&json));
+            if passport.is_none_or(|passport| passport.moves >= volume.moves()) {
+                continue;
+            }
+            let keep = self.config.transfer.keep_source_seconds;
+            let expires = crate::unix_now() + keep;
+            on_disk(
+                other,
+                with(&name, move |b, n| match keep {
+                    0 => b.remove(n),
+                    _ => b.trash(n, expires),
+                }),
+            )
+            .await?;
+            let former = &other.pool().name;
+            tracing::info!(volume = %name, pool = %former, now_in = %pool.pool().name, keep_seconds = keep, "the volume has changed its pool: what it was is put away");
+            if keep == 0 {
+                metrics::count(&self.counters.removed);
+                continue;
+            }
+            metrics::count(&self.counters.trashed);
+            let note = format!(
+                "the volume is in pool {} now: what it was in pool {former} on node {} is kept in the trash until {}",
+                pool.pool().name,
+                self.node,
+                api::timestamp(expires)
+            );
+            self.events.volume(volume, &events::Notice::normal("MovedToTrash", &note)).await;
         }
         Ok(())
     }
@@ -1041,13 +1153,16 @@ impl Agent {
         all: &[Arc<api::LocalPathVolume>],
         busy: &impl Fn(&str) -> bool,
         kept: &impl Fn(&api::LocalPathVolume) -> bool,
+        warm: &impl Fn(&api::LocalPathVolume) -> bool,
     ) -> Result<(), Error> {
         let pool = backend.pool();
         // A copy is needed while the volume is on its way here, from the moment it is handed
-        // over until it has become the volume, and while a `Copy` keeps it.
+        // over until it has become the volume, and while a `Copy` keeps it: in the pool of the
+        // volume, or for a volume that is to change its StorageClass in the pool it is to be in.
         let needed = |volume: &api::LocalPathVolume| {
             let here = volume.data_node() == self.node && volume.metadata.deletion_timestamp.is_none();
-            volume.spec.pool == pool.name && (here || moving::wanted(volume, &self.node).is_some() || kept(volume))
+            (volume.spec.pool == pool.name && (here || moving::wanted(volume, &self.node).is_some() || kept(volume)))
+                || warm(volume)
         };
         for name in on_disk(backend, |b| b.incoming()).await? {
             if busy(&name) {
@@ -1835,5 +1950,32 @@ mod tests {
         assert!(!kept(vec![complete, cancel], "b", 1_100), "called off");
         let resized = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", 2, "a");
         assert!(!kept(vec![resized], "b", 0), "a copy of the volume before it changed");
+    }
+
+    #[test]
+    fn copy_of_a_volume_that_is_to_change_its_storage_class_is_kept_in_the_pool_it_is_made_in() {
+        use crate::api::testing;
+        let spec = serde_json::json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"});
+        let mut volume = api::LocalPathVolume::new("pv-1", serde_json::from_value(spec).unwrap());
+        volume.metadata.generation = Some(3);
+        volume.status = Some(api::LocalPathVolumeStatus { node: Some("a".into()), ..Default::default() });
+        let mut copy = testing::operation("pv-1-copy", api::OperationType::Copy, "a", "m-1", "pv-1", 3, "a");
+        let becomes = api::LocalPathVolumeSpec { pool: "fast".into(), ..volume.spec.clone() };
+        copy.spec.copy.as_mut().unwrap().description = Some(becomes);
+        let warm = |operations: Vec<api::LocalCSIAgentOperation>, node: &str, pool: &str, now: u64| {
+            let operations: Vec<Arc<api::LocalCSIAgentOperation>> = operations.into_iter().map(Arc::new).collect();
+            copied_into(&volume, node, pool, &operations, now)
+        };
+        assert!(warm(vec![copy.clone()], "a", "fast", 0), "where the volume is to be");
+        assert!(!warm(vec![copy.clone()], "a", "default", 0), "not where it is");
+        assert!(!warm(vec![copy.clone()], "b", "fast", 0), "not on another node");
+        let complete = testing::reported(copy.clone(), api::TransferState::Copied, Some(1_000));
+        assert!(warm(vec![complete.clone()], "a", "fast", 1_599));
+        assert!(!warm(vec![complete.clone()], "a", "fast", 1_600), "it has waited its time");
+        let cancel = testing::operation("pv-1-cancel", api::OperationType::Cancel, "a", "m-1", "pv-1", 3, "");
+        assert!(!warm(vec![complete, cancel], "a", "fast", 1_100), "called off");
+        // A copy between nodes is made in the pool the volume has.
+        let plain = testing::operation("pv-1-copy", api::OperationType::Copy, "a", "m-1", "pv-1", 3, "b");
+        assert!(!warm(vec![plain], "a", "default", 0));
     }
 }

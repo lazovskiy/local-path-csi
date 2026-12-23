@@ -43,6 +43,12 @@ impl<S: store::Store> ControllerService<S> {
             if volume.data_node() != node {
                 return Err(Status::aborted(format!("volume {name} was handed over to node {}", volume.data_node())));
             }
+            if volume.changing().is_some() {
+                // Its migration hands it over or calls it back: the pod waits until then.
+                return Err(Status::failed_precondition(format!(
+                    "volume {name} is being made a volume of another StorageClass"
+                )));
+            }
             if let Some(other) = volume.destination() {
                 // A migration is called back by itself only: the pod waits until it is over.
                 if self.migration_of(&volume).await?.is_some() {
@@ -225,6 +231,13 @@ impl<S: store::Store> ControllerService<S> {
                 "volume {volume_id} is still published to node {attached}"
             )));
         }
+        if volume.changing().is_some() && volume.data_node() != node_id {
+            // It stays on its node until it is handed over or called back, and is sent nowhere.
+            return Err(Status::failed_precondition(format!(
+                "volume {volume_id} is being made a volume of another StorageClass on node {}",
+                volume.data_node()
+            )));
+        }
         if arriving(&volume, node_id) {
             // The call that had moved the volume is gone, with the controller it was made to.
             self.publish_after_move(volume, node_id).await?;
@@ -260,8 +273,8 @@ impl<S: store::Store> ControllerService<S> {
                     return Ok(());
                 }
             } else if volume.destination() == Some(node_id) {
-                // A migration goes on without the pod.
-                if self.migration_of(&volume).await?.is_some() {
+                // A migration goes on without the pod, and so does a change of StorageClass.
+                if self.migration_of(&volume).await?.is_some() || volume.changing().is_some() {
                     return Ok(());
                 }
                 // The volume was on its way to a node that needs it no more: it stays where it is.

@@ -159,6 +159,12 @@ impl<S: store::Store> ControllerService<S> {
         let Some(volume) = self.store.volume(name).await? else {
             return Ok(());
         };
+        // Its data is in two pools, and which one is the volume the migration decides.
+        if let Some(why) = self.changing_class(&volume).await? {
+            return Err(Status::failed_precondition(format!(
+                "volume {name} {why}: it is deleted once the migration is over"
+            )));
+        }
         // Its data is on two nodes, and which one is the volume the migration decides.
         if let Some(migration) = self.migration_of(&volume).await? {
             let client = &migration.spec.client_ref;

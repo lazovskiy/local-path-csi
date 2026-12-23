@@ -130,9 +130,28 @@ pub fn taken_in_pool(
     pool: &str,
 ) -> u64 {
     let there = |v: &&api::LocalPathVolume| {
-        v.spec.pool == pool && (v.data_node() == node || v.spec.node == node || copied_to(v, operations, node))
+        (v.data_pool() == pool && v.data_node() == node)
+            || (v.spec.pool == pool && v.spec.node == node)
+            || copied_into(v, operations, node, pool)
     };
     volumes.iter().filter(there).map(|v| v.spec.size_bytes).sum()
+}
+
+/// Whether an open chain of operations copies `volume` into `pool` on `node`: the pool of the
+/// volume, or for a volume that changes its StorageClass the pool it is to be in.
+fn copied_into(
+    volume: &api::LocalPathVolume,
+    operations: &[api::LocalCSIAgentOperation],
+    node: &str,
+    pool: &str,
+) -> bool {
+    let name = volume.metadata.name.as_deref().unwrap_or_default();
+    let into = |operation: &api::LocalCSIAgentOperation| {
+        operation.description().map_or(volume.spec.pool == pool, |becomes| becomes.pool == pool)
+    };
+    operations
+        .iter()
+        .any(|operation| operation.spec.node == node && operation.reserves(name, operations) && into(operation))
 }
 
 /// Whether an open chain of operations copies `volume` to `node`.
@@ -200,6 +219,11 @@ impl<S: store::Store> ControllerService<S> {
             // it is sent, and where a chain of operations copies it.
             let (pool, more) = (&volume.spec.pool, requested - current);
             let operations = self.store.operations().await?;
+            // A volume that is being made one of another StorageClass has a copy of the size it
+            // had, and its record is the migration's until the copy is the volume.
+            if let Some(why) = self.changing_class(&volume).await? {
+                return Err(Status::unavailable(format!("volume {name} {why}: it grows once the migration is over")));
+            }
             // A volume a migration has sent to its target stays as it is until it is handed
             // over. A new size is a new generation of the volume: the last pass that was copied
             // would be one of an earlier generation, the migration would be taken for one that

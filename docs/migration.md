@@ -137,10 +137,13 @@ spec:
   targetStorageClass: local-path-floating
 ```
 
-This version changes a StorageClass only where the data stays as it is: the new StorageClass
-names the pool of the volume and, in a [thin pool of LVM](thin-lvm.md), its filesystem. Nothing
-is copied and no pod is stopped. A migration to a StorageClass of another pool or with another
-filesystem is refused.
+Where the data stays as it is - the new StorageClass names the pool of the volume and, in a
+[thin pool of LVM](thin-lvm.md), its filesystem - nothing is copied and no pod is stopped.
+
+A StorageClass of another pool takes a copy, made on the node of the volume:
+[A volume that changes its pool](#a-volume-that-changes-its-pool). This version copies between
+two pools of directories. A migration into or out of a thin pool, or to another filesystem
+inside one, is refused.
 
 The volume becomes what a new volume of the StorageClass would be:
 
@@ -203,7 +206,36 @@ Such a migration fails at once when:
 - a volume is not ready, is being deleted, is on its way to another node, is migrated by another
   migration, or was brought back from its directory and waits for approval;
 - the agent of the node of a volume does not report, or runs an older version;
-- the data would have to be copied.
+- the data would have to be copied and one of the two pools is not a pool of directories, or the
+  two pools are one directory of the node;
+- the data would have to be copied and its pool has no room for it next to the volume, or a pod
+  of the volume has no controller that would start it again.
+
+### A volume that changes its pool
+
+The data is copied into the pool of the new StorageClass on the same node. The pods of the
+volume are stopped for the last pass, as in a move to another node:
+
+| Phase | What happens |
+|---|---|
+| `Precopying` | The agent of the node copies the volume into the new pool while the pods run. The room for the copy is taken there from now on. When the copy is done, the controller checks that the pods may be evicted now. |
+| `CuttingOver` | The record describes the volume as one of the new StorageClass; what it was is kept in `status.from`, and the node does not mount it from now on. The pods are evicted. When they have stopped, the last pass copies what changed, comparing the contents of every file. Then the copy becomes the volume. |
+| `Finishing` | The agent keeps the copy as the volume. Volumes of the migration whose data stays as it is are changed now. |
+| `Succeeded` | `downtimeSeconds` is the time from the cutover to the handover. |
+| `RollingBack`, `Failed` | The change is called back: the copy is removed, and the record describes the volume as its data is. |
+
+- The pods come back on the same node: the volume has not left it.
+- The data of before is kept in the trash of its pool for `transfer.keepSource`, as the copy a
+  move leaves on the old node is.
+- `cutoverTimeout` and what calls a move back hold for the change as well. A migration deleted
+  before the copy is the volume is called back; one deleted after it stays done.
+- While the change is under way the volume is neither grown nor deleted. From the cutover on it
+  does not follow a pod to another node; a `Floating` volume that follows one while the copy is
+  warm calls the change back.
+- `parallelism` does not apply: a copy inside a node is made in one part, with no limit of
+  bandwidth.
+- A volume that goes from a pool without a quota to one with it gets the limit of its size
+  there: the copy fails, and the migration waits in `Precopying`, when the data is larger.
 
 ### Make the claim and the PersistentVolume again
 

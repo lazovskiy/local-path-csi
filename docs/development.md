@@ -32,7 +32,9 @@
 - a volume that becomes a volume of another StorageClass with its data where it is, and what
   such a migration refuses;
 - the labels of the claim and the PersistentVolume of such a volume, and the two made again
-  around its data.
+  around its data;
+- a volume that becomes a volume of a StorageClass of another pool of its node under a writing
+  pod, the way back, and a change that is called back.
 
 `e2e/kind-thin-lvm.sh` covers a pool that is a thin pool of LVM:
 
