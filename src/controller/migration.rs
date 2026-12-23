@@ -134,7 +134,7 @@ fn last_pass(client: &api::ClientRef, volume: &api::LocalPathVolume, node: &str)
 /// The migration, other than the one of `uid`, that has the volume of `volume_uid`: it has
 /// admitted the volume and has not ended. A migration that changes a StorageClass has no
 /// operation to be told by, so the list of a migration is what says the volume is taken.
-pub(super) fn holder<'a>(
+pub(crate) fn holder<'a>(
     migrations: &'a [api::LocalVolumeMigration],
     uid: &str,
     volume_uid: &str,

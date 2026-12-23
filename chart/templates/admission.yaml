@@ -5,6 +5,8 @@
        administrator approves such a volume with. */ -}}
 {{- $mark := printf "%s/restore-pv" .Values.apiGroup }}
 {{- $approval := printf "%s/restore-approved" .Values.apiGroup }}
+{{- /* The annotation that asks for the PersistentVolume of a volume that has none. */ -}}
+{{- $recreate := printf "%s/recreate-pv" .Values.apiGroup }}
 {{- /* The node of the pod a service account token belongs to: the API server puts it there. */ -}}
 {{- $node := "has(request.userInfo.extra) && 'authentication.kubernetes.io/node-name' in request.userInfo.extra ? request.userInfo.extra['authentication.kubernetes.io/node-name'][0] : ''" }}
 # RBAC cannot tell one agent from another: they share a service account. These policies can - the
@@ -99,6 +101,16 @@ spec:
         || object.metadata.?annotations[?{{ $approval | squote }}]
         == oldObject.metadata.?annotations[?{{ $approval | squote }}]
       message: an agent does not approve the restore of a volume
+    # Who asks for a PersistentVolume gives the data to a claim of the name on record.
+    - expression: >-
+        request.operation != 'CREATE'
+        || !object.metadata.?annotations[?{{ $recreate | squote }}].hasValue()
+      message: an agent does not ask for the PersistentVolume of a volume it brings back
+    - expression: >-
+        request.operation != 'UPDATE'
+        || object.metadata.?annotations[?{{ $recreate | squote }}]
+        == oldObject.metadata.?annotations[?{{ $recreate | squote }}]
+      message: an agent does not ask for the PersistentVolume of a volume
     # Where a volume has to be is for the controller to say: the node named there is given the data.
     - expression: request.operation != 'UPDATE' || object.spec == oldObject.spec
       message: an agent does not change the spec of a volume

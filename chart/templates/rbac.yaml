@@ -53,13 +53,15 @@ rules:
     verbs: [patch]
   # csi-provisioner, csi-attacher and csi-resizer: the rules of their upstream manifests. The
   # controller itself watches the PersistentVolumes, the Nodes and the Pods, and creates the
-  # PersistentVolume of a volume that was brought back from its directory.
+  # PersistentVolume of a volume that was brought back from its directory, or of one it is asked
+  # for. It labels the claim and the PersistentVolume of a volume whose StorageClass has changed:
+  # `patch` on both.
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
-    verbs: [get, list, watch, update]
+    verbs: [get, list, watch, update, patch]
   - apiGroups: [""]
     resources: [persistentvolumeclaims/status]
     verbs: [patch]

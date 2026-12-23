@@ -334,14 +334,16 @@ NAME        STATUS   CAPACITY   STORAGECLASS          STORAGE-CLASS
 data-db-0   Bound    100Gi      local-path-floating   local-thin-pinned
 ```
 
-- The labels are there while the volume is not sent anywhere, has a `spec.storageClass`, and
-  that is not the `storageClassName` of the object; otherwise they are removed. A volume that
-  never changed has none. The controller keeps them so, whoever removes them, and a claim made
-  anew for the volume gets them by the same rule.
+- The labels are there while the volume has a `spec.storageClass` that is not the
+  `storageClassName` of the object; otherwise they are removed. A volume that never changed has
+  none. The controller keeps them so, whoever removes them, and a claim made anew for the volume
+  gets them by the same rule.
+- While the volume is sent somewhere its labels are left as they are: they say what was true
+  last, and a volume that moves between nodes does not lose and get them at every move.
 - The group in the keys is the `apiGroup` of the chart.
 - A label has at most 63 characters of a limited set: a StorageClass or a pool whose name is not
   such a value is refused when the migration is resolved.
-- An event on the claim says what was done: from which StorageClass to which.
+- An event on the claim says what the labels are for, when they are put.
 
 The controller needs `patch` on PersistentVolumeClaims for it; it has it on PersistentVolumes.
 
@@ -369,8 +371,10 @@ kubectl -n prod delete statefulset db
 kubectl -n prod delete pvc data-db-0
 kubectl delete pv <pv>
 
-# Ask for the PersistentVolume again.
+# Ask for the PersistentVolume again, and wait until it is there: a claim made before it
+# would get a new, empty volume.
 kubectl annotate localpathvolume <pv> local-path-csi.domik.fi/recreate-pv=true
+kubectl wait --for=create pv/<pv> --timeout=120s
 
 # The StatefulSet makes the claim of the new StorageClass; it binds to the old data.
 kubectl apply -f db-statefulset.yaml
@@ -389,8 +393,11 @@ the claim on record. It then removes the annotation and writes an event.
 |---|---|
 | is `Ready`, has a claim on record, no PersistentVolume, and is not sent anywhere | makes the PersistentVolume |
 | has a PersistentVolume, one that is being deleted too | removes the annotation; an event says nothing was made |
-| has no claim on record | leaves the annotation; `status.message` says why: its PersistentVolume would be anybody's |
-| is `Orphaned`, `Lost`, being deleted or being migrated | leaves the annotation; `status.message` says why |
+| has no claim on record | leaves the annotation; an event says why: its PersistentVolume would be anybody's |
+| is `Orphaned`, `Lost`, being deleted or being migrated | leaves the annotation; an event says why |
+
+The reason goes to an event and not to `status.message`: the agent writes that field with every
+report.
 
 The PersistentVolume is reserved for the claim name the volume was created for. A workload that
 is to use another name has its PersistentVolume made by hand.
@@ -537,8 +544,10 @@ Not tried:
   that follows `dirMode`, the mount of a filesystem with the options of the record,
   `status.usedInodes`.
 
+- The [mark](#the-mark) and [`recreate-pv`](#bringing-the-objects-in-line) (`src/objects.rs`).
+
 Not yet: a change that takes a copy, which is refused when the migration is resolved, and with
-it `status.from`; the [mark](#the-mark); `recreate-pv`.
+it `status.from`.
 
 Where the code differs from the text above:
 

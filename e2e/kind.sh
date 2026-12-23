@@ -524,6 +524,8 @@ check "nor does it approve the restore of a volume: that is for the claim or an 
   answers "an agent does not approve the restore of a volume" "$A" "localpathvolumes/$PV" "{\"metadata\":{\"annotations\":{\"$API_GROUP/restore-approved\":\"true\"}}}"
 check "nor does it mark a volume as one that was brought back, or take the mark off one" \
   answers "an agent neither takes the mark off a volume that was brought back nor puts it on one" "$A" "localpathvolumes/$PV" "{\"metadata\":{\"labels\":{\"$API_GROUP/restore-pv\":\"true\"}}}"
+check "nor does it ask for the PersistentVolume of a volume: that gives the data to a claim" \
+  answers "an agent does not ask for the PersistentVolume of a volume" "$A" "localpathvolumes/$PV" "{\"metadata\":{\"annotations\":{\"$API_GROUP/recreate-pv\":\"true\"}}}"
 # creates_as_agent <node> <name>: an agent makes a volume of its own node - a copy of $PV under
 # another name - without the mark of a volume that was brought back; prints the answer.
 creates_as_agent() {
@@ -1272,6 +1274,79 @@ kubectl delete localvolumemigration to-floating to-open to-local to-local-again 
 kubectl delete pod classy --wait=true >/dev/null
 kubectl delete pvc classy --wait=true >/dev/null
 kubectl delete storageclass local-open >/dev/null
+
+echo "== claim and PersistentVolume of a volume of another StorageClass"
+# marked <kind> <StorageClass> <pool>: the objects of the kind that carry the labels of a volume
+# of that StorageClass and pool.
+marked() { kubectl get "$1" -l "$API_GROUP/storage-class=$2,$API_GROUP/pool=$3" -o name; }
+# unmarked <kind> <name>: the object has neither label.
+unmarked() {
+  local labels
+  labels="$(kubectl get "$1" "$2" -o jsonpath='{.metadata.name} {.metadata.labels}')" || return 1
+  ! printf '%s' "$labels" | grep -q -e "$API_GROUP/storage-class" -e "$API_GROUP/pool"
+}
+not_asked() { ! lv '{.metadata.annotations}' "$1" | grep -q "$API_GROUP/recreate-pv"; }
+claim_and_pod marked local "$A"
+check "a pod with a pinned volume starts on node A" kubectl wait pod/marked --for=condition=Ready --timeout=180s
+MARKED_PV="$(jp '{.spec.volumeName}' pvc marked)"
+pod_sh marked 'echo kept > /data/file'
+# Longer than the controller takes to look at every volume.
+sleep 15
+check "a claim of the StorageClass of its volume has no labels of it" unmarked pvc marked
+check "nor has the PersistentVolume" unmarked pv "$MARKED_PV"
+to_class mark-floating marked local-floating
+check "the volume becomes one of another StorageClass" eventually 120 is = Succeeded lvmig '{.status.phase}' mark-floating
+check "its claim says so in labels: it cannot name another StorageClass" eventually 60 is = persistentvolumeclaim/marked marked pvc local-floating default
+check "and so does its PersistentVolume" eventually 60 is = "persistentvolume/$MARKED_PV" marked pv local-floating default
+check "both name the StorageClass of before" is = local/local sh -c "kubectl get pvc marked -o 'jsonpath={.spec.storageClassName}/'; kubectl get pv $MARKED_PV -o 'jsonpath={.spec.storageClassName}'"
+check "an event of the claim says what the labels are for" eventually 30 sh -c "kubectl get events --field-selector reason=StorageClassLabelled,involvedObject.kind=PersistentVolumeClaim,involvedObject.name=marked -o 'jsonpath={.items[*].message}' | grep -q 'the volume is of StorageClass local-floating, in pool default'"
+kubectl label pvc marked "$API_GROUP/storage-class-" >/dev/null
+kubectl label pv "$MARKED_PV" "$API_GROUP/pool-" >/dev/null
+check "a label that was taken off the claim is put back" eventually 60 is = persistentvolumeclaim/marked marked pvc local-floating default
+check "and one taken off the PersistentVolume" eventually 60 is = "persistentvolume/$MARKED_PV" marked pv local-floating default
+to_class mark-local marked local
+check "the volume becomes one of the StorageClass its claim names" eventually 120 is = Succeeded lvmig '{.status.phase}' mark-local
+check "the labels are taken off the claim" eventually 60 unmarked pvc marked
+check "and off the PersistentVolume" eventually 60 unmarked pv "$MARKED_PV"
+kubectl label pvc marked "$API_GROUP/storage-class=local-floating" "$API_GROUP/pool=default" >/dev/null
+check "labels put by hand on a claim of the StorageClass of its volume are taken off" eventually 60 unmarked pvc marked
+kubectl label pv "$MARKED_PV" "$API_GROUP/storage-class=local-floating" "$API_GROUP/pool=default" >/dev/null
+check "and so are those put on its PersistentVolume" eventually 60 unmarked pv "$MARKED_PV"
+
+# The objects made again around the data, for a cluster where they have to name the StorageClass.
+to_class mark-again marked local-floating
+check "the volume is of the other StorageClass again" eventually 120 is = Succeeded lvmig '{.status.phase}' mark-again
+check "and its claim says so" eventually 60 is = persistentvolumeclaim/marked marked pvc local-floating default
+kubectl annotate localpathvolume "$MARKED_PV" "$API_GROUP/recreate-pv=true" >/dev/null
+check "a request for the PersistentVolume of a volume that has one is taken off" eventually 60 not_asked "$MARKED_PV"
+check "an event says that nothing was made" eventually 30 event PersistentVolumeExists "PersistentVolume $MARKED_PV exists"
+MARKED_PV_UID="$(jp '{.metadata.uid}' pv "$MARKED_PV")"
+kubectl patch pv "$MARKED_PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null
+kubectl delete pod marked --wait=true >/dev/null
+kubectl delete pvc marked --wait=true >/dev/null
+kubectl delete pv "$MARKED_PV" --wait=true --timeout=120s >/dev/null
+check "the claim and the PersistentVolume are gone" sh -c "! kubectl get pvc marked && ! kubectl get pv $MARKED_PV"
+check "the volume stays, with its data" sh -c "sleep 5; test \"\$(kubectl get localpathvolume $MARKED_PV -o 'jsonpath={.status.phase}')\" = Ready && docker exec $A cat /mnt/local-path-csi/volumes/$MARKED_PV/data/file | grep -q kept"
+check "nobody makes its PersistentVolume unasked" gone pv "$MARKED_PV"
+kubectl annotate localpathvolume "$MARKED_PV" "$API_GROUP/recreate-pv=true" >/dev/null
+check "asked for, the PersistentVolume is made again" kubectl wait --for=create "pv/$MARKED_PV" --timeout=120s
+check "it is another object" test "$(jp '{.metadata.uid}' pv "$MARKED_PV")" != "$MARKED_PV_UID"
+check "of the StorageClass the volume is of, kept when released, reserved for the claim on record" is = "local-floating/Retain/default/marked/" jp '{.spec.storageClassName}/{.spec.persistentVolumeReclaimPolicy}/{.spec.claimRef.namespace}/{.spec.claimRef.name}/{.spec.claimRef.uid}' pv "$MARKED_PV"
+check "the request is taken off" eventually 60 not_asked "$MARKED_PV"
+check "an event says what was made" eventually 30 event PersistentVolumeRecreated "PersistentVolume $MARKED_PV is made again with StorageClass local-floating"
+claim_and_pod marked local-floating "$A"
+check "a claim of the new StorageClass with the old name gets the volume" eventually 120 is = "$MARKED_PV" jp '{.spec.volumeName}' pvc marked
+check "its pod starts" kubectl wait pod/marked --for=condition=Ready --timeout=180s
+check "on the data of before" is = kept pod_sh marked 'cat /data/file'
+check "the claim names the StorageClass the volume is of" is = local-floating jp '{.spec.storageClassName}' pvc marked
+sleep 15
+check "so it needs no labels" unmarked pvc marked
+check "nor does the PersistentVolume" unmarked pv "$MARKED_PV"
+kubectl patch pv "$MARKED_PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' >/dev/null
+kubectl delete localvolumemigration mark-floating mark-local mark-again --wait=true >/dev/null
+kubectl delete pod marked --wait=true >/dev/null
+kubectl delete pvc marked --wait=true >/dev/null
+check "set back to Delete, the PersistentVolume made again goes with its claim, and the volume with it" eventually 120 gone localpathvolume "$MARKED_PV"
 
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
