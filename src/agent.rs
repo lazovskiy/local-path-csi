@@ -463,7 +463,11 @@ async fn report_node(
                     .address
                     .as_ref()
                     .map(|_| transport.identity.certificate_pem().to_string()),
-                capabilities: vec![api::CAPABILITY_OPERATIONS.to_string(), api::CAPABILITY_PARTS.to_string()],
+                capabilities: vec![
+                    api::CAPABILITY_OPERATIONS.to_string(),
+                    api::CAPABILITY_PARTS.to_string(),
+                    api::CAPABILITY_CLASSES.to_string(),
+                ],
             };
             match report(&node, &nodes, &cluster_nodes, &status).await {
                 Ok(()) => {
@@ -872,11 +876,15 @@ impl Agent {
 
         let in_place = matches!(phase, api::Phase::Ready | api::Phase::Orphaned);
         let capacity_bytes = if in_place { Some(volume.spec.size_bytes) } else { current.capacity_bytes };
-        let used_bytes = match pool.filter(|_| in_place) {
+        // The files are counted by a pool that limits them, and by no other: a count of zero
+        // would say that the volume is empty.
+        let (used_bytes, used_inodes) = match pool.filter(|_| in_place) {
             Some(pool) if measure || current.used_bytes.is_none() => {
-                on_disk(pool, with(&name, |b, n| b.usage(n))).await?.map(|usage| usage.used_bytes)
+                let counts_files = pool.pool().quota && pool.blocks().is_none();
+                let usage = on_disk(pool, with(&name, |b, n| b.usage(n))).await?;
+                (usage.map(|usage| usage.used_bytes), usage.filter(|_| counts_files).map(|usage| usage.used_inodes))
             }
-            _ => current.used_bytes,
+            _ => (current.used_bytes, current.used_inodes),
         };
         let waiting = matches!(action, Action::Wait(_));
         let now = Time(k8s_openapi::jiff::Timestamp::now());
@@ -884,6 +892,7 @@ impl Agent {
         let changed = current.phase != Some(phase)
             || current.capacity_bytes != capacity_bytes
             || current.used_bytes != used_bytes
+            || current.used_inodes != used_inodes
             || current.message != message
             || current.reported_by.as_deref() != Some(self.node.as_str())
             || volume.condition(api::READY) != Some(&ready);
@@ -892,7 +901,8 @@ impl Agent {
             let others = current.conditions.iter().filter(|condition| condition.type_ != api::READY);
             let conditions: Vec<&Condition> = others.chain([&ready]).collect();
             let patch = json!({"status": {
-                "phase": phase, "capacityBytes": capacity_bytes, "usedBytes": used_bytes, "message": message,
+                "phase": phase, "capacityBytes": capacity_bytes, "usedBytes": used_bytes,
+                "usedInodes": used_inodes, "message": message,
                 "reportedBy": self.node, "conditions": conditions,
             }});
             self.volumes.patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch)).await?;

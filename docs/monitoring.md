@@ -46,7 +46,7 @@ Every agent metric has the `node` label.
 | `local_path_csi_volume_moving` | `1` for a volume on its way to another node: sent there, or copied there by a migration while its pods run. Labels: `persistentvolume`, `namespace`, `persistentvolumeclaim`, `source`, `target` and `state` (`Pending`, `Migrating`, `Queued`, `Copying`, `Copied`, `Failed`). `Migrating`: a migration waits for the pods to let the volume go. |
 | `local_path_csi_volume_moving_received_bytes` | What has arrived of a volume on its way. The same labels without `state`. Absent in a pool without quota. |
 | `local_path_csi_volumes` | Volumes by `node`, `pool`, `mobility` and `phase`. |
-| `local_path_csi_migration` | `1` for every `LocalVolumeMigration`. Labels: `namespace`, `name`, `target` and `phase` (`Pending` until it is admitted). |
+| `local_path_csi_migration` | `1` for every `LocalVolumeMigration`. Labels: `namespace`, `name`, `target` (the node, or the StorageClass of a migration that names one) and `phase` (`Pending` until it is admitted). |
 | `local_path_csi_migration_downtime_seconds` | Seconds from the cutover of a migration to the handover of its volumes. |
 | `local_path_csi_pool_allocated_bytes` | Total size of the volumes of a pool, including the volumes on their way to the node and the ones a warm copy (`LocalCSIAgentOperation` of type `Copy`) is made of on the node. |
 | `local_path_csi_pool_free_bytes` | Free space of a pool as reported to the scheduler. |

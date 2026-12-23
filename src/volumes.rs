@@ -148,6 +148,16 @@ fn write_passport(dir: &Path, passport: &str) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
+/// Whether the passport the volume directory `dir` has names another `dirMode` than `passport`,
+/// the one it is about to get. A directory without a passport that can be read has none to
+/// differ from.
+fn mode_changed(dir: &Path, passport: &str) -> bool {
+    // The mode, not its spelling: 770 and 0770 are one.
+    let mode = |passport: &str| crate::api::Passport::parse(passport).and_then(|passport| passport.spec.mode());
+    let kept = fs::read_to_string(dir.join(PASSPORT)).ok().and_then(|kept| mode(&kept));
+    matches!((kept, mode(passport)), (Some(kept), Some(wanted)) if kept != wanted)
+}
+
 /// Creates the volume directory if it is missing and brings its limits and passport in line with
 /// `params`. Safe to repeat. `pools` and `project_id_base` are where a new project id comes from.
 pub fn ensure(
@@ -163,6 +173,10 @@ pub fn ensure(
     if !data.is_dir() {
         fs::create_dir(&data)?;
         // create_dir applies the umask; the mode is part of the contract with the pod.
+        fs::set_permissions(&data, fs::Permissions::from_mode(params.mode))?;
+    } else if mode_changed(&dir, params.passport) {
+        // The volume has become one of another StorageClass. Otherwise the mode is left as it
+        // is: what a pod made of the root of its volume is its own.
         fs::set_permissions(&data, fs::Permissions::from_mode(params.mode))?;
     }
     if pool.quota {
@@ -444,6 +458,42 @@ mod tests {
         assert_eq!(fs::metadata(&data).unwrap().permissions().mode() & 0o7777, 0o770);
         assert_eq!(fs::read_to_string(pool.path.join("volumes/pv-1/volume.json")).unwrap(), "{\"pool\":\"create\"}");
         assert!(exists(&pool, "pv-1"));
+        fs::remove_dir_all(&pool.path).unwrap();
+    }
+
+    /// The passport of volume pv-1 with `dir_mode`.
+    fn passport_with(dir_mode: &str) -> String {
+        let spec = serde_json::json!({"pool": "mode", "sizeBytes": 1 << 30, "node": "a", "dirMode": dir_mode});
+        crate::api::Passport { name: "pv-1".into(), spec: serde_json::from_value(spec).unwrap(), moves: 0 }.to_json()
+    }
+
+    #[test]
+    fn mode_of_the_root_follows_a_dir_mode_that_has_changed_and_nothing_else() {
+        let pool = plain_pool("mode");
+        let pools = std::slice::from_ref(&pool);
+        let mode = || fs::metadata(data_dir(&pool, "pv-1")).unwrap().permissions().mode() & 0o7777;
+        let kept = |dir_mode: &str, mode: u32| {
+            let passport = passport_with(dir_mode);
+            ensure(pools, 1000, &pool, "pv-1", &Params { limits: quota::Limits::default(), mode, passport: &passport })
+                .unwrap();
+        };
+        kept("0770", 0o770);
+        assert_eq!(mode(), 0o770);
+        // What a pod makes of the root of its volume stays, pass after pass.
+        fs::set_permissions(data_dir(&pool, "pv-1"), fs::Permissions::from_mode(0o700)).unwrap();
+        kept("0770", 0o770);
+        assert_eq!(mode(), 0o700);
+        // The volume becomes one of a StorageClass with another dirMode.
+        kept("0750", 0o750);
+        assert_eq!(mode(), 0o750);
+        assert_eq!(passport(&pool, "pv-1").unwrap(), passport_with("0750"));
+        // Once: the passport says the new mode from then on.
+        fs::set_permissions(data_dir(&pool, "pv-1"), fs::Permissions::from_mode(0o700)).unwrap();
+        kept("0750", 0o750);
+        assert_eq!(mode(), 0o700);
+        // Another spelling of the mode is not another mode.
+        kept("750", 0o750);
+        assert_eq!(mode(), 0o700);
         fs::remove_dir_all(&pool.path).unwrap();
     }
 

@@ -4,6 +4,9 @@ A `LocalVolumeMigration` moves volumes and the pods that use them to another nod
 copied while the pods run; the pods are stopped only for the last pass of the copy. For how the
 migration is built, see the [design](design/migration.md).
 
+A migration can also leave the volumes on their node and make them volumes of
+[another StorageClass](#a-volume-of-another-storageclass).
+
 What can be migrated:
 
 - `Pinned` and `Floating` volumes whose pods belong to a controller that starts them again: a
@@ -36,11 +39,15 @@ kubectl -n prod describe lvmig move-db        # the events tell every step
 |---|---|
 | `claims` | Claims of the namespace to move. |
 | `podSelector` | Pods of the namespace whose claims of this driver to move. Set either this or `claims`, not both. |
-| `targetNode` | The node to move to. Required. |
+| `targetNode` | The node to move to. Set either this or `targetStorageClass`. |
+| `targetStorageClass` | The StorageClass of this driver the volumes are to be of, on the node they are on. See [A volume of another StorageClass](#a-volume-of-another-storageclass). |
 | `cutoverTimeout` | How long the pods may take to stop after they are evicted, for example `30s`, `30m`, `1h`. Default `30m`. After that the migration is called back. |
 | `parallelism` | How many parts of a volume are copied at the same time, `1` to `64`. Default: `transfer.parallelism` of the chart. See [Transfer settings](floating-volumes.md#transfer-settings) for what comes in parts. |
 
 The spec cannot be changed. To change a migration, delete it and create another.
+
+What follows, up to [A volume of another StorageClass](#a-volume-of-another-storageclass), is
+about a migration to a node.
 
 The volumes of a pod move together. If `claims` leaves out a claim of this driver that one of the
 pods also uses, the migration is refused and the message names that claim. With `podSelector`,
@@ -114,7 +121,77 @@ Once one volume of a migration is handed over, there is no way back. If you dele
 then, the controller hands over its other volumes as well: the volumes of a pod are never split
 between two nodes.
 
+## A volume of another StorageClass
+
+A migration with `targetStorageClass` makes its volumes volumes of another StorageClass of the
+driver. The volumes stay on their nodes.
+
+```yaml
+apiVersion: local-path-csi.domik.fi/v1alpha1
+kind: LocalVolumeMigration
+metadata:
+  name: db-floating
+  namespace: prod
+spec:
+  claims: [data-db-0]
+  targetStorageClass: local-path-floating
+```
+
+This version changes a StorageClass only where the data stays as it is: the new StorageClass
+names the pool of the volume and, in a [thin pool of LVM](thin-lvm.md), its filesystem. Nothing
+is copied and no pod is stopped. A migration to a StorageClass of another pool or with another
+filesystem is refused.
+
+The volume becomes what a new volume of the StorageClass would be:
+
+| Of the StorageClass | The volume |
+|---|---|
+| `mobility` | follows its pods to other nodes or stays, from then on |
+| `dirMode` | has that mode on its root; files and directories below are left as they are |
+| `inodesPerGiB` | has that limit of files |
+| `deleteGracePeriod` | is kept in the trash that long when it is deleted |
+| `mountOptions`, in a thin pool | is mounted with them from the next mount on |
+
+The size, the access mode and the claim of the volume stay. `reclaimPolicy` and
+`allowVolumeExpansion` do not change: Kubernetes reads them of the PersistentVolume and of the
+StorageClass the claim names.
+
+The PersistentVolumeClaim and the PersistentVolume cannot be changed and still name the
+StorageClass the volume was made with. The StorageClass it is of is `spec.storageClass` of its
+`LocalPathVolume`:
+
+```sh
+kubectl get localpathvolume <pv> -o jsonpath='{.spec.storageClass}'
+```
+
+The migration is `Succeeded` when the agent of the node keeps the volume by its new description.
+A volume that is of the StorageClass already has nothing to do. A migration back to the
+StorageClass the volume was made with undoes the change.
+
+The rule that the volumes of a pod move together does not hold here: the pods stay on their
+node, and a pod may have one volume changed and another not.
+
+Such a migration fails at once when:
+
+- it names `targetNode` as well;
+- the StorageClass does not exist or is of another provisioner;
+- a volume like this one could not be created with the StorageClass: a block volume in a pool of
+  directories, `inodesPerGiB` or an unknown filesystem in a thin pool, an unknown parameter;
+- the pool of the StorageClass is not `Ready` on the node of the volume;
+- the volume has more files than `inodesPerGiB` of the StorageClass lets a volume of its size
+  have;
+- the name of the StorageClass or of its pool is not a value a label can have: at most 63
+  letters, digits, `-`, `_` and `.`, with a letter or a digit first and last;
+- a volume is not ready, is being deleted, is on its way to another node, is migrated by another
+  migration, or was brought back from its directory and waits for approval;
+- the agent of the node of a volume does not report, or runs an older version;
+- the data would have to be copied.
+
 ## Permissions
 
 The chart adds the right to create and delete `LocalVolumeMigration` objects to the roles `admin`
 and `edit` of the cluster, and the right to read them to `view`.
+
+Who may create a migration may make a volume of the namespace a volume of any StorageClass of the
+driver. A ResourceQuota that counts claims by StorageClass counts them by the StorageClass they
+name, which a migration does not change.

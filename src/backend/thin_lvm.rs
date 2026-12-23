@@ -484,6 +484,18 @@ impl ThinLvm {
                 })?;
             }
         }
+        // The volume has become one of another StorageClass, with another mode of its root. The
+        // tag is written after the mode: stopped between the two, this is done again.
+        // The mode, not its spelling: 770 and 0770 are one.
+        let octal = |tags: &[String]| tagged(tags, TAG_MODE).and_then(|mode| u32::from_str_radix(mode, 8).ok());
+        let (kept, wanted) = (octal(&current.tags), octal(tags));
+        let mode = wanted.filter(|wanted| kept.is_some_and(|kept| kept != *wanted));
+        if let (Some(mode), Some(filesystem)) = (mode, tagged(&current.tags, TAG_FILESYSTEM)) {
+            let device = self.device(&current)?;
+            self.privately(volume, &device, filesystem, |at| {
+                std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode))
+            })?;
+        }
         let (add, remove) = tag_changes(&current.tags, tags);
         self.retag(&self.path(name), &add, &remove)
     }

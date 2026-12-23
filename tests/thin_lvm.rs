@@ -1498,3 +1498,48 @@ fn pass_in_parts_that_lost_a_part_leaves_a_copy_that_starts_anew() {
     source.remove(volume).unwrap();
     remove_pool("pool-lost");
 }
+
+/// A volume becomes one of a StorageClass with another `dirMode`: the root of its filesystem
+/// gets the mode, once, whether a pod has the volume mounted or not.
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn mode_of_the_root_follows_a_dir_mode_that_has_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let backend = backend();
+    let volume = "pv-mode";
+    let mut made = passport(volume, "ext4", 64 * MIB, &[]);
+    let kept = |made: &api::Passport, mode: u32| {
+        let limits = quota::Limits { bytes: made.spec.size_bytes, inodes: 0 };
+        backend.ensure(&made.name, &Params { limits, mode, passport: &made.to_json() }).unwrap();
+    };
+    kept(&made, 0o750);
+    let at = target(volume);
+    let mode = |at: &Path| fs::metadata(at).unwrap().permissions().mode() & 0o7777;
+    publish(&backend, volume, &at, false, &[]).unwrap();
+    assert_eq!(mode(&at), 0o750);
+    // What a pod makes of the root of its volume stays, pass after pass.
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o700)).unwrap();
+    kept(&made, 0o750);
+    assert_eq!(mode(&at), 0o700);
+
+    // With the volume mounted by a pod.
+    made.spec.dir_mode = "0711".into();
+    kept(&made, 0o711);
+    assert_eq!(mode(&at), 0o711);
+    let read = api::Passport::parse(&backend.passport(volume).unwrap()).unwrap();
+    assert_eq!(read.spec.dir_mode, "0711");
+    // Once: the logical volume says the new mode from then on.
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o700)).unwrap();
+    kept(&made, 0o711);
+    assert_eq!(mode(&at), 0o700);
+    unpublish(&at);
+
+    // With nothing mounted.
+    made.spec.dir_mode = "0770".into();
+    kept(&made, 0o770);
+    assert!(backend.mounted_at(&mountinfo(), volume).is_empty(), "the mount of the agent is over");
+    publish(&backend, volume, &at, false, &[]).unwrap();
+    assert_eq!(mode(&at), 0o770);
+    unpublish(&at);
+    backend.remove(volume).unwrap();
+}

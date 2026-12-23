@@ -530,4 +530,20 @@ Not tried:
 
 ## What is implemented
 
-Nothing of this document yet.
+- `targetStorageClass` of a migration, the description of a volume as a volume of the
+  StorageClass, and every refusal of [What the user writes](#what-the-user-writes) but the one of
+  two directory pools of one path.
+- A change without a copy: the write of `spec`, the capability `classes`, the mode of the root
+  that follows `dirMode`, the mount of a filesystem with the options of the record,
+  `status.usedInodes`.
+
+Not yet: a change that takes a copy, which is refused when the migration is resolved, and with
+it `status.from`; the [mark](#the-mark); `recreate-pv`.
+
+Where the code differs from the text above:
+
+- A migration of several volumes is refused whole when one of them takes a copy, so there is no
+  order between the volumes that are copied and those that are not.
+- A volume has more files than the StorageClass lets when it has more than the limit of its
+  size: the count is of the last measurement of the agent, not taken when the migration is
+  resolved.

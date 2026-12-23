@@ -93,6 +93,12 @@ pub trait Volumes: Send + Sync + 'static {
         volume: &api::LocalPathVolume,
         node: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Makes `spec` the description of the volume, whole: what it has and `spec` has not goes.
+    fn set_description(
+        &self,
+        volume: &api::LocalPathVolume,
+        spec: &api::LocalPathVolumeSpec,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Hands the volume over to `node`, which has a complete copy: from now on the data is there.
     fn commit_move(
         &self,
@@ -193,6 +199,28 @@ pub trait Migrations: Send + Sync + 'static {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<PersistentVolume>, StoreError>> + Send;
+    /// The StorageClass of the name, of whatever provisioner.
+    fn storage_class(&self, name: &str) -> impl Future<Output = Result<Option<StorageClass>, StoreError>> + Send;
+}
+
+/// A StorageClass, as far as the description of a volume goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageClass {
+    pub provisioner: String,
+    pub parameters: BTreeMap<String, String>,
+    pub mount_options: Vec<String>,
+}
+
+/// The merge patch that makes `new` the spec of a volume whose spec is `old`: every field of
+/// `new`, and nothing for the fields `old` has and `new` leaves out.
+fn description_patch(old: &api::LocalPathVolumeSpec, new: &api::LocalPathVolumeSpec) -> serde_json::Value {
+    let (old, mut new) = (json!(old), json!(new));
+    if let (Some(old), Some(new)) = (old.as_object(), new.as_object_mut()) {
+        for field in old.keys() {
+            new.entry(field.clone()).or_insert(serde_json::Value::Null);
+        }
+    }
+    json!({"spec": new})
 }
 
 /// A Node of the cluster, as far as the placement of volumes goes.
@@ -778,6 +806,14 @@ impl Volumes for KubeStore {
         self.patch_unchanged(volume, Part::Spec, json!({"spec": {"node": node}})).await
     }
 
+    async fn set_description(
+        &self,
+        volume: &api::LocalPathVolume,
+        spec: &api::LocalPathVolumeSpec,
+    ) -> Result<bool, StoreError> {
+        self.patch_unchanged(volume, Part::Spec, description_patch(&volume.spec, spec)).await
+    }
+
     async fn commit_move(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
         // What the agent of the former node reported does not describe the copy on the new one.
         // `transfer` is where agents of earlier versions reported a copy.
@@ -919,6 +955,15 @@ impl Migrations for KubeStore {
 
     async fn persistent_volume(&self, name: &str) -> Result<Option<PersistentVolume>, StoreError> {
         Ok(self.caches.persistent_volumes.get(&ObjectRef::new(name)).map(|volume| volume.as_ref().clone()))
+    }
+
+    async fn storage_class(&self, name: &str) -> Result<Option<StorageClass>, StoreError> {
+        let classes: Api<k8s_openapi::api::storage::v1::StorageClass> = Api::all(self.client.clone());
+        Ok(classes.get_opt(name).await?.map(|class| StorageClass {
+            provisioner: class.provisioner,
+            parameters: class.parameters.unwrap_or_default(),
+            mount_options: class.mount_options.unwrap_or_default(),
+        }))
     }
 }
 
@@ -1188,6 +1233,8 @@ pub mod memory {
         pub claims: Mutex<BTreeMap<(String, String), String>>,
         /// PersistentVolume of bound claims, by (namespace, name).
         pub bound: Mutex<BTreeMap<(String, String), String>>,
+        /// The StorageClasses of the cluster, by name.
+        pub classes: Mutex<BTreeMap<String, StorageClass>>,
         /// Attachments the cluster has given up on, as (volume, node).
         pub unwanted: Mutex<BTreeSet<(String, String)>>,
         pub operations: Mutex<BTreeMap<String, api::LocalCSIAgentOperation>>,
@@ -1477,6 +1524,21 @@ pub mod memory {
             self.update_unchanged(volume, |v| v.spec.node = node.to_string())
         }
 
+        async fn set_description(
+            &self,
+            volume: &api::LocalPathVolume,
+            spec: &api::LocalPathVolumeSpec,
+        ) -> Result<bool, StoreError> {
+            round_trip().await;
+            self.interfere();
+            // Through the patch the API server gets: a field it would keep is kept here.
+            let patch = description_patch(&volume.spec, spec);
+            let mut merged = json!(volume.spec);
+            json_patch::merge(&mut merged, &patch["spec"]);
+            let merged: api::LocalPathVolumeSpec = serde_json::from_value(merged).expect("a spec, patched with one");
+            self.update_unchanged(volume, |v| v.spec = merged)
+        }
+
         async fn commit_move(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
             round_trip().await;
             self.interfere();
@@ -1680,6 +1742,11 @@ pub mod memory {
         async fn persistent_volume(&self, name: &str) -> Result<Option<PersistentVolume>, StoreError> {
             round_trip().await;
             Ok(self.persistent_volume_named(name))
+        }
+
+        async fn storage_class(&self, name: &str) -> Result<Option<StorageClass>, StoreError> {
+            round_trip().await;
+            Ok(self.classes.lock().unwrap().get(name).cloned())
         }
     }
 
