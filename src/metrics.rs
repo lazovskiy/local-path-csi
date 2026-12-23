@@ -475,7 +475,8 @@ pub fn migrations(migrations: &[api::LocalVolumeMigration]) -> String {
         vec![
             ("namespace", migration.metadata.namespace.clone().unwrap_or_default()),
             ("name", migration.metadata.name.clone().unwrap_or_default()),
-            ("target", migration.spec.target_node.clone()),
+            // The node, or the StorageClass of a migration that names one.
+            ("target", migration.spec.target_storage_class.clone().unwrap_or(migration.spec.target_node.clone())),
         ]
     };
     page.family(

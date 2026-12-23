@@ -1180,6 +1180,99 @@ check "node A keeps no list of a pass that is over" eventually 30 is = 0 lists_l
 kubectl delete pod wide-roam --wait=true >/dev/null
 kubectl delete pvc wide-roam --wait=true >/dev/null
 
+echo "== volume that becomes a volume of another StorageClass with its data where it is"
+# to_class <migration> <claim> <StorageClass> [more of the spec]
+to_class() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: $API_GROUP/v1alpha1
+kind: LocalVolumeMigration
+metadata: {name: $1}
+spec:
+  claims: [$2]
+  targetStorageClass: $3
+  ${4:-}
+YAML
+}
+# A pod that uses the claim of another pod's name: the claim is not made anew.
+pod_of() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: $1}
+spec:
+  terminationGracePeriodSeconds: 1
+  nodeSelector: {kubernetes.io/hostname: $3}
+  securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 2000}
+  containers:
+    - {name: app, image: "busybox:1.37", command: [sleep, infinity], volumeMounts: [{name: data, mountPath: /data}]}
+  volumes: [{name: data, persistentVolumeClaim: {claimName: $2}}]
+YAML
+}
+root_mode() { node_sh "$1" "stat -c %a /mnt/local-path-csi/volumes/$2/data"; }
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: local-open}
+provisioner: $DRIVER_NAME
+parameters: {pool: default, mobility: Floating, dirMode: "0755", inodesPerGiB: "100000"}
+volumeBindingMode: WaitForFirstConsumer
+YAML
+claim_and_pod classy local "$A"
+check "a pod with a pinned volume starts on node A" kubectl wait pod/classy --for=condition=Ready --timeout=180s
+CLASSY_PV="$(jp '{.spec.volumeName}' pvc classy)"
+CLASSY_POD="$(jp '{.metadata.uid}' pod classy)"
+pod_sh classy 'echo kept > /data/file'
+CLASSY_MODE="$(root_mode "$A" "$CLASSY_PV")" || true
+
+to_class to-floating classy local-floating
+check "a migration to a StorageClass of the same pool succeeds" eventually 120 is = Succeeded lvmig '{.status.phase}' to-floating
+check "kubectl shows the StorageClass as its target" sh -c "kubectl get localvolumemigration to-floating --no-headers | grep -q ' local-floating '"
+check "no pod was stopped for it" is = "0/$CLASSY_POD" sh -c "kubectl get localvolumemigration to-floating -o 'jsonpath={.status.downtimeSeconds}/'; kubectl get pod classy -o 'jsonpath={.metadata.uid}'"
+check "nothing was asked of an agent" is = 0 count kubectl get localcsiagentoperations -l "$API_GROUP/volume=$CLASSY_PV" --no-headers
+check "the volume is of the StorageClass and follows its pods" is = "local-floating/Floating/default" lv '{.spec.storageClass}/{.spec.mobility}/{.spec.pool}' "$CLASSY_PV"
+check "the agent keeps it by the new record" eventually 60 provisioned "$CLASSY_PV"
+check "and has written that next to the data" eventually 60 node_sh "$A" "grep -q '\"storageClass\": \"local-floating\"' /mnt/local-path-csi/volumes/$CLASSY_PV/volume.json"
+check "the claim names the StorageClass it was made with" is = local jp '{.spec.storageClassName}' pvc classy
+check "an event of the migration says what was done" event StorageClassChanged "claim classy is of StorageClass local-floating now"
+check "the metric of the migration names the StorageClass" eventually 30 is = 1 metric controller "" "local_path_csi_migration{namespace=\"default\",name=\"to-floating\",target=\"local-floating\",phase=\"Succeeded\"}"
+
+# What mobility Floating gives: the volume goes after a pod that can run on the other node only.
+kubectl delete pod classy --wait=true >/dev/null
+pod_of classy classy "$B"
+check "the volume that became floating follows its pod to node B" kubectl wait pod/classy --for=condition=Ready --timeout=300s
+check "with its data" is = kept pod_sh classy 'cat /data/file'
+check "and is there" is = "$B/$B" lv '{.spec.node}/{.status.node}' "$CLASSY_PV"
+
+# Another mode of the root, a limit of files, and a StorageClass made after the volume.
+to_class to-open classy local-open
+check "a migration to a StorageClass with another dirMode succeeds" eventually 120 is = Succeeded lvmig '{.status.phase}' to-open
+check "the root of the volume has the mode of the StorageClass" eventually 60 is = 755 root_mode "$B" "$CLASSY_PV"
+check "it had the mode of the one before" test "$CLASSY_MODE" != 755
+check "the volume has the limit of files of the StorageClass" is = 100000 lv '{.spec.inodesPerGiB}' "$CLASSY_PV"
+check "the pod kept running" is = Running jp '{.status.phase}' pod classy
+
+# Back to the StorageClass it was made with: pinned again.
+to_class to-local classy local
+check "a migration back succeeds" eventually 120 is = Succeeded lvmig '{.status.phase}' to-local
+check "the volume is pinned again, with no limit of files" is = "local/Pinned/0" lv '{.spec.storageClass}/{.spec.mobility}/{.spec.inodesPerGiB}' "$CLASSY_PV"
+to_class to-local-again classy local
+check "a migration to the StorageClass the volume is of has nothing to do" eventually 60 is = Succeeded lvmig '{.status.phase}' to-local-again
+
+# What is refused.
+to_class to-plain classy local-plain
+check "a migration to a StorageClass of another pool is refused: it takes a copy" eventually 60 is = Failed lvmig '{.status.phase}' to-plain
+check "with the reason" sh -c "kubectl get localvolumemigration to-plain -o 'jsonpath={.status.message}' | grep -q 'would have its data copied'"
+to_class to-none classy no-such-class
+check "a migration to a StorageClass there is none of is refused" eventually 60 is = Failed lvmig '{.status.phase}' to-none
+to_class to-both classy local-floating "targetNode: $A"
+check "a migration that names a node and a StorageClass is refused" eventually 60 is = Failed lvmig '{.status.phase}' to-both
+check "the volume is as it was" is = "local/Pinned/default" lv '{.spec.storageClass}/{.spec.mobility}/{.spec.pool}' "$CLASSY_PV"
+check "and its pod has its data" is = kept pod_sh classy 'cat /data/file'
+kubectl delete localvolumemigration to-floating to-open to-local to-local-again to-plain to-none to-both --wait=true >/dev/null
+kubectl delete pod classy --wait=true >/dev/null
+kubectl delete pvc classy --wait=true >/dev/null
+kubectl delete storageclass local-open >/dev/null
+
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
   kubectl get localpathnodes,localpathvolumes,pv,pvc,pods -A -o wide 2>&1 | tail -40

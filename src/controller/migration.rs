@@ -131,7 +131,29 @@ fn last_pass(client: &api::ClientRef, volume: &api::LocalPathVolume, node: &str)
 }
 
 /// Whether the pod has not finished: it runs, or is to.
-fn alive(pod: &Pod) -> bool {
+/// The migration, other than the one of `uid`, that has the volume of `volume_uid`: it has
+/// admitted the volume and has not ended. A migration that changes a StorageClass has no
+/// operation to be told by, so the list of a migration is what says the volume is taken.
+pub(super) fn holder<'a>(
+    migrations: &'a [api::LocalVolumeMigration],
+    uid: &str,
+    volume_uid: &str,
+) -> Option<&'a api::LocalVolumeMigration> {
+    migrations.iter().find(|other| {
+        let Some(status) = other.status.as_ref() else { return false };
+        other.metadata.uid.as_deref().unwrap_or_default() != uid
+            && !matches!(status.phase, None | Some(api::MigrationPhase::Succeeded | api::MigrationPhase::Failed))
+            && status.volumes.iter().any(|volume| volume.volume_uid == volume_uid)
+    })
+}
+
+/// Why a volume `other` has is not taken by another migration.
+pub(super) fn held_by(other: &api::LocalVolumeMigration) -> String {
+    let of = other.metadata.namespace.as_deref().map(|ns| format!("{ns}/")).unwrap_or_default();
+    format!("is being migrated by LocalVolumeMigration {of}{}", other.metadata.name.as_deref().unwrap_or_default())
+}
+
+pub(super) fn alive(pod: &Pod) -> bool {
     let phase = pod.status.as_ref().and_then(|status| status.phase.as_deref());
     !matches!(phase, Some("Succeeded" | "Failed"))
 }
@@ -176,7 +198,7 @@ fn unmovable(pod: &Pod) -> Option<String> {
 }
 
 /// A list for people: `a, b and c`.
-fn listed<T: AsRef<str>>(items: &[T]) -> String {
+pub(super) fn listed<T: AsRef<str>>(items: &[T]) -> String {
     match items {
         [] => String::new(),
         [one] => one.as_ref().to_string(),
@@ -228,6 +250,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         if migration.metadata.deletion_timestamp.is_some() {
             return Ok(());
         }
+        if let Some(class) = migration.spec.target_storage_class.as_deref() {
+            return self.change_class(migration, class, now).await;
+        }
         match migration.status.as_ref().and_then(|status| status.phase) {
             None => self.admit(migration, now).await,
             Some(api::MigrationPhase::Precopying) => self.precopy(migration, now).await,
@@ -240,7 +265,7 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
 
     /// Writes the status; `false` when the migration changed meanwhile, and the step is taken
     /// anew on the next pass.
-    async fn write(
+    pub(super) async fn write(
         &self,
         migration: &api::LocalVolumeMigration,
         status: api::LocalVolumeMigrationStatus,
@@ -250,7 +275,7 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
 
     /// Writes the phase and the message, and tells about it in an event when the write went
     /// through.
-    async fn enter(
+    pub(super) async fn enter(
         &self,
         migration: &api::LocalVolumeMigration,
         phase: api::MigrationPhase,
@@ -276,14 +301,14 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(written)
     }
 
-    async fn announce(&self, migration: &api::LocalVolumeMigration, notice: &events::Notice) {
+    pub(super) async fn announce(&self, migration: &api::LocalVolumeMigration, notice: &events::Notice) {
         if let Some(events) = &self.events {
             events.migration(migration, notice).await;
         }
     }
 
     /// Says in the message what the migration waits for, when it says something else now.
-    async fn note(&self, migration: &api::LocalVolumeMigration, message: String) -> Result<(), Status> {
+    pub(super) async fn note(&self, migration: &api::LocalVolumeMigration, message: String) -> Result<(), Status> {
         let mut status = migration.status.clone().unwrap_or_default();
         if status.message.as_deref() != Some(message.as_str()) {
             status.message = Some(message);
@@ -324,7 +349,7 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
     }
 
     /// Why the agent of `node` is taken for gone: it has not reported for too long.
-    async fn silent(&self, node: &str) -> Result<Option<String>, Status> {
+    pub(super) async fn silent(&self, node: &str) -> Result<Option<String>, Status> {
         let local_node = self.store.node(node).await?;
         let age =
             local_node.as_ref().and_then(|node| node.status.as_ref()).and_then(|s| s.report_age(crate::unix_now()));
@@ -335,13 +360,14 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         })
     }
 
-    /// What the migration is to move, or why it cannot be done.
-    async fn resolve(
+    /// The claims a migration names, by themselves or by their pods, each with its volume; or
+    /// why the migration cannot be done. `pods` are the pods of its namespace that are alive.
+    pub(super) async fn chosen(
         &self,
         migration: &api::LocalVolumeMigration,
-    ) -> Result<Result<Vec<api::MigratedVolume>, String>, Status> {
+        pods: &[Pod],
+    ) -> Result<Result<Vec<(String, api::LocalPathVolume)>, String>, Status> {
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
-        let target = migration.spec.target_node.as_str();
         if cutover_timeout(migration).is_none() {
             let given = migration.spec.cutover_timeout.as_deref().unwrap_or_default();
             return Ok(Err(format!("cutoverTimeout {given:?} is not a duration such as 30s, 30m or 1h")));
@@ -350,7 +376,6 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         if let Some(given) = migration.spec.parallelism.filter(|parts| !(1..=most).contains(parts)) {
             return Ok(Err(format!("parallelism {given} is not from 1 to {most}")));
         }
-        let pods: Vec<Pod> = self.store.pods(namespace).await?.into_iter().filter(alive).collect();
 
         let mut claims: Vec<String> = Vec::new();
         if let Some(selector) = &migration.spec.pod_selector {
@@ -391,6 +416,25 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             };
             found.push((claim.clone(), volume));
         }
+        Ok(Ok(found))
+    }
+
+    /// What the migration is to move, or why it cannot be done.
+    async fn resolve(
+        &self,
+        migration: &api::LocalVolumeMigration,
+    ) -> Result<Result<Vec<api::MigratedVolume>, String>, Status> {
+        let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
+        let target = migration.spec.target_node.as_str();
+        if target.is_empty() {
+            return Ok(Err("the spec names neither targetNode nor targetStorageClass".into()));
+        }
+        let pods: Vec<Pod> = self.store.pods(namespace).await?.into_iter().filter(alive).collect();
+        let found = match self.chosen(migration, &pods).await? {
+            Ok(found) => found,
+            Err(why) => return Ok(Err(why)),
+        };
+        let claims: Vec<String> = found.iter().map(|(claim, _)| claim.clone()).collect();
 
         let users: Vec<&Pod> = pods.iter().filter(|pod| pod_claims(pod).iter().any(|c| claims.contains(c))).collect();
         for pod in &users {
@@ -422,6 +466,7 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return Ok(Err(why));
         }
         let operations = self.store.operations().await?;
+        let migrations = self.store.migrations().await?;
         let uid = migration.metadata.uid.as_deref().unwrap_or_default();
         let mut admitted = Vec::new();
         let mut needed: BTreeMap<String, u64> = BTreeMap::new();
@@ -451,6 +496,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                 let client = &other.spec.client_ref;
                 let of = client.namespace.as_deref().map(|ns| format!("{ns}/")).unwrap_or_default();
                 return refuse(&format!("is being migrated by {} {of}{}", client.kind, client.name));
+            }
+            if let Some(other) = holder(&migrations, uid, volume.metadata.uid.as_deref().unwrap_or_default()) {
+                return refuse(&held_by(other));
             }
             // The pods are taken to the target by the label of the volume, and a PersistentVolume
             // of an earlier version does not ask for it.
@@ -1029,6 +1077,7 @@ mod tests {
             claims: claims.iter().map(|c| c.to_string()).collect(),
             pod_selector: None,
             target_node: "b".into(),
+            target_storage_class: None,
             cutover_timeout: timeout.map(str::to_string),
             parallelism: None,
         };

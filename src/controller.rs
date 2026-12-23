@@ -16,6 +16,7 @@ use crate::csi::validate_volume_capabilities_response;
 use crate::{csi, events, store};
 
 mod capacity;
+mod class;
 mod migration;
 mod placement;
 mod provision;

@@ -53,6 +53,17 @@ pub fn fence<'a>(record: Option<&'a api::LocalPathVolume>, name: &str, node: &st
     Ok(&volume.spec.pool)
 }
 
+/// Makes `capability`, what a request asks of the mount of a volume, ask for the mount options
+/// of `record`, when the volume has a filesystem of the driver. A pool of directories mounts
+/// nothing of its own, and a block volume has no mount.
+fn as_recorded(record: Option<&api::LocalPathVolume>, capability: Option<&mut csi::VolumeCapability>) {
+    let kept = record.filter(|volume| volume.spec.fs_type.is_some());
+    let asked = capability.and_then(|capability| capability.access_type.as_mut());
+    if let (Some(volume), Some(csi::volume_capability::AccessType::Mount(mount))) = (kept, asked) {
+        mount.mount_flags = volume.spec.mount_options.clone();
+    }
+}
+
 fn internal(what: &str, path: &str, error: std::io::Error) -> Status {
     Status::internal(format!("{what} {path}: {error}"))
 }
@@ -167,8 +178,9 @@ fn publish(
         || Status::not_found(format!("volume {volume} has no directory in pool {pool_name:?} on node {node_name}"));
     let pool = pools.get(pool_name).filter(|pool| pool.valid_name(volume)).ok_or_else(absent)?;
     let source = pool.source(volume).map_err(|e| internal("look for", volume, e))?.ok_or_else(absent)?;
-    // What the PersistentVolume asks of the mount. A pool of directories mounts nothing of its
-    // own, and does not look at it.
+    // What is asked of the mount: for a filesystem of the driver the options of the record,
+    // put into the request above, otherwise those of the PersistentVolume. A pool of directories
+    // mounts nothing of its own, and does not look at it.
     let options: &[String] = match request.volume_capability.as_ref().and_then(|c| c.access_type.as_ref()) {
         Some(csi::volume_capability::AccessType::Mount(mount)) => &mount.mount_flags,
         _ => &[],
@@ -269,7 +281,7 @@ impl node_server::Node for NodeService {
         &self,
         request: Request<csi::NodePublishVolumeRequest>,
     ) -> Result<Response<csi::NodePublishVolumeResponse>, Status> {
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         if request.volume_id.is_empty() || request.target_path.is_empty() {
             return Err(Status::invalid_argument("volume id and target path are required"));
         }
@@ -285,7 +297,12 @@ impl node_server::Node for NodeService {
                 // An API server that cannot be asked gives no permission: the kubelet asks again.
                 let read = records.get_opt(&request.volume_id).await;
                 let record = read.map_err(|e| Status::unavailable(format!("Kubernetes API: {e}")))?;
-                fence(record.as_ref(), &request.volume_id, &self.node_name)?.to_string()
+                let pool = fence(record.as_ref(), &request.volume_id, &self.node_name)?.to_string();
+                // A filesystem of the driver is mounted with the options of the record. Those of
+                // the request are of the PersistentVolume, which never changes, and the volume
+                // may be of another StorageClass than the one it was made for.
+                as_recorded(record.as_ref(), request.volume_capability.as_mut());
+                pool
             }
         };
         let (pools, node_name) = (self.pools.clone(), self.node_name.clone());
@@ -369,6 +386,45 @@ mod tests {
     use super::*;
     use crate::csi::node_server::Node as _;
     use crate::csi::volume_capability;
+
+    #[test]
+    fn filesystem_of_the_driver_is_mounted_with_the_options_of_the_record() {
+        let mount = |flags: &[&str]| csi::VolumeCapability {
+            access_mode: None,
+            access_type: Some(volume_capability::AccessType::Mount(volume_capability::MountVolume {
+                mount_flags: flags.iter().map(|flag| flag.to_string()).collect(),
+                ..Default::default()
+            })),
+        };
+        let volume = |spec: serde_json::Value| {
+            let mut all = serde_json::json!({"pool": "thin", "sizeBytes": 1 << 30, "node": "a", "dirMode": "0770"});
+            json_patch::merge(&mut all, &spec);
+            api::LocalPathVolume::new("pv-1", serde_json::from_value(all).unwrap())
+        };
+        let flags = |capability: &csi::VolumeCapability| match &capability.access_type {
+            Some(volume_capability::AccessType::Mount(mount)) => mount.mount_flags.clone(),
+            _ => Vec::new(),
+        };
+        // The PersistentVolume names the options of the StorageClass the volume was made for.
+        let mut asked = mount(&["noatime"]);
+        as_recorded(Some(&volume(serde_json::json!({"fsType": "ext4", "mountOptions": ["nodev"]}))), Some(&mut asked));
+        assert_eq!(flags(&asked), ["nodev"]);
+        let mut asked = mount(&["noatime"]);
+        as_recorded(Some(&volume(serde_json::json!({"fsType": "ext4"}))), Some(&mut asked));
+        assert!(flags(&asked).is_empty());
+        // A directory is not mounted by the driver: what is asked is left to be refused or not.
+        let mut asked = mount(&["noatime"]);
+        as_recorded(Some(&volume(serde_json::json!({}))), Some(&mut asked));
+        assert_eq!(flags(&asked), ["noatime"]);
+        // A block volume has no mount.
+        let mut asked = csi::VolumeCapability {
+            access_mode: None,
+            access_type: Some(volume_capability::AccessType::Block(volume_capability::BlockVolume {})),
+        };
+        as_recorded(Some(&volume(serde_json::json!({"volumeMode": "Block"}))), Some(&mut asked));
+        assert!(matches!(asked.access_type, Some(volume_capability::AccessType::Block(_))));
+        as_recorded(None, None);
+    }
 
     fn service() -> NodeService {
         let config = config::Config {

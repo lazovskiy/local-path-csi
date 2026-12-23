@@ -22,7 +22,7 @@
       {
         "additionalPrinterColumns": [
           {
-            "jsonPath": ".spec.targetNode",
+            "jsonPath": ".spec['targetNode','targetStorageClass']",
             "name": "Target",
             "type": "string"
           },
@@ -51,13 +51,13 @@
         "name": "v1alpha1",
         "schema": {
           "openAPIV3Schema": {
-            "description": "A request to move volumes and the pods that use them to another node.",
+            "description": "A request to move volumes and the pods that use them to another node, or to make the volumes volumes of another StorageClass where they are.",
             "properties": {
               "spec": {
-                "description": "A request to move volumes and the pods that use them to another node. The spec does not\nchange; deleting the object before the volumes are handed over calls the move back.",
+                "description": "A request to move volumes and the pods that use them to another node, or to make the\nvolumes volumes of another StorageClass where they are. The spec does not change;\ndeleting the object before the volumes are handed over calls the move back.",
                 "properties": {
                   "claims": {
-                    "description": "Claims of the namespace to move. Every claim of this driver that their pods use has\nto be among them: the volumes of a pod move together.",
+                    "description": "Claims of the namespace to move, or to make claims of another StorageClass. For a move\nto a node every claim of this driver that their pods use has to be among them: the\nvolumes of a pod move together.",
                     "items": {
                       "type": "string"
                     },
@@ -113,13 +113,15 @@
                     "type": "object"
                   },
                   "targetNode": {
-                    "description": "The node to move the volumes to.",
+                    "description": "The node to move the volumes to. This or `targetStorageClass`, one of the two.",
+                    "type": "string"
+                  },
+                  "targetStorageClass": {
+                    "description": "The StorageClass of this driver the volumes are to be of, on the node they are on.",
+                    "nullable": true,
                     "type": "string"
                   }
                 },
-                "required": [
-                  "targetNode"
-                ],
                 "type": "object",
                 "x-kubernetes-validations": [
                   {

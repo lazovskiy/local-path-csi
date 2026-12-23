@@ -141,21 +141,25 @@ mod compiled {
         pub parallelism: Option<u32>,
     }
 
-    /// A request to move volumes and the pods that use them to another node. The spec does not
-    /// change; deleting the object before the volumes are handed over calls the move back.
+    /// A request to move volumes and the pods that use them to another node, or to make the
+    /// volumes volumes of another StorageClass where they are. The spec does not change;
+    /// deleting the object before the volumes are handed over calls the move back.
     #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
     #[kube(group = "local-path-csi.domik.fi", version = "v1alpha1", kind = "LocalVolumeMigration")]
     #[kube(namespaced, status = "LocalVolumeMigrationStatus", shortname = "lvmig")]
-    #[kube(doc = "A request to move volumes and the pods that use them to another node.")]
-    #[kube(printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec.targetNode"}"#)]
+    #[kube(
+        doc = "A request to move volumes and the pods that use them to another node, or to make the volumes volumes of another StorageClass where they are."
+    )]
+    #[kube(printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec['targetNode','targetStorageClass']"}"#)]
     #[kube(printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#)]
     #[kube(printcolumn = r#"{"name":"Downtime","type":"integer","jsonPath":".status.downtimeSeconds"}"#)]
     #[kube(printcolumn = r#"{"name":"Message","type":"string","jsonPath":".status.message","priority":1}"#)]
     #[kube(printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#)]
     #[serde(rename_all = "camelCase")]
     pub struct LocalVolumeMigrationSpec {
-        /// Claims of the namespace to move. Every claim of this driver that their pods use has
-        /// to be among them: the volumes of a pod move together.
+        /// Claims of the namespace to move, or to make claims of another StorageClass. For a move
+        /// to a node every claim of this driver that their pods use has to be among them: the
+        /// volumes of a pod move together.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub claims: Vec<String>,
         /// Pods of the namespace whose claims of this driver to move, instead of `claims`. They
@@ -163,8 +167,12 @@ mod compiled {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(schema_with = "super::label_selector_schema")]
         pub pod_selector: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
-        /// The node to move the volumes to.
+        /// The node to move the volumes to. This or `targetStorageClass`, one of the two.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         pub target_node: String,
+        /// The StorageClass of this driver the volumes are to be of, on the node they are on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub target_storage_class: Option<String>,
         /// How long the pods may take to let the volumes go once they are evicted: `30s`, `30m`,
         /// `1h`. When they have not, the move is called back. `30m` when not given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,6 +488,9 @@ pub const CAPABILITY_OPERATIONS: &str = "operations";
 
 /// The agent plans a pass over a volume and gives it out in parts, over several connections.
 pub const CAPABILITY_PARTS: &str = "parts";
+/// The agent keeps a volume whose description has changed: it follows a `dirMode` that is not
+/// the one the volume was made with, and mounts a filesystem with the options of the record.
+pub const CAPABILITY_CLASSES: &str = "classes";
 
 impl LocalCSIAgentOperation {
     /// The name of the operation that syncs `volume` at `generation` to `node`. One move of a
@@ -651,6 +662,9 @@ pub struct LocalPathVolumeStatus {
     pub capacity_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_bytes: Option<u64>,
+    /// Files and directories of the volume, in a pool that counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_inodes: Option<u64>,
     /// Why the volume is not ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

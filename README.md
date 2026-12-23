@@ -102,7 +102,8 @@ values, the CRDs and the names you must choose at install, see the [chart README
 - [Floating volumes](docs/floating-volumes.md): when a volume leaves its node, how it moves
   between nodes, and how the move is secured.
 - [Migration](docs/migration.md): moving volumes and their pods to another node with
-  `LocalVolumeMigration`, with the pods stopped only for the last pass of the copy.
+  `LocalVolumeMigration`, with the pods stopped only for the last pass of the copy, and making a
+  volume a volume of another StorageClass.
 - [Volume lifecycle](docs/volume-lifecycle.md): deletion, the trash, and volumes that come back
   from a directory.
 - [Pools on thin LVM](docs/thin-lvm.md): a pool whose volumes are logical volumes, how to prepare

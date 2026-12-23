@@ -265,6 +265,13 @@
                     "minimum": 0.0,
                     "nullable": true,
                     "type": "integer"
+                  },
+                  "usedInodes": {
+                    "description": "Files and directories of the volume, in a pool that counts them.",
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "nullable": true,
+                    "type": "integer"
                   }
                 },
                 "type": "object"
