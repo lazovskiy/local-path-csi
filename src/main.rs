@@ -12,8 +12,8 @@ use local_path_csi as app;
 #[cfg(feature = "heap-profiling")]
 use app::heap;
 use app::{
-    agent, api, config, controller, csi, events, http, identity, init, leader, metrics, moving, node, restore, server,
-    store, tls, transfer,
+    agent, api, config, controller, csi, events, http, identity, init, leader, metrics, moving, node, objects, restore,
+    server, store, tls, transfer,
 };
 
 use clap::builder::NonEmptyStringValueParser;
@@ -157,6 +157,7 @@ async fn run(command: Command) -> Result<(), Error> {
             let election = tokio::spawn(leader::run(client.clone(), lease, leader::Timings::default(), leads, stopped));
             tokio::spawn(restore::run(client.clone(), events.clone(), leading.clone()));
             let store = Arc::new(store::KubeStore::start(client.clone()).await);
+            tokio::spawn(objects::run(client.clone(), store.watched(), events.clone(), leading.clone()));
             let service = controller::ControllerService::new(store)
                 .with_agent_timeout(agent_timeout)
                 .with_events(events)

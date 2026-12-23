@@ -522,6 +522,18 @@ pub struct KubeStore {
     shown_within: Duration,
     /// How long a write that lost to another waits for the watch to show that other.
     moved_within: Duration,
+    /// Told of every change of a volume, a PersistentVolume or a migration.
+    objects: Arc<tokio::sync::Notify>,
+}
+
+/// What the claims and the PersistentVolumes are kept in line with, see `objects`: the caches,
+/// and what is told when one of them has changed.
+pub struct Watched {
+    pub volumes: reflector::Store<api::LocalPathVolume>,
+    /// The PersistentVolumes of this driver only.
+    pub persistent_volumes: reflector::Store<PersistentVolume>,
+    pub migrations: reflector::Store<api::LocalVolumeMigration>,
+    pub changed: Arc<tokio::sync::Notify>,
 }
 
 impl KubeStore {
@@ -532,6 +544,16 @@ impl KubeStore {
             caches,
             shown_within: Duration::from_secs(5),
             moved_within: Duration::from_secs(1),
+            objects: Arc::default(),
+        }
+    }
+
+    pub fn watched(&self) -> Watched {
+        Watched {
+            volumes: self.caches.volumes.clone(),
+            persistent_volumes: self.caches.persistent_volumes.clone(),
+            migrations: self.caches.migrations.clone(),
+            changed: self.objects.clone(),
         }
     }
 
@@ -550,8 +572,20 @@ impl KubeStore {
             let changed = changed.clone();
             move |_| changed.notify_one()
         }
+        // The labels and the PersistentVolumes made on request go by fewer of them.
+        let objects = Arc::new(tokio::sync::Notify::new());
+        fn and<K>(
+            first: impl Fn(&watcher::Event<K>) + Send + 'static,
+            objects: &Arc<tokio::sync::Notify>,
+        ) -> impl Fn(&watcher::Event<K>) + Send + 'static {
+            let objects = objects.clone();
+            move |event| {
+                first(event);
+                objects.notify_one();
+            }
+        }
         let volumes = Api::<api::LocalPathVolume>::all(client.clone());
-        follow(volumes, all(), feeds.volumes, "LocalPathVolumes", |_| {}, |_| true, tells(&changed));
+        follow(volumes, all(), feeds.volumes, "LocalPathVolumes", |_| {}, |_| true, and(tells(&changed), &objects));
         let sightings = feeds.sightings;
         let report = move |event: &watcher::Event<api::LocalPathNode>| match event {
             watcher::Event::Apply(node) | watcher::Event::InitApply(node) => {
@@ -569,13 +603,21 @@ impl KubeStore {
         let operations = Api::<api::LocalCSIAgentOperation>::all(client.clone());
         follow(operations, all(), feeds.operations, "LocalCSIAgentOperations", |_| {}, |_| true, tells(&changed));
         let migrations = Api::<api::LocalVolumeMigration>::all(client.clone());
-        follow(migrations, all(), feeds.migrations, "LocalVolumeMigrations", |_| {}, |_| true, |_| {});
+        follow(migrations, all(), feeds.migrations, "LocalVolumeMigrations", |_| {}, |_| true, and(|_| {}, &objects));
         let ours = |volume: &PersistentVolume| {
             let csi = volume.spec.as_ref().and_then(|spec| spec.csi.as_ref());
             csi.is_some_and(|csi| csi.driver == crate::driver_name())
         };
         let persistent_volumes = Api::<PersistentVolume>::all(client.clone());
-        follow(persistent_volumes, all(), feeds.persistent_volumes, "PersistentVolumes", |_| {}, ours, tells(&changed));
+        follow(
+            persistent_volumes,
+            all(),
+            feeds.persistent_volumes,
+            "PersistentVolumes",
+            |_| {},
+            ours,
+            and(tells(&changed), &objects),
+        );
         let cluster_nodes = Api::<Node>::all(client.clone());
         follow(cluster_nodes, all(), feeds.cluster_nodes, "Nodes", trimmed, |_| true, tells(&changed));
         // The pods of every namespace: which of them mount volumes of this driver is told by
@@ -592,7 +634,7 @@ impl KubeStore {
         let _ = caches.persistent_volumes.wait_until_ready().await;
         let _ = caches.cluster_nodes.wait_until_ready().await;
         let _ = caches.pods.wait_until_ready().await;
-        Self::new(client, caches)
+        Self { objects, ..Self::new(client, caches) }
     }
 
     /// The node with the time of its report as this process saw it: when the report was seen to

@@ -28,7 +28,11 @@
   copy, the queue, and a controller replica replaced;
 - the labels of the volumes on the nodes, and what the admission policies refuse to an agent and
   to the controller;
-- migrations of `Pinned` and `Floating` volumes, and one that is called back.
+- migrations of `Pinned` and `Floating` volumes, and one that is called back;
+- a volume that becomes a volume of another StorageClass with its data where it is, and what
+  such a migration refuses;
+- the labels of the claim and the PersistentVolume of such a volume, and the two made again
+  around its data.
 
 `e2e/kind-thin-lvm.sh` covers a pool that is a thin pool of LVM:
 

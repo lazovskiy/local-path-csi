@@ -26,6 +26,7 @@ mod request;
 
 pub use self::capacity::{Closed, allocated_in_pool, copied_to, fits, free_in_pool, room_in_pool, taken_in_pool};
 pub use self::migration::DEFAULT_CUTOVER_TIMEOUT;
+pub(crate) use self::migration::holder;
 pub use self::placement::{Cause, Change, Picture, Wanted, changes, follows_label, node_affinity, wanted};
 // The in-memory store plays the agents, and asks for copies as the controller does.
 #[cfg(test)]

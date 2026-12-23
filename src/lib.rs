@@ -23,6 +23,7 @@ pub mod metrics;
 pub mod mount;
 pub mod moving;
 pub mod node;
+pub mod objects;
 pub mod pool;
 #[allow(unsafe_code)]
 pub mod quota;
@@ -70,6 +71,9 @@ struct Names {
     finalizer: String,
     restore_label: String,
     restore_approval: String,
+    recreate_request: String,
+    class_label: String,
+    pool_label: String,
     volume_label: String,
     client_label: String,
 }
@@ -96,6 +100,9 @@ impl Names {
             finalizer: format!("{api_group}/data"),
             restore_label: format!("{api_group}/restore-pv"),
             restore_approval: format!("{api_group}/restore-approved"),
+            recreate_request: format!("{api_group}/recreate-pv"),
+            class_label: format!("{api_group}/storage-class"),
+            pool_label: format!("{api_group}/pool"),
             volume_label: format!("{api_group}/volume"),
             client_label: format!("{api_group}/client"),
         })
@@ -206,6 +213,24 @@ pub fn client_label() -> &'static str {
 /// is not let to write it.
 pub fn restore_approval() -> &'static str {
     &names().restore_approval
+}
+
+/// Annotation that asks, with the value `true`, for the PersistentVolume of a volume that has
+/// none: the claim and the PersistentVolume of a volume whose StorageClass has changed are made
+/// again around its data. An agent is not let to write it.
+pub fn recreate_request() -> &'static str {
+    &names().recreate_request
+}
+
+/// Label on the claim and the PersistentVolume of a volume that is of another StorageClass than
+/// the one they name: the StorageClass the volume is of.
+pub fn class_label() -> &'static str {
+    &names().class_label
+}
+
+/// Label next to [`class_label`]: the pool of the volume.
+pub fn pool_label() -> &'static str {
+    &names().pool_label
 }
 
 /// Runs `work` off the threads that serve requests and drive the tasks, and returns what it

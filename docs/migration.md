@@ -157,7 +157,25 @@ The size, the access mode and the claim of the volume stay. `reclaimPolicy` and
 StorageClass the claim names.
 
 The PersistentVolumeClaim and the PersistentVolume cannot be changed and still name the
-StorageClass the volume was made with. The StorageClass it is of is `spec.storageClass` of its
+StorageClass the volume was made with. The controller says what the volume is of in two labels
+on both:
+
+```
+$ kubectl get pvc -n prod -L local-path-csi.domik.fi/storage-class,local-path-csi.domik.fi/pool
+NAME        STATUS   CAPACITY   STORAGECLASS   STORAGE-CLASS         POOL
+data-db-0   Bound    100Gi      local-path     local-path-floating   default
+```
+
+- The labels are there while the claim, or the PersistentVolume, names another StorageClass than
+  the volume is of. Objects that name it have none.
+- The controller watches the volumes, the PersistentVolumes and the labelled claims, and acts on
+  a change within seconds: a label that was removed is put back, and one put by hand on an
+  object that names the StorageClass of its volume is removed.
+- While a volume is on its way to another node its labels are left as they are.
+- The group in the keys is `apiGroup` of the chart.
+- An event `StorageClassLabelled` on the claim says what the labels are for.
+
+The driver decides nothing by the labels. What a volume is of is `spec.storageClass` of its
 `LocalPathVolume`:
 
 ```sh
@@ -186,6 +204,59 @@ Such a migration fails at once when:
   migration, or was brought back from its directory and waits for approval;
 - the agent of the node of a volume does not report, or runs an older version;
 - the data would have to be copied.
+
+### Make the claim and the PersistentVolume again
+
+Do this when the objects of the cluster have to name the StorageClass the volume is of. The
+claim and the PersistentVolume are removed and made again around the data. Nothing is copied;
+the pods are stopped from the deletion of their workload to its return.
+
+```sh
+# The template of the StatefulSet names the new StorageClass from now on.
+
+# Keep the data when the claim goes.
+kubectl patch pv <pv> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+
+# Stop the workload, remove the objects. The data and the LocalPathVolume stay.
+kubectl -n prod delete statefulset db
+kubectl -n prod delete pvc data-db-0
+kubectl delete pv <pv>
+
+# Ask for the PersistentVolume again, and wait until it is there: a claim made before it
+# would get a new, empty volume.
+kubectl annotate localpathvolume <pv> local-path-csi.domik.fi/recreate-pv=true
+kubectl wait --for=create pv/<pv> --timeout=120s
+
+# The StatefulSet makes the claim of the new StorageClass; it binds to the old data.
+kubectl apply -f db-statefulset.yaml
+
+# Back to the policy of the StorageClass, if wanted.
+kubectl patch pv <pv> -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
+```
+
+On the annotation the controller makes the PersistentVolume of the volume: with the name of the
+volume, the StorageClass the volume is of, `reclaimPolicy: Retain`, reserved for a claim of the
+namespace and name the volume was created for. It then removes the annotation.
+
+The controller acts within seconds, not at once. Make the claim only when the PersistentVolume
+is there:
+a claim that finds none gets a new, empty volume from the provisioner, and the PersistentVolume
+made afterwards stays `Available`. While the annotation stays and no PersistentVolume comes, the
+event `PersistentVolumeNotRecreated` of the `LocalPathVolume` says what the controller waits for.
+
+| The volume | What the controller does |
+|---|---|
+| is `Ready`, has a claim on record, has no PersistentVolume and is not being migrated | makes the PersistentVolume; event `PersistentVolumeRecreated` |
+| has a PersistentVolume, one that is being deleted too | removes the annotation; event `PersistentVolumeExists` |
+| is not `Ready`, is being deleted or migrated, or was brought back and waits for approval | leaves the annotation and makes the PersistentVolume when that is over; event `PersistentVolumeNotRecreated` says why |
+| has no claim on record | leaves the annotation; the event says why. Make its PersistentVolume by hand |
+
+The PersistentVolume is reserved for the claim name the volume was created for. For a workload
+that is to use another name, make the PersistentVolume by hand.
+
+Who may annotate a `LocalPathVolume` gives its data to a claim of the recorded name. That is
+what [approving a restored volume](volume-lifecycle.md#approve-a-restored-volume) gives; an agent
+can write neither annotation.
 
 ## Permissions
 
