@@ -193,6 +193,10 @@ The driver decides nothing by the labels. What a volume is of is `spec.storageCl
 kubectl get localpathvolume <pv> -o jsonpath='{.spec.storageClass}'
 ```
 
+The data says it too: the passport next to it is rewritten with the change. A volume that is
+[brought back from its data](volume-lifecycle.md#volumes-that-come-back) is a volume of the
+StorageClass it had become.
+
 The migration is `Succeeded` when the agent of the node keeps the volume by its new description.
 A volume that is of the StorageClass already has nothing to do. A migration back to the
 StorageClass the volume was made with undoes the change.
@@ -298,10 +302,10 @@ volume, the StorageClass the volume is of, `reclaimPolicy: Retain`, reserved for
 namespace and name the volume was created for. It then removes the annotation.
 
 The controller acts within seconds, not at once. Make the claim only when the PersistentVolume
-is there:
-a claim that finds none gets a new, empty volume from the provisioner, and the PersistentVolume
-made afterwards stays `Available`. While the annotation stays and no PersistentVolume comes, the
-event `PersistentVolumeNotRecreated` of the `LocalPathVolume` says what the controller waits for.
+is there: a claim that finds none gets a new, empty volume from the provisioner, and the
+PersistentVolume made afterwards stays `Available`. While the annotation stays and no
+PersistentVolume comes, the event `PersistentVolumeNotRecreated` of the `LocalPathVolume` says
+what the controller waits for.
 
 | The volume | What the controller does |
 |---|---|

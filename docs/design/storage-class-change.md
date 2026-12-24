@@ -542,8 +542,7 @@ Not tried:
 ## What is implemented
 
 - `targetStorageClass` of a migration, the description of a volume as a volume of the
-  StorageClass, and every refusal of [What the user writes](#what-the-user-writes) but the one of
-  two directory pools of one path.
+  StorageClass, and every refusal of [What the user writes](#what-the-user-writes).
 - A change without a copy: the write of `spec`, the capability `classes`, the mode of the root
   that follows `dirMode`, the mount of a filesystem with the options of the record,
   `status.usedInodes`.

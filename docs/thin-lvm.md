@@ -162,9 +162,12 @@ A volume of a thin pool moves to another node as a volume of a directory pool do
 when its StorageClass has `mobility: Floating` (see [Floating volumes](floating-volumes.md)), and
 with a [`LocalVolumeMigration`](migration.md). What differs:
 
-- **Only between two thin pools.** The pool of the volume has to be a thin pool on the other
-  node too. A node where the pool of that name is a directory is not offered to the pod, and a
-  migration to it fails before anything is copied.
+- **Only between two thin pools, when the node changes.** The pool of the volume has to be a
+  thin pool on the other node too. A node where the pool of that name is a directory is not
+  offered to the pod, and a migration to it fails before anything is copied. On its own node a
+  volume goes into a pool of directories, and out of one, with a migration that makes it
+  [a volume of another StorageClass](migration.md#a-volume-of-another-storageclass); its
+  filesystem is changed the same way.
 - **Blocks travel, not files.** The other node gets the blocks that the volume has in use, read
   from a snapshot, and with them the filesystem as it is. The thin pools of the two nodes can
   differ in size and in chunk size.

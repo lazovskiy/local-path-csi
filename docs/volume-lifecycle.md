@@ -114,6 +114,13 @@ holds the data: it sets `status.node`. An agent cannot set it.
   along, or one that you create now, by hand or from the template of a StatefulSet.
   A volume without a claim on record is not reserved for anyone.
 
+A volume that a migration had made
+[a volume of another StorageClass](migration.md#a-volume-of-another-storageclass) comes back as
+a volume of that StorageClass, in the pool and with the filesystem it has: the passport next to
+the data is rewritten with the change. A PersistentVolume that is recreated names that
+StorageClass, and so must the claim that is to bind to it. A PersistentVolume that still
+exists names the StorageClass the volume was made with, as before the volume was lost.
+
 An agent cannot write the approval annotation, and cannot restore a volume without the mark that
 makes it wait. The admission policies (`admissionPolicy.enabled`) enforce this. Without them, the
 approval gives no protection.
