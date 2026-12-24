@@ -225,6 +225,40 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Of a pool whose volumes have a filesystem of their own: gives the tree of `volume` to
+    /// read, and returns its root. A volume in use is read from a snapshot of it, taken now; with
+    /// `at_rest` nothing may have the volume mounted, and the error says where it is. The tree is
+    /// there until [`Backend::release_tree`]. `None` for a pool that has no such trees.
+    fn tree(&self, _volume: &str, _at_rest: bool) -> io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    /// Takes back what [`Backend::tree`] gave. Safe to repeat.
+    fn release_tree(&self, _volume: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Of a pool whose volumes have a filesystem of their own: prepares a copy of `volume` that
+    /// is written as a tree - `size_bytes` large, with `filesystem` - and returns the root to
+    /// write into, of mode `mode` when the copy is new. A copy that was made so before is taken
+    /// up; any other is made anew. The root is there until [`Backend::release_incoming_tree`],
+    /// and what was written is on the disk only after it. `None` for a pool that has no such
+    /// trees.
+    fn incoming_tree(
+        &self,
+        _volume: &str,
+        _size_bytes: u64,
+        _filesystem: &str,
+        _mode: u32,
+    ) -> io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    /// Takes back what [`Backend::incoming_tree`] gave. Safe to repeat.
+    fn release_incoming_tree(&self, _volume: &str) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Prepares the place a copy of the volume is received into, and returns it. Safe to
     /// repeat; a copy that was complete is complete no more.
     fn prepare_incoming(&self, volume: &str, mode: u32) -> io::Result<PathBuf>;

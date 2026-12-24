@@ -33,6 +33,8 @@ for line in sys.stdin:
 docker run --rm --privileged -v "$binary:/thin_lvm:ro" "$IMAGE" bash -Eeuo pipefail -c '
   apt-get -qq update >/dev/null
   apt-get -qq install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs e2fsprogs >/dev/null
+  # rsync: a volume that changes its filesystem is copied as a tree of files.
+  apt-get -qq install -y --no-install-recommends rsync >/dev/null
   group="lpcsi-test-$$-$RANDOM"
   truncate -s 8G /pool.img
   loop="$(losetup -f)"

@@ -1635,7 +1635,36 @@ pub struct Local {
     pub source: PathBuf,
     /// The directory the volume is copied into.
     pub destination: PathBuf,
+    /// The source is the root of an ext4 of its own: its `lost+found` is of the filesystem and
+    /// not of the volume, and is not copied.
+    pub source_is_ext4: bool,
+    /// The destination is the root of an ext4 of its own: its `lost+found` stays whatever a
+    /// pass removes.
+    pub destination_is_ext4: bool,
 }
+
+impl Local {
+    /// What rsync is told of the `lost+found` of the roots.
+    fn filters(&self) -> Vec<&'static str> {
+        let mut filters = Vec::new();
+        if self.source_is_ext4 {
+            filters.push("--filter=H /lost+found");
+        }
+        if self.destination_is_ext4 {
+            filters.push("--filter=P /lost+found");
+        }
+        filters
+    }
+
+    /// Whether `failed` is of a copy that does not fit where it is written: rsync ends so when
+    /// a write of a file fails.
+    pub fn lacks_room(failed: &PullError) -> bool {
+        matches!(failed, PullError::Failed { status, .. } if status.code() == Some(FILE_IO))
+    }
+}
+
+/// The exit code of rsync for an error in the input or the output of a file.
+const FILE_IO: i32 = 11;
 
 /// One run of rsync from the directory of the volume into its copy; returns how many entries
 /// it had to bring in line.
@@ -1647,6 +1676,7 @@ async fn local_pass(local: &Local, checksum: bool) -> Result<u64, PullError> {
     let mut command = Command::new(&local.rsync);
     command
         .args(checking_options(0, checksum))
+        .args(local.filters())
         .arg(source)
         .arg(destination)
         .stdin(Stdio::null())

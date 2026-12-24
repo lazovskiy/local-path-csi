@@ -476,6 +476,10 @@ pub struct LocalCSIAgentOperationStatus {
     /// Why the copy is not being made, or why the last attempt failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Why the last attempt failed, in a word, where the controller acts on it: see the
+    /// `REASON_` constants of an operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Of a copy that is made as blocks: the snapshot on the node with the data that the copy
     /// equals, its uuid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,6 +491,10 @@ pub struct LocalCSIAgentOperationStatus {
     pub verified_at: Option<Time>,
 }
 
+/// The reason of an operation whose copy does not fit where it is made: the data is more than
+/// the volume it is to be takes.
+pub const REASON_NO_ROOM: &str = "NoRoom";
+
 /// What an agent can do, as it declares in the report of its node.
 pub const CAPABILITY_OPERATIONS: &str = "operations";
 
@@ -497,6 +505,15 @@ pub const CAPABILITY_PARTS: &str = "parts";
 pub const CAPABILITY_CLASSES: &str = "classes";
 
 impl LocalCSIAgentOperation {
+    /// Whether the last attempt at the copy failed because the data does not fit where the copy
+    /// is made.
+    pub fn lacks_room(&self) -> bool {
+        let status = self.status.as_ref();
+        status.is_some_and(|status| {
+            status.state == Some(TransferState::Failed) && status.reason.as_deref() == Some(REASON_NO_ROOM)
+        })
+    }
+
     /// The name of the operation that syncs `volume` at `generation` to `node`. One move of a
     /// volume, and one generation of it, has one: whoever creates it second finds it there.
     pub fn sync_name(volume: &str, generation: i64) -> String {

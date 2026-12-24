@@ -52,8 +52,12 @@
 - block volumes: a device given to two pods, one of them read-only, expansion under them, a
   `Floating` one that follows its pod, and a migration under a pod that writes;
 - a volume that becomes a volume of a StorageClass of another thin pool of its node as blocks,
-  under a writing pod, the way back, a change of filesystem that is refused, and a change that
-  is called back.
+  under a writing pod, the way back, and a change that is called back;
+- a volume of a pool of directories that becomes a volume of a thin pool under a writing pod,
+  gets another filesystem inside that thin pool, a change of filesystem that is called back,
+  and the volume becoming a directory again;
+- a volume that does not fit into the filesystem of its new StorageClass: the migration fails
+  while its pod runs on.
 
 The nodes of kind share the kernel of the host, so the volume groups and their loop devices are
 those of the host. The script removes them at the end; with `KEEP=1` it prints what to remove.

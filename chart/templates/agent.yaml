@@ -107,7 +107,8 @@ spec:
               mountPath: {{ .Values.kubeletDir }}/plugins/kubernetes.io/csi/volumeDevices
               mountPropagation: Bidirectional
             # Where the agent mounts a volume for itself: to set the permissions of a new one,
-            # and to grow the filesystem of one that pods have only read-only.
+            # to grow the filesystem of one that pods have only read-only, and to read or
+            # write the files of one that is copied as a tree on its node.
             - name: mounts
               mountPath: /run/local-path-csi
             {{- end }}
