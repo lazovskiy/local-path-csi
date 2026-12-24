@@ -1624,6 +1624,75 @@ pub async fn warm(pull: &Pull, source: &Source, purpose: &Purpose, passes: u32) 
     Ok(())
 }
 
+/// A copy of a volume between two directories of one node: no network between, and so neither
+/// TLS nor compression nor a limit of bandwidth.
+#[derive(Clone, Debug)]
+pub struct Local {
+    /// The rsync binary.
+    pub rsync: PathBuf,
+    pub volume: String,
+    /// The directory of the volume.
+    pub source: PathBuf,
+    /// The directory the volume is copied into.
+    pub destination: PathBuf,
+}
+
+/// One run of rsync from the directory of the volume into its copy; returns how many entries
+/// it had to bring in line.
+async fn local_pass(local: &Local, checksum: bool) -> Result<u64, PullError> {
+    let (mut source, mut destination) =
+        (local.source.as_os_str().to_os_string(), local.destination.as_os_str().to_os_string());
+    source.push("/");
+    destination.push("/");
+    let mut command = Command::new(&local.rsync);
+    command
+        .args(checking_options(0, checksum))
+        .arg(source)
+        .arg(destination)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // A group of its own: rsync splits off a receiver, and a signal to rsync alone leaves
+        // that one running.
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|source| PullError::Start { rsync: local.rsync.clone(), source })?;
+    let mut group = Group(child.id().and_then(|leader| Pid::from_raw(leader as i32)));
+    let complaints = tokio::spawn(tail(pipe(child.stderr.take()).map_err(PullError::Rsync)?));
+    let changed = count_lines(pipe(child.stdout.take()).map_err(PullError::Rsync)?).await;
+    let status = child.wait().await.map_err(PullError::Rsync)?;
+    group.0 = None;
+    let complaints = complaints.await.unwrap_or_default();
+    match status.code() {
+        Some(0) => Ok(changed),
+        // Files that vanished while they were being copied: the volume is being written to.
+        Some(VANISHED) => Ok(changed.max(1)),
+        _ => Err(PullError::Failed { status, complaints }),
+    }
+}
+
+/// [`warm`] between two directories of one node.
+pub async fn local_warm(local: &Local, passes: u32) -> Result<(), PullError> {
+    for number in 1..=passes {
+        let changed = local_pass(local, false).await?;
+        tracing::info!(volume = %local.volume, pass = number, changed, "warm pass over the volume, on its node");
+    }
+    Ok(())
+}
+
+/// [`finish`] between two directories of one node: the first pass compares contents when
+/// `checksum`, and the last one finds nothing left to bring. Returns the number of passes.
+pub async fn local_finish(local: &Local, checksum: bool) -> Result<u32, PullError> {
+    for number in 1..=PASSES {
+        let changed = local_pass(local, checksum && number == 1).await?;
+        tracing::info!(volume = %local.volume, pass = number, changed, "pass over the volume, on its node");
+        if changed == 0 {
+            return Ok(number);
+        }
+    }
+    Err(PullError::KeepsChanging(PASSES))
+}
+
 /// `local-path-csi rsh <host> <command...>`: what rsync runs as its remote shell. Hands the command
 /// to the agent and joins standard input and output to it. Returns the exit code.
 pub fn rsh(args: &[String]) -> i32 {

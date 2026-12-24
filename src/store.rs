@@ -99,7 +99,15 @@ pub trait Volumes: Send + Sync + 'static {
         volume: &api::LocalPathVolume,
         spec: &api::LocalPathVolumeSpec,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Hands the volume over to `node`, which has a complete copy: from now on the data is there.
+    /// Puts on record how the data of the volume is kept, for the time that is not what its spec
+    /// says, or takes that off the record.
+    fn set_from(
+        &self,
+        volume: &api::LocalPathVolume,
+        from: Option<&api::Described>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Hands the volume over to `node`, which has a complete copy: from now on the data is there,
+    /// kept as the spec says.
     fn commit_move(
         &self,
         volume: &api::LocalPathVolume,
@@ -862,9 +870,13 @@ impl Volumes for KubeStore {
         let status = json!({
             "node": node, "moves": volume.moves() + 1, "transfer": null,
             "phase": "Pending", "capacityBytes": null, "usedBytes": null, "message": null, "reportedBy": null,
-            "conditions": null,
+            "conditions": null, "from": null,
         });
         self.patch_unchanged(volume, Part::Status, json!({"status": status})).await
+    }
+
+    async fn set_from(&self, volume: &api::LocalPathVolume, from: Option<&api::Described>) -> Result<bool, StoreError> {
+        self.patch_unchanged(volume, Part::Status, json!({"status": {"from": from}})).await
     }
 
     async fn attach(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
@@ -1593,6 +1605,19 @@ pub mod memory {
                     moves: status.moves + 1,
                     ..Default::default()
                 };
+            })
+        }
+
+        async fn set_from(
+            &self,
+            volume: &api::LocalPathVolume,
+            from: Option<&api::Described>,
+        ) -> Result<bool, StoreError> {
+            round_trip().await;
+            self.interfere();
+            let from = from.cloned();
+            self.update_unchanged(volume, |v| {
+                v.status.get_or_insert_with(api::LocalPathVolumeStatus::default).from = from
             })
         }
 

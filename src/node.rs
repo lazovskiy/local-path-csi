@@ -47,6 +47,11 @@ pub fn fence<'a>(record: Option<&'a api::LocalPathVolume>, name: &str, node: &st
     if holder != node {
         return Err(Status::failed_precondition(format!("volume {name} is on node {holder}, not on {node}")));
     }
+    if volume.changing().is_some() {
+        return Err(Status::failed_precondition(format!(
+            "volume {name} is being made a volume of another StorageClass"
+        )));
+    }
     if let Some(destination) = volume.destination() {
         return Err(Status::failed_precondition(format!("volume {name} is being moved to node {destination}")));
     }

@@ -119,6 +119,9 @@ spec:
         request.operation != 'UPDATE' || (object.?status.?node == oldObject.?status.?node
         && object.?status.?attachedNode == oldObject.?status.?attachedNode)
       message: an agent changes neither status.node nor status.attachedNode of a volume
+    # And what a volume that changes its StorageClass was: by that the data is kept.
+    - expression: request.operation != 'UPDATE' || object.?status.?from == oldObject.?status.?from
+      message: an agent does not change status.from of a volume
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

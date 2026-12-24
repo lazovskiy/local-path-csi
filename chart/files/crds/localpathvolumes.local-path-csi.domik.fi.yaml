@@ -228,6 +228,58 @@
                     ],
                     "x-kubernetes-list-type": "map"
                   },
+                  "from": {
+                    "description": "The volume as its data is, while that is not what the spec says: the volume changes its\nStorageClass, and its data is still kept as before. Written by the controller only.",
+                    "nullable": true,
+                    "properties": {
+                      "deleteGraceSeconds": {
+                        "default": 0,
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "dirMode": {
+                        "type": "string"
+                      },
+                      "fsType": {
+                        "nullable": true,
+                        "type": "string"
+                      },
+                      "inodesPerGiB": {
+                        "default": 0,
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "mobility": {
+                        "default": "Pinned",
+                        "description": "Whether a volume stays on its node or follows its pod.",
+                        "enum": [
+                          "Pinned",
+                          "Floating"
+                        ],
+                        "type": "string"
+                      },
+                      "mountOptions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "pool": {
+                        "type": "string"
+                      },
+                      "storageClass": {
+                        "nullable": true,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "dirMode",
+                      "pool"
+                    ],
+                    "type": "object"
+                  },
                   "message": {
                     "description": "Why the volume is not ready.",
                     "nullable": true,

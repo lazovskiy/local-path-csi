@@ -177,8 +177,9 @@ impl<S: store::Store> ControllerService<S> {
         if let Some(sync) = self.sync_of(volume).await? {
             return Ok(Some(sync));
         }
-        // The migration asks for its own, when the pods have let the volume go.
-        if self.migration_of(volume).await?.is_some() {
+        // The migration asks for its own, when the pods have let the volume go. A volume sent
+        // to another StorageClass is its migration's, or it is called back.
+        if self.migration_of(volume).await?.is_some() || volume.changing().is_some() {
             return Ok(None);
         }
         let Some(operation) = sync_operation(volume) else { return Ok(None) };
@@ -222,6 +223,26 @@ impl<S: store::Store> ControllerService<S> {
         Ok(volume.migration(operations.iter()).cloned())
     }
 
+    /// Why the volume is neither grown nor deleted now, when it changes its StorageClass: a
+    /// chain of operations copies it on its node, or its data is on record as kept the way it
+    /// was. The copy is made for one size, and which of the two is the volume its migration says.
+    pub(super) async fn changing_class(&self, volume: &api::LocalPathVolume) -> Result<Option<String>, Status> {
+        let name = volume.metadata.name.as_deref().unwrap_or_default();
+        let operations = self.store.operations().await?;
+        let copy = operations
+            .iter()
+            .find(|op| op.spec.volume == name && op.description().is_some() && op.chain_open(&operations));
+        if let Some(copy) = copy {
+            let client = &copy.spec.client_ref;
+            return Ok(Some(format!(
+                "is being made a volume of another StorageClass by {} {}",
+                client.kind, client.name
+            )));
+        }
+        let recorded = volume.status.as_ref().is_some_and(|status| status.from.is_some());
+        Ok(recorded.then(|| "is being made a volume of another StorageClass".to_string()))
+    }
+
     /// Whether something still waits for the volume on `node`. When nothing does, a volume on
     /// its way there is left where it is - unless a migration takes it there.
     pub(super) async fn still_wanted(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, Status> {
@@ -229,7 +250,7 @@ impl<S: store::Store> ControllerService<S> {
         if self.store.attachment_wanted(name, node).await? {
             return Ok(true);
         }
-        if self.migration_of(volume).await?.is_some() {
+        if self.migration_of(volume).await?.is_some() || volume.changing().is_some() {
             return Ok(false);
         }
         if volume.destination() == Some(node) {
@@ -273,6 +294,11 @@ impl<S: store::Store> ControllerService<S> {
                     // A volume that is being deleted goes nowhere: its agent removes the data.
                     for volume in volumes.iter().filter(|volume| volume.metadata.deletion_timestamp.is_none()) {
                         let Some(node) = volume.destination() else { continue };
+                        // A volume sent to another StorageClass stays on its node: no pod waits
+                        // for it elsewhere, and only its migration hands it over or calls it back.
+                        if volume.changing().is_some() {
+                            continue;
+                        }
                         let step = async {
                             // The migration hands its volumes over, all of a group at once.
                             if self.migration_of(volume).await?.is_some() {

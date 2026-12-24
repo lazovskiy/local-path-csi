@@ -26,14 +26,14 @@ use crate::{api, events, store};
 pub const DEFAULT_CUTOVER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How much longer than the cutover may take a warm copy is kept: the migration may wait a while
 /// for the target before it starts the cutover.
-const RETAIN_MARGIN: Duration = Duration::from_secs(15 * 60);
+pub(super) const RETAIN_MARGIN: Duration = Duration::from_secs(15 * 60);
 /// How many times pods of the volumes that start on another node than the target are evicted
 /// after the handover.
 const STRAY_EVICTIONS: u32 = 5;
 
 /// How long the pods of `migration` may take to let the volumes go, in seconds; `None` when the
 /// spec gives no duration.
-fn cutover_timeout(migration: &api::LocalVolumeMigration) -> Option<u64> {
+pub(super) fn cutover_timeout(migration: &api::LocalVolumeMigration) -> Option<u64> {
     match migration.spec.cutover_timeout.as_deref() {
         None => Some(DEFAULT_CUTOVER_TIMEOUT.as_secs()),
         Some(text) => crate::parse_duration(text).filter(|seconds| *seconds > 0),
@@ -46,7 +46,7 @@ fn short(uid: &str) -> &str {
 }
 
 /// What the operations of a migration name as their client.
-fn client_ref(migration: &api::LocalVolumeMigration) -> api::ClientRef {
+pub(super) fn client_ref(migration: &api::LocalVolumeMigration) -> api::ClientRef {
     api::ClientRef {
         api_version: api::LocalVolumeMigration::api_version(&()).into_owned(),
         kind: api::LocalVolumeMigration::kind(&()).into_owned(),
@@ -58,7 +58,11 @@ fn client_ref(migration: &api::LocalVolumeMigration) -> api::ClientRef {
 
 /// The name of the operation of `kind` a migration asks for `volume`. The `Sync` bears the name
 /// the agent reports a copy to: one per volume and generation.
-fn operation_name(kind: api::OperationType, volume: &api::LocalPathVolume, client: &api::ClientRef) -> String {
+pub(super) fn operation_name(
+    kind: api::OperationType,
+    volume: &api::LocalPathVolume,
+    client: &api::ClientRef,
+) -> String {
     let name = volume.metadata.name.as_deref().unwrap_or_default();
     match kind {
         api::OperationType::Sync => {
@@ -71,7 +75,7 @@ fn operation_name(kind: api::OperationType, volume: &api::LocalPathVolume, clien
 
 /// The operation of `kind` that `client` asks the agent of `node` for, about `volume` as it is
 /// now. A copy is kept for `retain` seconds after it completes.
-fn operation(
+pub(super) fn operation(
     client: &api::ClientRef,
     kind: api::OperationType,
     volume: &api::LocalPathVolume,
@@ -95,6 +99,7 @@ fn operation(
             source_node: source.clone(),
             pool: pool.clone(),
             retain_for_seconds: retain,
+            description: None,
         }),
         parallelism: None,
     };
@@ -125,8 +130,27 @@ fn in_parts(mut operation: api::LocalCSIAgentOperation, parallelism: Option<u32>
     operation
 }
 
+/// The `Copy` that `client` asks the agent of the node of `volume` for, of a volume that is to be
+/// as `description` says: made on that node, in the pool of the description.
+pub(super) fn copy_in_place(
+    client: &api::ClientRef,
+    volume: &api::LocalPathVolume,
+    description: &api::LocalPathVolumeSpec,
+    retain: u64,
+) -> api::LocalCSIAgentOperation {
+    let mut copy = operation(client, api::OperationType::Copy, volume, volume.data_node(), retain);
+    if let Some(spec) = copy.spec.copy.as_mut() {
+        spec.description = Some(description.clone());
+    }
+    copy
+}
+
 /// The last pass of `volume` to `node` that `client` asks for.
-fn last_pass(client: &api::ClientRef, volume: &api::LocalPathVolume, node: &str) -> api::LocalCSIAgentOperation {
+pub(super) fn last_pass(
+    client: &api::ClientRef,
+    volume: &api::LocalPathVolume,
+    node: &str,
+) -> api::LocalCSIAgentOperation {
     operation(client, api::OperationType::Sync, volume, node, 0)
 }
 
@@ -158,11 +182,11 @@ pub(super) fn alive(pod: &Pod) -> bool {
     !matches!(phase, Some("Succeeded" | "Failed"))
 }
 
-fn terminating(pod: &Pod) -> bool {
+pub(super) fn terminating(pod: &Pod) -> bool {
     pod.metadata.deletion_timestamp.is_some()
 }
 
-fn pod_name(pod: &Pod) -> &str {
+pub(super) fn pod_name(pod: &Pod) -> &str {
     pod.metadata.name.as_deref().unwrap_or_default()
 }
 
@@ -171,16 +195,16 @@ fn node_of(pod: &Pod) -> Option<&str> {
     pod.spec.as_ref()?.node_name.as_deref().filter(|node| !node.is_empty())
 }
 
-fn created(pod: &Pod) -> Option<u64> {
+pub(super) fn created(pod: &Pod) -> Option<u64> {
     u64::try_from(pod.metadata.creation_timestamp.as_ref()?.0.as_second()).ok()
 }
 
-fn seconds(time: Option<&k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>) -> Option<u64> {
+pub(super) fn seconds(time: Option<&k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>) -> Option<u64> {
     u64::try_from(time?.0.as_second()).ok()
 }
 
 /// Why the pod cannot be moved by evicting it; `None` when it can.
-fn unmovable(pod: &Pod) -> Option<String> {
+pub(super) fn unmovable(pod: &Pod) -> Option<String> {
     let name = pod_name(pod);
     let owners = pod.metadata.owner_references.iter().flatten();
     let Some(owner) = owners.into_iter().find(|owner| owner.controller == Some(true)) else {
@@ -209,7 +233,7 @@ pub(super) fn listed<T: AsRef<str>>(items: &[T]) -> String {
 }
 
 /// The volumes of a migration as they are now: each as listed at admission and as read.
-type Current = Vec<(api::MigratedVolume, api::LocalPathVolume)>;
+pub(super) type Current = Vec<(api::MigratedVolume, api::LocalPathVolume)>;
 
 impl<S: store::Store + store::Migrations> ControllerService<S> {
     /// Takes every migration one step further, again and again, while this controller leads and
@@ -324,7 +348,7 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
     }
 
     /// The pods of the namespace that are alive and mount one of `claims`.
-    async fn users(&self, namespace: &str, claims: &[String]) -> Result<Vec<Pod>, Status> {
+    pub(super) async fn users(&self, namespace: &str, claims: &[String]) -> Result<Vec<Pod>, Status> {
         let pods = self.store.pods(namespace).await?;
         Ok(pods.into_iter().filter(|pod| alive(pod) && pod_claims(pod).iter().any(|c| claims.contains(c))).collect())
     }
@@ -571,7 +595,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
     }
 
     /// The volumes of the migration as they are now, or why the migration cannot go on with them.
-    async fn current(&self, migration: &api::LocalVolumeMigration) -> Result<Result<Current, String>, Status> {
+    pub(super) async fn current(
+        &self,
+        migration: &api::LocalVolumeMigration,
+    ) -> Result<Result<Current, String>, Status> {
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         let listed = migration.status.as_ref().map(|status| status.volumes.clone()).unwrap_or_default();
         let mut current = Vec::new();
@@ -902,8 +929,12 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         client: &api::ClientRef,
         operations: &[api::LocalCSIAgentOperation],
     ) -> Result<bool, Status> {
-        if volume.metadata.deletion_timestamp.is_some() || volume.data_node() == node {
+        if volume.metadata.deletion_timestamp.is_some() {
             return Ok(true);
+        }
+        // On the node of its data a volume is sent nowhere but to another StorageClass.
+        if volume.data_node() == node {
+            return self.call_back_in_place(volume, client, operations).await;
         }
         let mut done = true;
         let name = operation_name(api::OperationType::Cancel, volume, client);
@@ -960,10 +991,20 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             let named = |volume: &api::LocalPathVolume, op: &api::LocalCSIAgentOperation| {
                 volume.metadata.name.as_deref() == Some(op.spec.volume.as_str())
             };
+            // A volume that changes its StorageClass is on the node of its last pass all along:
+            // it is handed over when it is as the `Copy` of the group says it is to be.
+            let changed = |volume: &api::LocalPathVolume, op: &api::LocalCSIAgentOperation| {
+                let copy = group.iter().find(|other| other.same_chain(op) && other.description().is_some());
+                let becomes = copy.and_then(|copy| copy.description());
+                volume.status.as_ref().is_none_or(|status| status.from.is_none())
+                    && becomes.is_some_and(|becomes| !super::class::moves_data(&volume.spec, becomes))
+            };
             let handed = group.iter().any(|op| {
                 op.spec.kind == api::OperationType::Sync
                     && op.state() == Some(api::TransferState::Copied)
-                    && volumes.iter().any(|v| named(v, op) && v.data_node() == op.spec.node)
+                    && volumes
+                        .iter()
+                        .any(|v| named(v, op) && v.data_node() == op.spec.node && (!op.in_place() || changed(v, op)))
             });
             let mut called_back = false;
             for volume in &volumes {
@@ -993,13 +1034,28 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                     self.call_back(volume, &node, &client, &operations).await?;
                     called_back = true;
                 }
+                // The pods of a volume that stays on its node are where they have to be.
                 if let Some((namespace, claim)) = client.namespace.as_deref().zip(volume.spec.claim.as_ref())
                     && called_back
+                    && !op.in_place()
                 {
                     let name = volume.metadata.name.as_deref().unwrap_or_default();
                     self.release_pods(namespace, &[name], std::slice::from_ref(&claim.name), &node).await?;
                 }
             }
+        }
+        // A volume that is on record as kept the way it was, and that no migration has and no
+        // chain takes anywhere: a call back that was not finished. It is finished here.
+        for volume in &volumes {
+            let uid = volume.metadata.uid.as_deref().unwrap_or_default();
+            if volume.status.as_ref().is_none_or(|status| status.from.is_none())
+                || volume.metadata.deletion_timestamp.is_some()
+                || holder(migrations, "", uid).is_some()
+                || volume.migration(operations.iter()).is_some()
+            {
+                continue;
+            }
+            self.set_back(volume).await?;
         }
         Ok(())
     }

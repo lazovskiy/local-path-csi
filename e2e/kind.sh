@@ -1262,8 +1262,8 @@ check "a migration to the StorageClass the volume is of has nothing to do" event
 
 # What is refused.
 to_class to-plain classy local-plain
-check "a migration to a StorageClass of another pool is refused: it takes a copy" eventually 60 is = Failed lvmig '{.status.phase}' to-plain
-check "with the reason" sh -c "kubectl get localvolumemigration to-plain -o 'jsonpath={.status.message}' | grep -q 'would have its data copied'"
+check "a migration to a StorageClass of another pool takes a copy: it is refused for a pod nothing would start again" eventually 60 is = Failed lvmig '{.status.phase}' to-plain
+check "with the reason" sh -c "kubectl get localvolumemigration to-plain -o 'jsonpath={.status.message}' | grep -q 'pod classy has no controller'"
 to_class to-none classy no-such-class
 check "a migration to a StorageClass there is none of is refused" eventually 60 is = Failed lvmig '{.status.phase}' to-none
 to_class to-both classy local-floating "targetNode: $A"
@@ -1347,6 +1347,74 @@ kubectl delete localvolumemigration mark-floating mark-local mark-again --wait=t
 kubectl delete pod marked --wait=true >/dev/null
 kubectl delete pvc marked --wait=true >/dev/null
 check "set back to Delete, the PersistentVolume made again goes with its claim, and the volume with it" eventually 120 gone localpathvolume "$MARKED_PV"
+
+echo "== volume that becomes a volume of a StorageClass of another pool"
+# The pod of the Deployment is ready, on the node it was on when the section began.
+swap_ready() { kubectl wait pods -l app=mover --for=condition=Ready --timeout=5s && test "$(kubectl get pods -l app=mover -o jsonpath='{.items[*].spec.nodeName}')" = "$SWAP_NODE"; }
+swap_sum() { kubectl exec deploy/mover -- md5sum /data/blob | cut -d' ' -f1; }
+# in_pool <path of the pool> <part>: what the node of the volume has of it there.
+in_pool() { node_sh "$SWAP_NODE" "ls -d $1/$2/$SWAP_PV* 2>/dev/null"; }
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: mover}
+spec: {accessModes: [ReadWriteOnce], storageClassName: local, resources: {requests: {storage: 100Mi}}}
+YAML
+mover 1
+check "a pod of a Deployment writes to a pinned volume" eventually 180 kubectl wait pods -l app=mover --for=condition=Ready --timeout=5s
+SWAP_PV="$(jp '{.spec.volumeName}' pvc mover)"
+SWAP_NODE="$(lv '{.status.node}' "$SWAP_PV")"
+kubectl exec deploy/mover -- sh -c 'dd if=/dev/urandom of=/data/blob bs=1M count=30 2>/dev/null'
+SWAP_SUM="$(swap_sum)"
+check "an agent does not say what a volume was before a change of its StorageClass" \
+  answers "an agent does not change status.from of a volume" "$SWAP_NODE" "localpathvolumes/$SWAP_PV/status" '{"status":{"from":{"pool":"plain","dirMode":"0770"}}}'
+to_class swap-plain mover local-plain
+SWAP_UID="$(lvmig '{.metadata.uid}' swap-plain)"
+check "a migration copies the volume into the other pool of its node while the pod writes" eventually 120 is = "Copied/$SWAP_NODE/$SWAP_NODE/plain" jp '{.status.state}/{.spec.node}/{.spec.copy.sourceNode}/{.spec.copy.description.pool}' localcsiagentoperation "$SWAP_PV-copy-${SWAP_UID:0:8}"
+check "it succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' swap-plain
+check "the volume is of the other StorageClass and pool, on its node, after one hand over" is = "local-plain/plain/$SWAP_NODE/$SWAP_NODE/1/Ready" lv '{.spec.storageClass}/{.spec.pool}/{.spec.node}/{.status.node}/{.status.moves}/{.status.phase}' "$SWAP_PV"
+check "nothing is on record of what it was" is = "" lv '{.status.from}' "$SWAP_PV"
+check "its data is in the other pool" in_pool /var/lib/local-path-csi-plain volumes
+check "what it was is kept in the trash of the pool of before" eventually 60 in_pool /mnt/local-path-csi trash
+check "and is no volume there" sh -c "! docker exec $SWAP_NODE test -e /mnt/local-path-csi/volumes/$SWAP_PV"
+check "an event says where it is kept" eventually 30 event MovedToTrash "the volume is in pool plain now: what it was in pool default on node $SWAP_NODE"
+check "the pod is back on its node" eventually 180 swap_ready
+check "it finds what the pod of before wrote" is = first kubectl exec deploy/mover -- head -1 /data/log
+check "every byte of it" is = "$SWAP_SUM" swap_sum
+LINES="$(lines)"
+check "and goes on writing" sh -c "sleep 2; test \"\$(kubectl exec deploy/mover -- sh -c 'wc -l < /data/log')\" -gt $LINES"
+check "the last pass compared contents" is = Checksum jp '{.spec.sync.verify}' localcsiagentoperation "$SWAP_PV-sync-$(lv '{.metadata.generation}' "$SWAP_PV")"
+check "the migration says how long the volume could not be mounted" test "$(lvmig '{.status.downtimeSeconds}' swap-plain)" -ge 0
+check "the claim says in labels what its volume is of" eventually 60 is = persistentvolumeclaim/mover marked pvc local-plain plain
+check "the controller counts the volume in the pool it is in" eventually 60 is = 1 metric controller "" "local_path_csi_volumes{node=\"$SWAP_NODE\",pool=\"plain\",mobility=\"Pinned\",phase=\"Ready\"}"
+
+# The way back, into a pool with a quota.
+to_class swap-local mover local
+check "a migration back to the StorageClass of the claim succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' swap-local
+check "the volume is in the pool of before, after two hand overs" is = "local/default/$SWAP_NODE/2/Ready" lv '{.spec.storageClass}/{.spec.pool}/{.status.node}/{.status.moves}/{.status.phase}' "$SWAP_PV"
+check "its data is a volume there again" in_pool /mnt/local-path-csi volumes
+check "the labels are taken off the claim" eventually 60 unmarked pvc mover
+check "the pod is back" eventually 180 swap_ready
+check "with every byte" is = "$SWAP_SUM" swap_sum
+check "the volume has its size again: a write past it fails" sh -c '! kubectl exec deploy/mover -- dd if=/dev/zero of=/data/big bs=1M count=200'
+kubectl exec deploy/mover -- rm -f /data/big
+
+# A change that is called back.
+mover 60
+check "a pod that takes a minute to stop runs on the node" eventually 180 swap_ready
+to_class swap-late mover local-plain "cutoverTimeout: 15s"
+check "a migration whose pod does not stop within its cutoverTimeout fails" eventually 240 is = Failed lvmig '{.status.phase}' swap-late
+check "and says why" sh -c "kubectl get localvolumemigration swap-late -o jsonpath='{.status.message}' | grep -q 'not let go within 15s'"
+check "the copy it made is cancelled" is = Completed jp '{.status.state}' localcsiagentoperation "$SWAP_PV-cancel-$(lvmig '{.metadata.uid}' swap-late | cut -c1-8)"
+check "the volume is what it was" is = "local/default/$SWAP_NODE/2/" lv '{.spec.storageClass}/{.spec.pool}/{.status.node}/{.status.moves}/{.status.from}' "$SWAP_PV"
+check "nothing of the copy stays in the other pool" eventually 60 sh -c "! docker exec $SWAP_NODE sh -c 'ls -d /var/lib/local-path-csi-plain/incoming/$SWAP_PV* /var/lib/local-path-csi-plain/volumes/$SWAP_PV*'"
+check "its pod comes back" eventually 180 swap_ready
+check "with its data" is = "$SWAP_SUM" swap_sum
+kubectl delete localvolumemigration swap-plain swap-local swap-late --wait=true >/dev/null
+kubectl delete deployment mover --wait=true >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc mover --wait=true >/dev/null
+check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$SWAP_PV"
 
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"

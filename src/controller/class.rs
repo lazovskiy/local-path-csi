@@ -5,16 +5,28 @@
 //! what `CreateVolume` makes one with. When the new description keeps the data where it is - the
 //! same pool, and in a pool that makes filesystems the same filesystem - the change is one write
 //! of the record, and no pod is stopped.
+//!
+//! Otherwise the data is copied into the pool of the new description on the node of the volume,
+//! in the steps of a move to another node: a warm `Copy` that carries the new description, a
+//! fence, the eviction of the pods, a last pass, the hand over. The fence is two writes: what
+//! the volume is goes to `status.from`, then the new description goes to `spec`. While
+//! `status.from` is there the agent keeps the volume by it. The hand over is one write of the
+//! status that removes it: from then on the copy is the volume. Called back, `spec` gets
+//! `status.from` again.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use k8s_openapi::api::core::v1::Pod;
 use tonic::Status;
 
-use super::migration::{alive, held_by, holder, listed};
+use super::migration::{
+    RETAIN_MARGIN, alive, client_ref, copy_in_place, created, cutover_timeout, held_by, holder, last_pass, listed,
+    operation, operation_name, pod_name, seconds, terminating, unmovable,
+};
 use super::{ControllerService, request};
 use crate::csi::volume_capability;
 use crate::csi::volume_capability::access_mode;
+use crate::store::pod_claims;
 use crate::{api, csi, events, store};
 
 /// The parameter of a StorageClass the provisioner reads for the filesystem of its volumes.
@@ -74,6 +86,12 @@ fn kept_as_recorded(volume: &api::LocalPathVolume) -> bool {
             .is_some_and(|ready| ready.status == "True" && ready.observed_generation == volume.metadata.generation)
 }
 
+/// How the pool `name` keeps its volumes on the node that reports `status`.
+fn backend_of(status: Option<&api::LocalPathNodeStatus>, name: &str) -> Option<(api::PoolBackend, String)> {
+    let pool = status?.pools.iter().find(|pool| pool.name == name)?;
+    Some((pool.backend, pool.path.clone()))
+}
+
 impl<S: store::Store + store::Migrations> ControllerService<S> {
     /// One step of a migration that names StorageClass `class`.
     pub(super) async fn change_class(
@@ -84,7 +102,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
     ) -> Result<(), Status> {
         match migration.status.as_ref().and_then(|status| status.phase) {
             None => self.admit_class(migration, class, now).await,
+            Some(api::MigrationPhase::Precopying) => self.precopy_class(migration, class, now).await,
+            Some(api::MigrationPhase::CuttingOver) => self.cut_over_class(migration, class, now).await,
             Some(api::MigrationPhase::Finishing) => self.finish_class(migration, class, now).await,
+            Some(api::MigrationPhase::RollingBack) => self.roll_back_class(migration, now).await,
             Some(_) => Ok(()),
         }
     }
@@ -147,6 +168,41 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(Ok(spec))
     }
 
+    /// Why the data of `volume` cannot be copied on its node into what `spec` describes; `None`
+    /// when it can. Read anew: the pools, the agent.
+    async fn uncopied(
+        &self,
+        class: &str,
+        volume: &api::LocalPathVolume,
+        spec: &api::LocalPathVolumeSpec,
+    ) -> Result<Option<String>, Status> {
+        let node = volume.data_node();
+        let reported = self.store.node(node).await?;
+        let status = reported.as_ref().and_then(|node| node.status.as_ref());
+        if !status.is_some_and(|status| status.capabilities.iter().any(|c| c == api::CAPABILITY_OPERATIONS)) {
+            return Ok(Some(format!(
+                "the agent of node {node} cannot be asked for copies: it is not running, or runs an older version"
+            )));
+        }
+        let (old, new) = (backend_of(status, &volume.spec.pool), backend_of(status, &spec.pool));
+        let directories = |pool: &Option<(api::PoolBackend, String)>| {
+            pool.as_ref().is_some_and(|(backend, _)| *backend == api::PoolBackend::Directory)
+        };
+        if !directories(&old) || !directories(&new) || volume.spec.is_device() || spec.is_device() {
+            return Ok(Some(format!(
+                "it would have its data copied, from pool {} to pool {} of StorageClass {class}, and this version copies only between two pools of directories",
+                volume.spec.pool, spec.pool
+            )));
+        }
+        if old.map(|(_, path)| path) == new.map(|(_, path)| path) {
+            return Ok(Some(format!(
+                "pool {} and pool {} of StorageClass {class} are one directory on node {node}",
+                volume.spec.pool, spec.pool
+            )));
+        }
+        Ok(None)
+    }
+
     /// Why `volume` cannot be given another description now; `None` when it can.
     fn unfit(volume: &api::LocalPathVolume) -> Option<String> {
         if volume.metadata.deletion_timestamp.is_some() {
@@ -157,6 +213,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         }
         if volume.phase() != Some(api::Phase::Ready) {
             return Some("is not ready".into());
+        }
+        if volume.changing().is_some() {
+            return Some("is being made a volume of another StorageClass".into());
         }
         volume.destination().map(|node| format!("is on its way to node {node}"))
     }
@@ -190,6 +249,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         let migrations = self.store.migrations().await?;
         let uid = migration.metadata.uid.as_deref().unwrap_or_default();
         let mut admitted = Vec::new();
+        // The claims whose volumes are copied, and what the copies take of each pool of a node.
+        let mut copied: Vec<String> = Vec::new();
+        let mut needed: BTreeMap<(String, String), u64> = BTreeMap::new();
         for (claim, volume) in found {
             // Before anything else: what the volume is now says little while another changes it.
             if let Some(other) = holder(&migrations, uid, volume.metadata.uid.as_deref().unwrap_or_default()) {
@@ -219,11 +281,21 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                 Err(why) => return refused(format!("the volume of claim {claim}: {why}")).await,
             };
             if moves_data(&volume.spec, &spec) {
-                let why = format!(
-                    "the volume of claim {claim} would have its data copied, from pool {} to pool {} of StorageClass {class}, and this version changes a StorageClass only where the data stays as it is",
-                    volume.spec.pool, spec.pool
-                );
-                return refused(why).await;
+                if let Some(why) = self.uncopied(class, &volume, &spec).await? {
+                    return refused(format!("the volume of claim {claim}: {why}")).await;
+                }
+                let node = volume.data_node().to_string();
+                let total = needed.entry((node.clone(), spec.pool.clone())).or_default();
+                *total += volume.spec.size_bytes;
+                match self.free_bytes(&node, &spec.pool).await? {
+                    Err(closed) => return refused(closed.to_string()).await,
+                    Ok(free) if free < *total => {
+                        let why = format!("pool {} on node {node} has {free} bytes left, {total} needed", spec.pool);
+                        return refused(why).await;
+                    }
+                    Ok(_) => {}
+                }
+                copied.push(claim.clone());
             }
             let (volume_uid, source_node) =
                 (volume.metadata.uid.clone().unwrap_or_default(), volume.data_node().to_string());
@@ -240,30 +312,329 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return Ok(());
         }
         let claims: Vec<&str> = admitted.iter().map(|volume| volume.claim.as_str()).collect();
+        if copied.is_empty() {
+            let note = format!(
+                "the volumes of claims {} become volumes of StorageClass {class}: their data stays as it is, and no pod is stopped",
+                listed(&claims)
+            );
+            let notice = events::Notice::normal("MigrationStarted", note);
+            return self
+                .enter(migration, api::MigrationPhase::Finishing, notice, |status| {
+                    status.volumes = admitted;
+                    status.started_at = started;
+                    status.downtime_seconds = Some(0);
+                })
+                .await
+                .map(|_| ());
+        }
+        // The pods of the volumes that are copied are stopped for the last pass.
+        for pod in pods.iter().filter(|pod| pod_claims(pod).iter().any(|claim| copied.contains(claim))) {
+            if let Some(why) = unmovable(pod) {
+                return refused(why).await;
+            }
+        }
         let note = format!(
-            "the volumes of claims {} become volumes of StorageClass {class}: their data stays as it is, and no pod is stopped",
-            listed(&claims)
+            "the volumes of claims {} become volumes of StorageClass {class}: the data of claims {} is copied on its node while the pods run",
+            listed(&claims),
+            listed(&copied)
         );
         let notice = events::Notice::normal("MigrationStarted", note);
-        self.enter(migration, api::MigrationPhase::Finishing, notice, |status| {
+        self.enter(migration, api::MigrationPhase::Precopying, notice, |status| {
             status.volumes = admitted;
             status.started_at = started;
-            status.downtime_seconds = Some(0);
         })
         .await
         .map(|_| ())
     }
 
-    /// Gives every volume that has not got it yet its new description, and ends the migration
-    /// once the agents keep the volumes by it.
+    /// Calls the change back, for `reason`.
+    async fn give_up_class(&self, migration: &api::LocalVolumeMigration, reason: String) -> Result<(), Status> {
+        let notice = events::Notice::warning("MigrationRollingBack", format!("the change is called back: {reason}"));
+        self.enter(migration, api::MigrationPhase::RollingBack, notice, |_| {}).await.map(|_| ())
+    }
+
+    /// The `Copy` this migration has asked for `volume`, when it has.
+    fn copy_of<'a>(
+        operations: &'a [api::LocalCSIAgentOperation],
+        client: &api::ClientRef,
+        volume: &api::LocalPathVolume,
+    ) -> Option<&'a api::LocalCSIAgentOperation> {
+        let name = operation_name(api::OperationType::Copy, volume, client);
+        operations.iter().find(|op| op.metadata.name.as_deref() == Some(name.as_str()) && op.description().is_some())
+    }
+
+    /// The pods of the namespace of `migration` that are alive and mount one of `claims`.
+    async fn users_of(&self, migration: &api::LocalVolumeMigration, claims: &[String]) -> Result<Vec<Pod>, Status> {
+        self.users(migration.metadata.namespace.as_deref().unwrap_or_default(), claims).await
+    }
+
+    /// Copies the volumes whose data has to be elsewhere while their pods run, then checks that
+    /// the pods can be stopped and starts the cutover.
+    async fn precopy_class(&self, migration: &api::LocalVolumeMigration, class: &str, now: u64) -> Result<(), Status> {
+        let current = match self.current(migration).await? {
+            Ok(current) => current,
+            Err(why) => return self.give_up_class(migration, why).await,
+        };
+        let client = client_ref(migration);
+        let retain = cutover_timeout(migration).unwrap_or_default() + RETAIN_MARGIN.as_secs();
+        let operations = self.store.operations().await?;
+        // What each volume that is copied is to be: of its `Copy`, or made now for a new one.
+        let mut copies: Vec<(&api::MigratedVolume, &api::LocalPathVolume, Option<&api::LocalCSIAgentOperation>)> =
+            Vec::new();
+        let mut missing: Vec<(&api::LocalPathVolume, api::LocalPathVolumeSpec)> = Vec::new();
+        for (entry, volume) in &current {
+            if let Some(why) = self.silent(volume.data_node()).await? {
+                return self.give_up_class(migration, why).await;
+            }
+            if let Some(copy) = Self::copy_of(&operations, &client, volume) {
+                copies.push((entry, volume, Some(copy)));
+                continue;
+            }
+            if volume.spec.storage_class.as_deref() == Some(class) {
+                continue;
+            }
+            let kept = |why: String| format!("the volume of claim {}: {why}", entry.claim);
+            if let Some(why) = Self::unfit(volume) {
+                return self.give_up_class(migration, kept(format!("it {why}"))).await;
+            }
+            let spec = match self.described(class, volume).await? {
+                Ok(spec) => spec,
+                Err(why) => return self.give_up_class(migration, kept(why)).await,
+            };
+            if !moves_data(&volume.spec, &spec) {
+                continue;
+            }
+            if let Some(why) = self.uncopied(class, volume, &spec).await? {
+                return self.give_up_class(migration, kept(why)).await;
+            }
+            copies.push((entry, volume, None));
+            missing.push((volume, spec));
+        }
+        if !missing.is_empty() {
+            // The room is looked at and taken under the lock of every placement.
+            let _placing = self.placing.lock().await;
+            let mut pools: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+            for (volume, spec) in &missing {
+                *pools.entry((volume.data_node(), spec.pool.as_str())).or_default() += volume.spec.size_bytes;
+            }
+            for ((node, pool), needed) in pools {
+                match self.free_bytes(node, pool).await? {
+                    Err(closed) => return self.give_up_class(migration, closed.to_string()).await,
+                    Ok(free) if free < needed => {
+                        let why = format!("pool {pool} on node {node} has {free} bytes left, {needed} needed");
+                        return self.give_up_class(migration, why).await;
+                    }
+                    Ok(_) => {}
+                }
+            }
+            for (volume, spec) in &missing {
+                self.store.create_operation(&copy_in_place(&client, volume, spec, retain)).await?;
+            }
+            return Ok(());
+        }
+        // A Floating volume follows its pods while the copy is warm: the copy was of a volume of
+        // another node then, and its agent makes it no more.
+        for (entry, volume, _) in &copies {
+            if volume.data_node() != entry.source_node {
+                let why =
+                    format!("the volume of claim {} has moved to node {} meanwhile", entry.claim, volume.data_node());
+                return self.give_up_class(migration, why).await;
+            }
+        }
+        let done = |copy: &Option<&api::LocalCSIAgentOperation>| {
+            copy.is_some_and(|copy| copy.state() == Some(api::TransferState::Copied))
+        };
+        let copied = copies.iter().filter(|(_, _, copy)| done(copy)).count();
+        if copied < copies.len() {
+            let note =
+                format!("copying the volumes on their nodes while their pods run: {copied} of {} copied", copies.len());
+            return self.note(migration, note).await;
+        }
+
+        // Before the volumes are fenced: whatever stops the cutover now leaves the pods running.
+        for (entry, volume, _) in &copies {
+            if let Some(node) = volume.destination() {
+                let note =
+                    format!("the volume of claim {} is on its way to node {node}, after a pod: waiting", entry.claim);
+                return self.note(migration, note).await;
+            }
+            // The pods come back to the node of the volume.
+            if !self.store.schedulable(volume.data_node()).await? {
+                let note = format!("node {} is closed for scheduling: waiting until it opens", volume.data_node());
+                return self.note(migration, note).await;
+            }
+        }
+        let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
+        let claims: Vec<String> = copies.iter().map(|(entry, _, _)| entry.claim.clone()).collect();
+        for pod in self.users_of(migration, &claims).await? {
+            if let store::Eviction::Refused(why) = self.store.evict(namespace, pod_name(&pod), true).await? {
+                let note = format!("pod {} cannot be evicted now ({why}): waiting", pod_name(&pod));
+                return self.note(migration, note).await;
+            }
+        }
+        let note = format!(
+            "the volumes of claims {} are given to no pod until they are handed over, their pods are evicted",
+            listed(&claims)
+        );
+        let notice = events::Notice::normal("MigrationCutover", note);
+        self.enter(migration, api::MigrationPhase::CuttingOver, notice, |status| {
+            status.cutover_started_at = Some(api::time(now));
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Fences the volumes that are copied, evicts their pods, runs the last pass and hands the
+    /// volumes over, all of them at once.
+    async fn cut_over_class(&self, migration: &api::LocalVolumeMigration, class: &str, now: u64) -> Result<(), Status> {
+        let current = match self.current(migration).await? {
+            Ok(current) => current,
+            Err(why) => return self.give_up_class(migration, why).await,
+        };
+        let status = migration.status.clone().unwrap_or_default();
+        let started = seconds(status.cutover_started_at.as_ref()).unwrap_or(now);
+        let timeout = cutover_timeout(migration).unwrap_or_default();
+        if now >= started.saturating_add(timeout) {
+            let why = format!(
+                "the volumes were not let go within {}",
+                migration.spec.cutover_timeout.as_deref().unwrap_or("30m")
+            );
+            return self.give_up_class(migration, why).await;
+        }
+        let client = client_ref(migration);
+        let operations = self.store.operations().await?;
+        let copies: Vec<(&api::MigratedVolume, &api::LocalPathVolume, &api::LocalPathVolumeSpec)> = current
+            .iter()
+            .filter_map(|(entry, volume)| {
+                Some((entry, volume, Self::copy_of(&operations, &client, volume)?.description()?))
+            })
+            .collect();
+
+        // The fence: how the data is kept goes on record first, then the volume is described
+        // anew. From then on its node gives it to no pod.
+        let mut fenced = true;
+        for (entry, volume, becomes) in &copies {
+            if let Some(why) = self.silent(volume.data_node()).await? {
+                return self.give_up_class(migration, why).await;
+            }
+            if volume.changing().is_some() {
+                continue;
+            }
+            fenced = false;
+            if volume.data_node() != entry.source_node || volume.spec.node != entry.source_node {
+                let why = format!("the volume of claim {} was sent to another node meanwhile", entry.claim);
+                return self.give_up_class(migration, why).await;
+            }
+            let mut read = (*volume).clone();
+            if read.status.as_ref().is_none_or(|status| status.from.is_none()) {
+                if !self.store.set_from(&read, Some(&read.spec.described())).await? {
+                    continue;
+                }
+                let name = read.metadata.name.clone().unwrap_or_default();
+                let Some(written) = self.store.volume(&name).await? else { continue };
+                read = written;
+            }
+            // Written only over the record the first write left: of this size, on this node.
+            if read.status.as_ref().and_then(|status| status.from.as_ref()) != Some(&read.spec.described()) {
+                continue;
+            }
+            let becomes = api::LocalPathVolumeSpec {
+                node: read.spec.node.clone(),
+                size_bytes: read.spec.size_bytes,
+                claim: read.spec.claim.clone(),
+                ..(*becomes).clone()
+            };
+            if self.store.set_description(&read, &becomes).await? {
+                tracing::info!(volume = %entry.volume, class, "the volume is fenced: it is sent to another StorageClass");
+            }
+        }
+        if !fenced {
+            return Ok(());
+        }
+
+        // The pods that may have the volumes mounted: the ones created before the cutover. The
+        // ones created since cannot mount them.
+        let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
+        let claims: Vec<String> = copies.iter().map(|(entry, _, _)| entry.claim.clone()).collect();
+        let before: Vec<Pod> = self
+            .users_of(migration, &claims)
+            .await?
+            .into_iter()
+            .filter(|pod| created(pod).is_none_or(|created| created < started))
+            .collect();
+        for pod in before.iter().filter(|pod| !terminating(pod)) {
+            match self.store.evict(namespace, pod_name(pod), false).await? {
+                store::Eviction::Evicted => {
+                    let note =
+                        format!("pod {} is evicted: its volumes become volumes of StorageClass {class}", pod_name(pod));
+                    self.announce(migration, &events::Notice::normal("PodEvicted", note)).await;
+                }
+                store::Eviction::Refused(why) => {
+                    let note = format!("pod {} cannot be evicted now ({why}): trying again", pod_name(pod));
+                    return self.note(migration, note).await;
+                }
+            }
+        }
+        if !before.is_empty() {
+            let names: Vec<&str> = before.iter().map(pod_name).collect();
+            return self.note(migration, format!("waiting for pods {} to stop", listed(&names))).await;
+        }
+
+        // The last pass of each volume, as soon as nothing has it mounted.
+        let mut copied = 0;
+        for (_, volume, _) in &copies {
+            let sync = operations.iter().find(|op| op.syncs(volume) && op.spec.client_ref.uid == client.uid);
+            match sync {
+                None => self.store.create_operation(&last_pass(&client, volume, volume.data_node())).await?,
+                Some(sync) if sync.state() == Some(api::TransferState::Copied) => copied += 1,
+                Some(_) => {}
+            }
+        }
+        if copied < copies.len() {
+            let note = format!("the last pass copies the volumes: {copied} of {} copied", copies.len());
+            return self.note(migration, note).await;
+        }
+
+        // The point of no return: the decision is written first, the handover follows it.
+        let note = format!("the volumes of claims {} are handed over to their copies", listed(&claims));
+        let downtime = now.saturating_sub(started);
+        let notice = events::Notice::normal("VolumesHandedOver", note);
+        if self
+            .enter(migration, api::MigrationPhase::Finishing, notice, |s| s.downtime_seconds = Some(downtime))
+            .await?
+        {
+            for (_, volume, _) in &copies {
+                self.hand_over(volume, volume.data_node()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands over what is not yet, gives every volume that needs no copy its new description,
+    /// and ends the migration once the agents keep the volumes by it.
     async fn finish_class(&self, migration: &api::LocalVolumeMigration, class: &str, now: u64) -> Result<(), Status> {
         let status = migration.status.clone().unwrap_or_default();
+        let client = client_ref(migration);
+        let operations = self.store.operations().await?;
         let mut waiting: Vec<&str> = Vec::new();
         for entry in &status.volumes {
             let volume = self.store.volume(&entry.volume).await?;
             let volume = volume.filter(|v| v.metadata.uid.as_deref().unwrap_or_default() == entry.volume_uid);
             // A volume deleted meanwhile has nothing to become.
             let Some(volume) = volume.filter(|v| v.metadata.deletion_timestamp.is_none()) else { continue };
+            if volume.changing().is_some() {
+                // Fenced and not handed over yet: by its last pass, one more when it has changed.
+                waiting.push(&entry.claim);
+                let sync = operations.iter().find(|op| op.syncs(&volume) && op.spec.client_ref.uid == client.uid);
+                match sync {
+                    Some(sync) if sync.state() == Some(api::TransferState::Copied) => {
+                        self.hand_over(&volume, volume.data_node()).await?
+                    }
+                    Some(_) => {}
+                    None => self.store.create_operation(&last_pass(&client, &volume, volume.data_node())).await?,
+                }
+                continue;
+            }
             if volume.spec.storage_class.as_deref() == Some(class) {
                 if !kept_as_recorded(&volume) {
                     waiting.push(&entry.claim);
@@ -302,6 +673,88 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         self.enter(migration, api::MigrationPhase::Succeeded, notice, |s| s.completed_at = Some(api::time(now)))
             .await
             .map(|_| ())
+    }
+
+    /// Calls the change of every volume back; then the migration has failed.
+    async fn roll_back_class(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
+        let client = client_ref(migration);
+        let status = migration.status.clone().unwrap_or_default();
+        let operations = self.store.operations().await?;
+        let mut done = true;
+        for entry in &status.volumes {
+            let volume = self.store.volume(&entry.volume).await?;
+            let Some(volume) = volume.filter(|v| v.metadata.uid.as_deref().unwrap_or_default() == entry.volume_uid)
+            else {
+                continue;
+            };
+            if volume.metadata.deletion_timestamp.is_none() {
+                done &= self.call_back_in_place(&volume, &client, &operations).await?;
+            }
+        }
+        if done {
+            let note = status.message.clone().unwrap_or_else(|| "the change is called back".into());
+            let notice = events::Notice::warning("MigrationFailed", note);
+            self.enter(migration, api::MigrationPhase::Failed, notice, |s| s.completed_at = Some(api::time(now)))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+impl<S: store::Store> ControllerService<S> {
+    /// Takes one step to call back what `client` began with a volume that stays on its node: a
+    /// `Cancel` of its chain, which removes the copy; the spec set to what the data is kept as;
+    /// that taken off the record. Returns whether nothing is left to do.
+    pub(super) async fn call_back_in_place(
+        &self,
+        volume: &api::LocalPathVolume,
+        client: &api::ClientRef,
+        operations: &[api::LocalCSIAgentOperation],
+    ) -> Result<bool, Status> {
+        let name = volume.metadata.name.as_deref().unwrap_or_default();
+        // The copy is called off where it was asked for: the volume may have left that node since.
+        let copy = operations
+            .iter()
+            .find(|op| op.spec.volume == name && op.spec.client_ref.uid == client.uid && op.description().is_some());
+        let recorded = volume.status.as_ref().is_some_and(|status| status.from.is_some());
+        if copy.is_none() && !recorded {
+            return Ok(true);
+        }
+        let mut done = true;
+        if let Some(copy) = copy {
+            let cancel = operation_name(api::OperationType::Cancel, volume, client);
+            match operations.iter().find(|op| op.metadata.name.as_deref() == Some(cancel.as_str())) {
+                None => {
+                    let cancel = operation(client, api::OperationType::Cancel, volume, &copy.spec.node, 0);
+                    self.store.create_operation(&cancel).await?;
+                    done = false;
+                }
+                Some(cancel) => done &= cancel.state() == Some(api::TransferState::Completed),
+            }
+        }
+        if recorded {
+            self.set_back(volume).await?;
+            done = false;
+        }
+        Ok(done)
+    }
+
+    /// Takes a volume that has `status.from` one step back to what that says: the spec first,
+    /// then `status.from` off the record.
+    pub(super) async fn set_back(&self, volume: &api::LocalPathVolume) -> Result<(), Status> {
+        let name = volume.metadata.name.as_deref().unwrap_or_default();
+        match volume.changing() {
+            Some(from) => {
+                if self.store.set_description(volume, &volume.spec.with(from)).await? {
+                    let class = from.storage_class.as_deref().unwrap_or("none on record");
+                    tracing::info!(volume = %name, class, "the change of StorageClass is called back");
+                }
+            }
+            None => {
+                self.store.set_from(volume, None).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -784,8 +1237,7 @@ mod tests {
 
     #[tokio::test]
     async fn change_that_takes_a_copy_is_refused_before_anything_is_done() {
-        for (target, pools) in [("fast", "from pool default to pool fast"), ("thin", "from pool default to pool thin")]
-        {
+        for (target, pools) in [("thin", "from pool default to pool thin")] {
             let (service, store) = cluster().await;
             let before = store.get("pv-data").unwrap();
             let message = refusal(&service, &store, target).await;
@@ -800,5 +1252,354 @@ mod tests {
         service.migrate_once(NOW).await;
         assert_eq!(status(&store).phase, Some(api::MigrationPhase::Failed));
         assert_eq!(store.get("pv-db").unwrap().spec.fs_type.as_deref(), Some("ext4"));
+    }
+
+    /// Pod `name` of a StatefulSet, made at `created`, that uses `claims` on node a.
+    fn owned(name: &str, created: u64, claims: &[&str]) -> Pod {
+        let mut pod = pod(name, claims);
+        pod.metadata.creation_timestamp = Some(api::time(created));
+        let owner = serde_json::json!({
+            "apiVersion": "apps/v1", "kind": "StatefulSet", "name": "app", "uid": "u", "controller": true,
+        });
+        pod.metadata.owner_references = Some(vec![serde_json::from_value(owner).unwrap()]);
+        pod
+    }
+
+    /// The cluster of the tests, pod app-0 being one of a StatefulSet.
+    async fn restartable() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
+        let (service, store) = cluster().await;
+        store.add_pod("default", owned("app-0", 1_000, &["data"]));
+        (service, store)
+    }
+
+    /// The agents do what they are asked at once.
+    fn agents(store: &memory::MemoryStore) {
+        for operation in store.operations.lock().unwrap().values_mut() {
+            let state = match operation.spec.kind {
+                api::OperationType::Cancel => api::TransferState::Completed,
+                _ => api::TransferState::Copied,
+            };
+            operation.status.get_or_insert_with(Default::default).state = Some(state);
+        }
+    }
+
+    fn asked(store: &memory::MemoryStore, kind: api::OperationType) -> Vec<api::LocalCSIAgentOperation> {
+        store.operations.lock().unwrap().values().filter(|operation| operation.spec.kind == kind).cloned().collect()
+    }
+
+    /// Passes of the loop at `now`, the agents doing their part between them, until `reached`.
+    async fn until(
+        service: &ControllerService<memory::MemoryStore>,
+        store: &memory::MemoryStore,
+        now: u64,
+        what: &str,
+        reached: impl Fn(&memory::MemoryStore) -> bool,
+    ) {
+        for _ in 0..20 {
+            if reached(store) {
+                return;
+            }
+            service.migrate_once(now).await;
+            agents(store);
+        }
+        panic!("never got to where {what}: {:?}", status(store));
+    }
+
+    fn phase_is(phase: api::MigrationPhase) -> impl Fn(&memory::MemoryStore) -> bool {
+        move |store| status(store).phase == Some(phase)
+    }
+
+    /// The migration of claim `data` to StorageClass `fast`, taken to where the volume is fenced:
+    /// the record describes the volume it is to be, the data is as it was.
+    async fn fenced() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
+        let (service, store) = restartable().await;
+        let mut change = migration(&["data"], "fast");
+        change.spec.cutover_timeout = Some("30s".into());
+        store.add_migration(change);
+        until(&service, &store, NOW, "the volume is fenced", |store| {
+            store.get("pv-data").unwrap().changing().is_some()
+        })
+        .await;
+        (service, store)
+    }
+
+    #[tokio::test]
+    async fn volume_is_copied_into_the_pool_of_its_new_storage_class_and_then_handed_over() {
+        let (service, store) = restartable().await;
+        store.add_migration(migration(&["data"], "fast"));
+        let was = store.get("pv-data").unwrap();
+
+        service.migrate_once(NOW).await;
+        assert_eq!(status(&store).phase, Some(api::MigrationPhase::Precopying), "{:?}", status(&store));
+        service.migrate_once(NOW).await;
+        let copies = asked(&store, api::OperationType::Copy);
+        let [copy] = copies.as_slice() else { panic!("one warm copy is asked for: {copies:?}") };
+        assert_eq!((copy.spec.node.as_str(), copy.source_node()), ("a", Some("a")), "on the node of the volume");
+        let becomes = copy.description().expect("the copy is made by the description the volume is to have");
+        assert_eq!((becomes.pool.as_str(), becomes.storage_class.as_deref()), ("fast", Some("fast")));
+        service.migrate_once(NOW).await;
+        assert_eq!(store.get("pv-data").unwrap(), was, "the record is as it was while the copy is warm");
+        assert!(store.evicted.lock().unwrap().is_empty(), "and the pod runs on");
+
+        agents(&store);
+        until(&service, &store, NOW, "the pods are being stopped", phase_is(api::MigrationPhase::CuttingOver)).await;
+        until(&service, &store, NOW, "the volume is fenced", |store| {
+            store.get("pv-data").unwrap().changing().is_some()
+        })
+        .await;
+        let fenced = store.get("pv-data").unwrap();
+        assert_eq!((fenced.spec.pool.as_str(), fenced.spec.storage_class.as_deref()), ("fast", Some("fast")));
+        assert_eq!(fenced.changing(), Some(&was.spec.described()), "what the volume was is on record");
+        assert_eq!(fenced.data_pool(), "default", "and its data is where it was");
+        assert_eq!((fenced.spec.node.as_str(), fenced.data_node(), fenced.moves()), ("a", "a", 0));
+        assert_eq!(fenced.spec.size_bytes, was.spec.size_bytes);
+        assert!(asked(&store, api::OperationType::Sync).is_empty(), "no last pass while the pod has the volume");
+
+        until(&service, &store, NOW, "the pod is stopped", |store| !store.evicted.lock().unwrap().is_empty()).await;
+        assert_eq!(*store.evicted.lock().unwrap(), [("default".into(), "app-0".into())]);
+        until(&service, &store, NOW + 5, "the last pass is asked for", |store| {
+            !asked(store, api::OperationType::Sync).is_empty()
+        })
+        .await;
+        let passes = asked(&store, api::OperationType::Sync);
+        let [pass] = passes.as_slice() else { panic!("one last pass: {passes:?}") };
+        assert_eq!((pass.spec.node.as_str(), pass.source_node()), ("a", Some("a")));
+        assert_eq!(pass.spec.sync.as_ref().unwrap().verify, Some(api::Verify::Checksum));
+
+        until(&service, &store, NOW + 7, "the volume is handed over", phase_is(api::MigrationPhase::Finishing)).await;
+        let handed = store.get("pv-data").unwrap();
+        assert_eq!(handed.status.as_ref().unwrap().from, None, "the copy is the volume now");
+        assert_eq!((handed.data_pool(), handed.data_node(), handed.moves()), ("fast", "a", 1));
+        assert_eq!(handed.status.as_ref().unwrap().phase, Some(api::Phase::Pending), "until its agent has it");
+        assert_eq!(handed.metadata.generation, fenced.metadata.generation, "the hand over is one write of the status");
+        assert_eq!(status(&store).downtime_seconds, Some(7));
+
+        service.migrate_once(NOW + 8).await;
+        assert_eq!(status(&store).phase, Some(api::MigrationPhase::Finishing), "until the agent keeps the volume");
+        kept(&store, "pv-data");
+        until(&service, &store, NOW + 9, "the migration is done", phase_is(api::MigrationPhase::Succeeded)).await;
+        assert_eq!(store.evicted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_a_volume_was_is_written_before_what_it_is_to_be() {
+        let (service, store) = restartable().await;
+        store.add_migration(migration(&["data"], "fast"));
+        let was = store.get("pv-data").unwrap().spec.described();
+        until(&service, &store, NOW, "the pods are being stopped", phase_is(api::MigrationPhase::CuttingOver)).await;
+        // Whichever write is lost to a change made meanwhile, the record never describes the
+        // volume it is to be without saying what its data is.
+        for pass in 0..12 {
+            if pass % 2 == 0 {
+                let touch = |store: &memory::MemoryStore| {
+                    store.change("pv-data", |volume| {
+                        volume
+                            .metadata
+                            .labels
+                            .get_or_insert_with(Default::default)
+                            .insert("touched".into(), "yes".into());
+                    })
+                };
+                *store.meanwhile.lock().unwrap() = Some(Box::new(touch));
+            }
+            service.migrate_once(NOW).await;
+            let volume = store.get("pv-data").unwrap();
+            let recorded = volume.status.as_ref().and_then(|status| status.from.as_ref());
+            assert!(
+                volume.spec.pool == "default" || recorded == Some(&was),
+                "{:?} with {recorded:?}",
+                volume.spec.pool
+            );
+        }
+        assert_eq!(store.get("pv-data").unwrap().changing(), Some(&was), "and it gets there all the same");
+    }
+
+    #[tokio::test]
+    async fn change_whose_pods_do_not_let_go_in_time_is_called_back() {
+        let (service, store) = fenced().await;
+        let was = store.get("pv-data").unwrap().changing().cloned().unwrap();
+        store.lingering.lock().unwrap().insert(("default".into(), "app-0".into()));
+        service.migrate_once(NOW + 10).await;
+
+        until(&service, &store, NOW + 3600, "the migration has failed", phase_is(api::MigrationPhase::Failed)).await;
+        let back = store.get("pv-data").unwrap();
+        assert_eq!(back.spec.described(), was, "the record describes the volume as its data is");
+        assert_eq!(back.status.as_ref().unwrap().from, None);
+        assert_eq!((back.data_pool(), back.moves()), ("default", 0));
+        assert_eq!(asked(&store, api::OperationType::Cancel).len(), 1, "the copy is given up");
+        assert!(status(&store).message.unwrap_or_default().contains("called back"), "{:?}", status(&store));
+    }
+
+    #[tokio::test]
+    async fn change_deleted_before_the_hand_over_is_called_back() {
+        // While the copy is warm: the copy is given up, the record was never touched.
+        let (service, store) = restartable().await;
+        store.add_migration(migration(&["data"], "fast"));
+        let was = store.get("pv-data").unwrap();
+        until(&service, &store, NOW, "a copy is asked for", |store| !asked(store, api::OperationType::Copy).is_empty())
+            .await;
+        store.migrations.lock().unwrap().clear();
+        service.migrate_once(NOW).await;
+        assert_eq!(asked(&store, api::OperationType::Cancel).len(), 1, "the copy is given up");
+        agents(&store);
+        service.migrate_once(NOW).await;
+        assert_eq!(store.get("pv-data").unwrap(), was);
+        let operations: Vec<_> = store.operations.lock().unwrap().values().cloned().collect();
+        assert!(store.get("pv-data").unwrap().migration(operations.iter()).is_none());
+
+        // Fenced: the description of before comes back.
+        let (service, store) = fenced().await;
+        let was = store.get("pv-data").unwrap().changing().cloned().unwrap();
+        store.migrations.lock().unwrap().clear();
+        for _ in 0..4 {
+            service.migrate_once(NOW).await;
+            agents(&store);
+        }
+        let back = store.get("pv-data").unwrap();
+        assert_eq!(back.spec.described(), was);
+        assert_eq!(back.status.as_ref().unwrap().from, None);
+        assert_eq!(back.moves(), 0);
+    }
+
+    #[tokio::test]
+    async fn change_deleted_after_the_hand_over_stays_done() {
+        let (service, store) = restartable().await;
+        store.add_migration(migration(&["data"], "fast"));
+        until(&service, &store, NOW, "the volume is handed over", phase_is(api::MigrationPhase::Finishing)).await;
+        store.migrations.lock().unwrap().clear();
+        for _ in 0..4 {
+            service.migrate_once(NOW).await;
+            agents(&store);
+        }
+        let volume = store.get("pv-data").unwrap();
+        assert_eq!((volume.spec.pool.as_str(), volume.data_pool(), volume.moves()), ("fast", "fast", 1));
+        assert_eq!(volume.status.as_ref().unwrap().from, None);
+    }
+
+    #[tokio::test]
+    async fn volume_that_changes_its_storage_class_is_neither_grown_nor_deleted_nor_published_elsewhere() {
+        use crate::csi::controller_server::Controller as _;
+        let (service, store) = fenced().await;
+        let before = store.get("pv-data").unwrap();
+
+        let grow = csi::ControllerExpandVolumeRequest {
+            volume_id: "pv-data".into(),
+            capacity_range: Some(csi::CapacityRange { required_bytes: (20 * GIB) as i64, limit_bytes: 0 }),
+            ..Default::default()
+        };
+        let refused = service.controller_expand_volume(tonic::Request::new(grow)).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        assert!(refused.message().contains("StorageClass"), "{refused:?}");
+
+        let delete = csi::DeleteVolumeRequest { volume_id: "pv-data".into(), ..Default::default() };
+        let refused = service.delete_volume(tonic::Request::new(delete)).await.unwrap_err();
+        assert!(refused.message().contains("StorageClass"), "{refused:?}");
+
+        store.add_pool("b", "fast", 100 * GIB);
+        let publish = csi::ControllerPublishVolumeRequest {
+            volume_id: "pv-data".into(),
+            node_id: "b".into(),
+            ..Default::default()
+        };
+        let refused = service.controller_publish_volume(tonic::Request::new(publish)).await.unwrap_err();
+        assert!(refused.message().contains("StorageClass"), "{refused:?}");
+
+        let after = store.get("pv-data").unwrap();
+        assert_eq!((after.spec, after.status.unwrap().from), (before.spec, before.status.unwrap().from));
+    }
+
+    #[tokio::test]
+    async fn copy_is_refused_where_it_cannot_be_made() {
+        // No room for the copy next to the data.
+        let (service, store) = restartable().await;
+        store.add_pool("a", "small", 5 * GIB);
+        capable(&store, true);
+        store.classes.lock().unwrap().insert("small".into(), class(&[("pool", "small")], &[]));
+        let message = refusal(&service, &store, "small").await;
+        assert!(message.contains("pool small on node a") && message.contains("needed"), "{message}");
+
+        // A pod nothing would start again.
+        let (service, store) = cluster().await;
+        let message = refusal(&service, &store, "fast").await;
+        assert!(message.contains("pod app-0 has no controller"), "{message}");
+
+        // An agent that makes no copies.
+        let (service, store) = restartable().await;
+        {
+            let mut nodes = store.nodes.lock().unwrap();
+            let status = nodes.get_mut("a").and_then(|node| node.status.as_mut()).unwrap();
+            status.capabilities.retain(|capability| capability != api::CAPABILITY_OPERATIONS);
+        }
+        let message = refusal(&service, &store, "fast").await;
+        assert!(message.contains("agent of node a"), "{message}");
+
+        // Two pools that are one directory.
+        let (service, store) = restartable().await;
+        store.add_pool("a", "alias", 100 * GIB);
+        capable(&store, true);
+        {
+            let mut nodes = store.nodes.lock().unwrap();
+            let status = nodes.get_mut("a").and_then(|node| node.status.as_mut()).unwrap();
+            status.pools.last_mut().unwrap().path = "/mnt/default".into();
+        }
+        store.classes.lock().unwrap().insert("alias".into(), class(&[("pool", "alias")], &[]));
+        let message = refusal(&service, &store, "alias").await;
+        assert!(message.contains("pool default and pool alias") && message.contains("one directory"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn room_of_a_volume_that_changes_is_taken_in_both_pools() {
+        use crate::csi::controller_server::Controller as _;
+        let free = |service: Arc<ControllerService<memory::MemoryStore>>, pool: &'static str| async move {
+            let request = csi::GetCapacityRequest {
+                parameters: HashMap::from([(request::PARAM_POOL.to_string(), pool.to_string())]),
+                accessible_topology: Some(csi::Topology {
+                    segments: HashMap::from([(crate::topology_node().to_string(), "a".to_string())]),
+                }),
+                ..Default::default()
+            };
+            service.get_capacity(tonic::Request::new(request)).await.unwrap().into_inner().available_capacity as u64
+        };
+        let (service, store) = restartable().await;
+        assert_eq!(
+            (free(service.clone(), "default").await, free(service.clone(), "fast").await),
+            (90 * GIB, 100 * GIB)
+        );
+        store.add_migration(migration(&["data"], "fast"));
+        until(&service, &store, NOW, "a copy is asked for", |store| !asked(store, api::OperationType::Copy).is_empty())
+            .await;
+        assert_eq!((free(service.clone(), "default").await, free(service.clone(), "fast").await), (90 * GIB, 90 * GIB));
+        until(&service, &store, NOW, "the volume is fenced", |store| {
+            store.get("pv-data").unwrap().changing().is_some()
+        })
+        .await;
+        assert_eq!((free(service.clone(), "default").await, free(service.clone(), "fast").await), (90 * GIB, 90 * GIB));
+        until(&service, &store, NOW, "the volume is handed over", phase_is(api::MigrationPhase::Finishing)).await;
+        assert_eq!(free(service.clone(), "fast").await, 90 * GIB);
+    }
+
+    #[tokio::test]
+    async fn change_of_a_volume_that_follows_its_pod_away_meanwhile_is_called_back_where_the_copy_was_asked() {
+        let (service, store) = restartable().await;
+        store.add_pool("b", "default", 100 * GIB);
+        store.add_migration(migration(&["data"], "fast"));
+        until(&service, &store, NOW, "a copy is asked for", |store| !asked(store, api::OperationType::Copy).is_empty())
+            .await;
+        // The volume is handed over to node b, after a pod, before its copy is made.
+        store.operations.lock().unwrap().values_mut().for_each(|operation| operation.status = None);
+        store.change("pv-data", |volume| {
+            volume.spec.node = "b".into();
+            volume.status.as_mut().unwrap().node = Some("b".into());
+        });
+        service.migrate_once(NOW).await;
+        service.migrate_once(NOW).await;
+        let cancels = asked(&store, api::OperationType::Cancel);
+        let [cancel] = cancels.as_slice() else { panic!("the copy is called off: {cancels:?}") };
+        assert_eq!(cancel.spec.node, "a", "on the node that was asked for it");
+        until(&service, &store, NOW, "the migration has failed", phase_is(api::MigrationPhase::Failed)).await;
+        assert!(status(&store).message.unwrap_or_default().contains("has moved to node b"), "{:?}", status(&store));
+        let operations: Vec<_> = store.operations.lock().unwrap().values().cloned().collect();
+        let copy = operations.iter().find(|operation| operation.description().is_some()).unwrap();
+        assert!(!copy.chain_open(&operations), "nothing holds the volume for the change any more");
     }
 }

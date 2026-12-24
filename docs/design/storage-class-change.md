@@ -545,14 +545,18 @@ Not tried:
   `status.usedInodes`.
 
 - The [mark](#the-mark) and [`recreate-pv`](#bringing-the-objects-in-line) (`src/objects.rs`).
+- A change that takes a copy between two pools of directories of one node: `status.from`, the
+  fence, the hand over in one write of the status, the way back, and the swap of the data and
+  its copy on the agent.
 
-Not yet: a change that takes a copy, which is refused when the migration is resolved, and with
-it `status.from`.
+Not yet: a copy into, out of or inside a thin pool. Such a migration is refused when it is
+resolved.
 
 Where the code differs from the text above:
 
-- A migration of several volumes is refused whole when one of them takes a copy, so there is no
-  order between the volumes that are copied and those that are not.
+- A copy inside a node is one part, made by a local rsync: `parallelism` does not apply to it.
+- A copy that does not fit the quota of its new pool fails as any pass does: the migration
+  waits in `Precopying` with the message of the operation, and is not failed for lack of room.
 - A volume has more files than the StorageClass lets when it has more than the limit of its
   size: the count is of the last measurement of the agent, not taken when the migration is
   resolved.

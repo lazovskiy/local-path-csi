@@ -320,7 +320,9 @@ pub fn controller(
             api::Mobility::Floating => "Floating",
         };
         let phase = volume.phase().map(|p| format!("{p:?}")).unwrap_or_else(|| "Pending".into());
-        *counts.entry((volume.data_node().to_string(), volume.spec.pool.clone(), mobility, phase)).or_default() += 1;
+        *counts
+            .entry((volume.data_node().to_string(), volume.data_pool().to_string(), mobility, phase))
+            .or_default() += 1;
     }
     page.family(
         "local_path_csi_volumes",
@@ -367,7 +369,7 @@ pub fn controller(
         }),
     );
 
-    let mut pools: BTreeSet<(&str, &str)> = volumes.iter().map(|v| (v.data_node(), v.spec.pool.as_str())).collect();
+    let mut pools: BTreeSet<(&str, &str)> = volumes.iter().map(|v| (v.data_node(), v.data_pool())).collect();
     for (name, node) in &reports {
         pools.extend(node.status.iter().flat_map(|s| s.pools.iter()).map(|p| (*name, p.name.as_str())));
     }

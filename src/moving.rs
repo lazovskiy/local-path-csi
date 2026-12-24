@@ -672,6 +672,7 @@ impl Receiver {
                 generation: asked.operation.spec.volume_generation,
                 migration: asked.operation.for_migration(asked.volume),
                 parallelism: asked.operation.spec.parallelism,
+                description: asked.operation.description().cloned(),
                 work: asked.work,
                 started: api::time(crate::unix_now()),
             };
@@ -717,8 +718,20 @@ impl Receiver {
                 continue;
             }
             let holds = volumes.iter().any(|v| v.metadata.name.as_deref() == Some(volume) && v.data_node() == node);
-            let removed = if holds || asked.contains_key(volume) {
+            let removed = if asked.contains_key(volume) {
                 Ok(())
+            } else if holds {
+                // The copy of a change of StorageClass lies next to the volume: it goes, and
+                // what is the volume, or about to become it, stays. Which pool that is the API
+                // server says, not the cache: a copy that was handed over is the volume.
+                match self.context.volumes.get_opt(volume).await {
+                    Ok(record) => {
+                        let stays = record.filter(|record| record.changing().is_none()).map(|record| record.spec.pool);
+                        let (pools, volume) = (self.context.pools.clone(), volume.to_string());
+                        crate::blocking(move || discard_elsewhere(&pools, &volume, stays.as_deref())).await
+                    }
+                    Err(e) => Err(std::io::Error::other(format!("Kubernetes API: {e}"))),
+                }
             } else {
                 let (pools, volume) = (self.context.pools.clone(), volume.to_string());
                 crate::blocking(move || discard_everywhere(&pools, &volume)).await
@@ -746,7 +759,12 @@ impl Receiver {
 
 /// Removes the received copy of `volume` from every pool of the node that has one.
 fn discard_everywhere(pools: &backend::Pools, volume: &str) -> std::io::Result<()> {
-    for pool in pools.iter() {
+    discard_elsewhere(pools, volume, None)
+}
+
+/// Removes the received copy of `volume` from every pool of the node that has one, but `stays`.
+fn discard_elsewhere(pools: &backend::Pools, volume: &str, stays: Option<&str>) -> std::io::Result<()> {
+    for pool in pools.iter().filter(|pool| Some(pool.pool().name.as_str()) != stays) {
         if pool.incoming()?.iter().any(|name| name == volume) {
             pool.discard_incoming(volume)?;
         }
@@ -770,6 +788,9 @@ struct Fetch {
     migration: bool,
     /// How many parts at a time the operation asks for, when it says.
     parallelism: Option<u32>,
+    /// What the volume is to be, of a `Copy` made for a volume that changes its StorageClass:
+    /// the copy is made by it. Any other copy is made by the volume as it is.
+    description: Option<api::LocalPathVolumeSpec>,
     work: Work,
     /// When the node started on the volume.
     started: Time,
@@ -871,6 +892,14 @@ enum CopyError {
     Trial { node: String, source: std::io::Error },
     #[error("cannot flush the copy to the disk: {0}")]
     Seal(#[source] std::io::Error),
+    /// What the node has against reading its own volume for a copy, in the words it tells
+    /// another node.
+    #[error("{0}")]
+    Source(Refusal),
+    #[error("pool {from} and pool {to} on node {node} do not both keep their volumes as directories")]
+    NotTrees { node: String, from: String, to: String },
+    #[error("rsync on node {node}: {source}")]
+    Local { node: String, source: transfer::PullError },
     #[error("volume without a name")]
     Unnamed,
     /// A task that works on the disk has panicked, or the agent is stopping.
@@ -967,7 +996,11 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         }
     };
 
-    let pool_name = &volume.spec.pool;
+    // A copy is made by the volume as it is, or as it is to be for one that changes its
+    // StorageClass and is copied on its own node.
+    let target = fetch.description.as_ref().unwrap_or(&volume.spec);
+    let in_place = fetch.source == context.node;
+    let pool_name = &target.pool;
     let here = || context.node.clone();
     let Some(pool) = context.pools.get(pool_name) else {
         return Err(CopyError::NoPool { node: here(), pool: pool_name.clone() });
@@ -985,17 +1018,6 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         return Err(CopyError::PoolNotReady { node: here(), pool: pool_name.clone(), state });
     }
 
-    let holder = context.nodes.get_opt(source).await?.and_then(|n| n.status).unwrap_or_default();
-    let holder_capabilities = holder.capabilities;
-    let (Some(address), Some(certificate)) = (holder.transfer_address, holder.transfer_certificate) else {
-        return Err(CopyError::NoAddress(source.to_string()));
-    };
-    let tls = context
-        .identity
-        .client_config(&certificate)
-        .map_err(|e| CopyError::Identity { node: source.to_string(), source: e })?;
-    let from = transfer::Source { address, tls };
-
     let received = || {
         let (pool, name) = (pool.clone(), name.to_string());
         crate::blocking(move || pool.received_bytes(&name).ok().flatten())
@@ -1006,8 +1028,49 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         message: None,
         proof: Proof::default(),
     };
+    let prepare = || async {
+        let mode = target.mode().ok_or_else(|| CopyError::DirMode(target.dir_mode.clone()))?;
+        let (pool, name) = (pool.clone(), name.to_string());
+        let prepared = tokio::task::spawn_blocking(move || pool.prepare_incoming(&name, mode));
+        prepared.await.map_err(task)?.map_err(CopyError::Prepare)
+    };
     // How the volume travels is up to its pool: as blocks, or as a tree of files.
     let fetching = async {
+        if in_place {
+            // Both ends are on this node: no other agent is asked, and nothing crosses a network.
+            let data_pool = volume.data_pool().to_string();
+            let both = context.pools.get(&data_pool).is_some_and(|from| from.blocks().is_none());
+            if !both || pool.blocks().is_some() || data_pool == *pool_name {
+                return Err(CopyError::NotTrees { node: here(), from: data_pool, to: pool_name.clone() });
+            }
+            let destination = prepare().await?;
+            let at_rest = matches!(fetch.work, Work::Sync { .. });
+            let source = {
+                // As the node does for another node: a pod is given the volume before this, and
+                // is seen here, or after it, and then learns that the volume is sent elsewhere.
+                let _publishing_waits = locks::volume(name).await;
+                let (pools, holder, volume) = (context.pools.clone(), here(), name.to_string());
+                crate::blocking(move || directory(&pools, &holder, &data_pool, &volume, at_rest)).await
+            };
+            let source = source.map_err(CopyError::Source)?;
+            report(context, fetch, generation, copying(received().await)).await?;
+            let local = transfer::Local { rsync: context.rsync.clone(), volume: name.to_string(), source, destination };
+            let copied = match fetch.work {
+                Work::Sync { checksum } => transfer::local_finish(&local, checksum).await.map(|_| ()),
+                Work::Copy => transfer::local_warm(&local, WARM_PASSES).await,
+            };
+            return copied.map(|()| Proof::default()).map_err(|e| CopyError::Local { node: here(), source: e });
+        }
+        let holder = context.nodes.get_opt(source).await?.and_then(|n| n.status).unwrap_or_default();
+        let holder_capabilities = holder.capabilities;
+        let (Some(address), Some(certificate)) = (holder.transfer_address, holder.transfer_certificate) else {
+            return Err(CopyError::NoAddress(source.to_string()));
+        };
+        let tls = context
+            .identity
+            .client_config(&certificate)
+            .map_err(|e| CopyError::Identity { node: source.to_string(), source: e })?;
+        let from = transfer::Source { address, tls };
         match pool.blocks() {
             Some(_) => {
                 report(context, fetch, generation, copying(received().await)).await?;
@@ -1016,12 +1079,7 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
                 fetch_blocks(context, fetch, pool, &from, filesystem_of(&volume.spec), parts).await
             }
             None => {
-                let mode = volume.spec.mode().ok_or_else(|| CopyError::DirMode(volume.spec.dir_mode.clone()))?;
-                let destination = {
-                    let (pool, name) = (pool.clone(), name.to_string());
-                    let prepared = tokio::task::spawn_blocking(move || pool.prepare_incoming(&name, mode));
-                    prepared.await.map_err(task)?.map_err(CopyError::Prepare)?
-                };
+                let destination = prepare().await?;
                 report(context, fetch, generation, copying(received().await)).await?;
                 let wanted = wanted_parts(fetch.parallelism, context.config.transfer.parallelism);
                 let parts = parts_of(&holder_capabilities, wanted);
