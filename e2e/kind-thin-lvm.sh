@@ -1125,6 +1125,96 @@ kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || tr
 kubectl delete pvc mover --wait >/dev/null
 check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$SWAP_PV"
 
+echo "== claim and PersistentVolume made again for a volume that changed its pool"
+GROUP_KEY="local-path-csi.domik.fi"
+# database <StorageClass>: a StatefulSet whose claim template names the StorageClass.
+database() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: db}
+spec:
+  replicas: 1
+  serviceName: db
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 2000}
+      containers:
+        - name: app
+          image: "busybox:1.37"
+          command: [sleep, infinity]
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], storageClassName: $1, resources: {requests: {storage: 300Mi}}}
+YAML
+}
+db_ready() { kubectl wait pod/db-0 --for=condition=Ready --timeout=5s; }
+# labelled <kind> <name>: the labels of the object that say what its volume is of.
+labelled() { jp "{.metadata.labels.${GROUP_KEY//./\\.}/storage-class}/{.metadata.labels.${GROUP_KEY//./\\.}/pool}" "$1" "$2"; }
+# without_database: the StatefulSet, its claim and its PersistentVolume are removed; the
+# PersistentVolume is one that keeps its volume.
+without_database() {
+  kubectl delete statefulset db --wait >/dev/null
+  kubectl wait pod/db-0 --for=delete --timeout=120s >/dev/null 2>&1 || true
+  kubectl delete pvc data-db-0 --wait >/dev/null
+  kubectl delete pv "$LINE_PV" --wait --timeout=120s >/dev/null
+}
+database dirs
+check "a pod of a StatefulSet starts with a volume of a pool of directories" eventually 180 db_ready
+check "and writes" pod_sh db-0 'echo kept > /data/file && sync'
+LINE_PV="$(jp '{.spec.volumeName}' pvc data-db-0)"
+LINE_NODE="$(lv '{.status.node}' "$LINE_PV")"
+to_class line-thin data-db-0 thin
+check "a migration makes the volume one of a StorageClass of a thin pool" eventually 300 is = Succeeded lvmig '{.status.phase}' line-thin
+check "the pod is back" eventually 180 db_ready
+check "the claim names the StorageClass of before, and says the one of its volume in labels" eventually 60 is = "dirs thin/thin" sh -c "kubectl get pvc data-db-0 -o 'jsonpath={.spec.storageClassName} '; kubectl get pvc data-db-0 -o 'jsonpath={.metadata.labels.${GROUP_KEY//./\\.}/storage-class}/{.metadata.labels.${GROUP_KEY//./\\.}/pool}'"
+check "and so does the PersistentVolume" eventually 60 is = thin/thin labelled pv "$LINE_PV"
+# The sequence of docs/migration.md, "Make the claim and the PersistentVolume again".
+kubectl patch pv "$LINE_PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null
+without_database
+check "the volume stays when its objects are removed, a logical volume of the thin pool" sh -c "sleep 5; test \"\$(kubectl get localpathvolume $LINE_PV -o 'jsonpath={.status.phase}/{.spec.storageClass}')\" = Ready/thin"
+check "with its logical volume" has "$LINE_NODE" "vol\.$LINE_PV"
+kubectl annotate localpathvolume "$LINE_PV" "$GROUP_KEY/recreate-pv=true" >/dev/null
+check "asked for, its PersistentVolume is made again" kubectl wait --for=create "pv/$LINE_PV" --timeout=120s
+check "of the StorageClass the volume is of, with its filesystem, reserved for the claim of the StatefulSet" is = "thin/ext4/Retain/default/data-db-0" jp '{.spec.storageClassName}/{.spec.csi.fsType}/{.spec.persistentVolumeReclaimPolicy}/{.spec.claimRef.namespace}/{.spec.claimRef.name}' pv "$LINE_PV"
+database thin
+check "the StatefulSet whose template names the new StorageClass starts" eventually 180 db_ready
+check "its claim is of that StorageClass and has the volume of before" is = "thin/$LINE_PV" jp '{.spec.storageClassName}/{.spec.volumeName}' pvc data-db-0
+check "the pod finds its data" is = kept pod_sh db-0 'cat /data/file'
+check "on the filesystem of the thin volume" mounted db-0 '^ext4 rw,'
+# Longer than the controller takes to look at every volume.
+sleep 15
+check "the claim needs no labels now" is = "/" labelled pvc data-db-0
+check "nor does the PersistentVolume" is = "/" labelled pv "$LINE_PV"
+
+echo "== volume that changed its pool and is brought back from its data"
+without_database
+check "the volume is given to nobody" eventually 60 is = "" lv '{.status.attachedNode}' "$LINE_PV"
+# Removed by force while its agent is stopped: an agent that runs would put its finalizer back,
+# or take the deletion for one that is meant and remove the data.
+docker pause "$LINE_NODE" >/dev/null
+kubectl patch localpathvolume "$LINE_PV" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null
+kubectl delete localpathvolume "$LINE_PV" --wait >/dev/null
+docker unpause "$LINE_NODE" >/dev/null
+check "the agent brings the LocalPathVolume back, as an orphan" eventually 180 is = "Orphaned/$LINE_NODE" lv '{.status.phase}/{.spec.node}' "$LINE_PV"
+check "as a volume of the StorageClass it had become, not of the one it was made with" is = "thin/thin/ext4/default/data-db-0" lv '{.spec.storageClass}/{.spec.pool}/{.spec.fsType}/{.spec.claim.namespace}/{.spec.claim.name}' "$LINE_PV"
+kubectl annotate localpathvolume "$LINE_PV" "$GROUP_KEY/restore-approved=true" >/dev/null
+check "approved, it gets a PersistentVolume of that StorageClass" eventually 60 is = "thin/ext4/default/data-db-0" jp '{.spec.storageClassName}/{.spec.csi.fsType}/{.spec.claimRef.namespace}/{.spec.claimRef.name}' pv "$LINE_PV"
+database thin
+check "the StatefulSet of the new StorageClass starts" eventually 240 db_ready
+check "with the volume that was brought back" is = "thin/$LINE_PV" jp '{.spec.storageClassName}/{.spec.volumeName}' pvc data-db-0
+check "and its data" is = kept pod_sh db-0 'cat /data/file'
+kubectl patch pv "$LINE_PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' >/dev/null
+kubectl delete localvolumemigration line-thin --wait >/dev/null
+kubectl delete statefulset db --wait >/dev/null
+kubectl wait pod/db-0 --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc data-db-0 --wait >/dev/null
+check "set back to Delete, the PersistentVolume goes with its claim, and the volume with it" eventually 120 gone localpathvolume "$LINE_PV"
+
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
   kubectl get localpathnodes,localpathvolumes,localvolumemigrations,localcsiagentoperations,pv,pvc,pods -A -o wide 2>&1 | tail -60
