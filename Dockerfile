@@ -44,6 +44,10 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto proto
 # Empty targets stand in for the code.
 RUN mkdir src tests && echo 'fn main() {}' >src/main.rs && touch src/lib.rs && echo 'fn main() {}' >tests/init.rs
+# Empty targets use no dependency, and cargo would name each one as unused. The lint is put out for them
+# alone: the manifest as it is written is kept aside and comes back together with the code.
+RUN cp Cargo.toml /Cargo.toml.written \
+ && printf '\n[lints.cargo]\nunused_dependencies = "allow"\n' >>Cargo.toml
 # SKIP_TESTS=1 is for CI, where the tests have already passed before the image is built.
 ARG SKIP_TESTS=
 RUN if [ -z "$SKIP_TESTS" ]; then cargo test --locked --no-run; fi
@@ -60,7 +64,8 @@ FROM deps AS test
 ARG SKIP_TESTS=
 COPY --from=code /src /src
 # The code has to be newer than the empty targets, whatever times its files came with: cargo goes by them.
-RUN find src tests -type f -exec touch {} + \
+RUN cp /Cargo.toml.written Cargo.toml \
+ && find src tests -type f -exec touch {} + \
  && if [ -z "$SKIP_TESTS" ]; then cargo test --locked; fi \
  && touch /tested
 
@@ -88,6 +93,7 @@ COPY --from=code /src /src
 COPY --from=test /tested /tested
 RUN set -eux; \
     target="$(cat /target)"; \
+    cp /Cargo.toml.written Cargo.toml; \
     find src tests -type f -exec touch {} +; \
     if [ -n "$DEBUG_SYMBOLS" ]; then \
       export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
