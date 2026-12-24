@@ -306,6 +306,11 @@
                     "nullable": true,
                     "type": "string"
                   },
+                  "reason": {
+                    "description": "Why the last attempt failed, in a word, where the controller acts on it: see the\n`REASON_` constants of an operation.",
+                    "nullable": true,
+                    "type": "string"
+                  },
                   "receivedBytes": {
                     "description": "Bytes the copy occupies so far, when the pool accounts them.",
                     "format": "uint64",

@@ -138,13 +138,20 @@ spec:
 ```
 
 Where the data stays as it is - the new StorageClass names the pool of the volume and, in a
-[thin pool of LVM](thin-lvm.md), its filesystem - nothing is copied and no pod is stopped.
+[thin pool of LVM](thin-lvm.md), its filesystem - nothing is copied and no pod is stopped. A
+filesystem that is named and the same one taken by default, ext4, are one.
 
-A StorageClass of another pool takes a copy, made on the node of the volume:
-[A volume that changes its pool](#a-volume-that-changes-its-pool). This version copies between
-two pools of directories, and between two thin pools when the filesystem of the volume stays. A
-migration from a pool of directories into a thin pool or back, or to another filesystem of a
-thin pool, is refused.
+A StorageClass of another pool, or of another filesystem in a thin pool, takes a copy, made on
+the node of the volume: [A volume that changes its pool](#a-volume-that-changes-its-pool).
+
+| From | To | What is copied |
+|---|---|---|
+| A pool of directories | A pool of directories | The files. |
+| A thin pool | A thin pool, the same filesystem | The blocks, as in a move to another node. |
+| A thin pool | The same or another thin pool, another filesystem | The files, into a filesystem made for them. |
+| A pool of directories | A thin pool, and back | The files. |
+
+A block volume is copied between two thin pools only.
 
 The volume becomes what a new volume of the StorageClass would be:
 
@@ -207,9 +214,10 @@ Such a migration fails at once when:
 - a volume is not ready, is being deleted, is on its way to another node, is migrated by another
   migration, or was brought back from its directory and waits for approval;
 - the agent of the node of a volume does not report, or runs an older version;
-- the data would have to be copied between a pool of directories and a thin pool, or the
-  volume would get another filesystem, or the two pools are one directory or one thin pool of
-  the node;
+- the data would have to be copied and the two pools are one directory or one thin pool of the
+  node under two names;
+- the data would have to be copied as files and more is written in the volume than its size,
+  which a pool of directories without quotas allows;
 - the data would have to be copied and its pool has no room for it next to the volume, or a pod
   of the volume has no controller that would start it again.
 
@@ -227,6 +235,20 @@ volume are stopped for the last pass, as in a move to another node:
 | `RollingBack`, `Failed` | The change is called back: the copy is removed, and the record describes the volume as its data is. |
 
 - The pods come back on the same node: the volume has not left it.
+- The files of a thin volume in use are read from a snapshot of it, a new one for every pass
+  while the pods run, and from the volume itself once they have stopped. The snapshots are
+  subject to [a pool that fills](thin-lvm.md#a-pool-that-fills).
+- A volume that gets another filesystem inside its thin pool has its copy next to it there, and
+  needs the room for both until the trash is emptied.
+- `lost+found` in the root of an ext4 is of the filesystem: it is not copied out of a thin
+  volume.
+- The size of a volume in a pool of directories limits what is written; in a thin pool it is
+  the size of the device, and the filesystem takes its share of it. A volume that is nearly
+  full may not fit into a thin volume of its size. Nobody guesses: the copy made while the pods
+  run tells. When it runs out of room the migration fails in `Precopying`, the message says
+  how much is written and how large the copy is, and no pod was stopped. Make the volume larger
+  first, or free some of it. A last pass that runs out of room, of what was written since,
+  calls the change back at once.
 - The data of before is kept in the trash of its pool for `transfer.keepSource`, as the copy a
   move leaves on the old node is.
 - `cutoverTimeout` and what calls a move back hold for the change as well. A migration deleted

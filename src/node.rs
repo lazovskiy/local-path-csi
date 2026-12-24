@@ -164,11 +164,21 @@ fn device_size(path: &Path) -> std::io::Result<Option<u64>> {
 }
 
 /// Makes the volume of `request` appear at its target path. Everything here waits for a disk.
+/// Whether what a pool has as a volume is not the volume any more: its record has been handed
+/// over since (`moves` are those of the record), and the complete copy that is the volume now
+/// lies next to it (`arrived`), where the agent has not put it in its place yet. That happens
+/// only to a volume that changes its StorageClass inside one pool. A pod given the data of
+/// before would write what the volume is never to have, and keep the agent from the exchange.
+fn superseded(arrived: bool, passport: Option<&api::Passport>, moves: u64) -> bool {
+    arrived && crate::agent::age(passport, moves) == crate::agent::Standing::Older
+}
+
 fn publish(
     pools: &backend::Pools,
     node_name: &str,
     pool_name: &str,
     request: &csi::NodePublishVolumeRequest,
+    moves: Option<u64>,
 ) -> Result<(), Status> {
     let volume = &request.volume_id;
     // Before anything is looked for on the disk: only a pool of devices has a volume to give
@@ -183,6 +193,16 @@ fn publish(
         || Status::not_found(format!("volume {volume} has no directory in pool {pool_name:?} on node {node_name}"));
     let pool = pools.get(pool_name).filter(|pool| pool.valid_name(volume)).ok_or_else(absent)?;
     let source = pool.source(volume).map_err(|e| internal("look for", volume, e))?.ok_or_else(absent)?;
+    if let Some(moves) = moves {
+        let passport = || pool.passport(volume).ok().and_then(|json| api::Passport::parse(&json));
+        let arrived = pool.arrived(volume).map_err(|e| internal("look for the copy of", volume, e))?;
+        if superseded(arrived, passport().as_ref(), moves) {
+            // The kubelet asks again, and by then the agent has made the copy the volume.
+            return Err(Status::failed_precondition(format!(
+                "volume {volume} in pool {pool_name:?} on node {node_name} is the data of before its last hand over: its copy is not put in its place yet"
+            )));
+        }
+    }
     // What is asked of the mount: for a filesystem of the driver the options of the record,
     // put into the request above, otherwise those of the PersistentVolume. A pool of directories
     // mounts nothing of its own, and does not look at it.
@@ -296,8 +316,8 @@ impl node_server::Node for NodeService {
         // From before the volume is read until it is mounted: the node that is sent the volume
         // reads its last copy under the same lock, and so either sees this mount or is seen here.
         let _giving_out_waits = crate::locks::volume(&request.volume_id).await;
-        let pool = match &self.records {
-            None => context,
+        let (pool, moves) = match &self.records {
+            None => (context, None),
             Some(records) => {
                 // An API server that cannot be asked gives no permission: the kubelet asks again.
                 let read = records.get_opt(&request.volume_id).await;
@@ -307,11 +327,11 @@ impl node_server::Node for NodeService {
                 // the request are of the PersistentVolume, which never changes, and the volume
                 // may be of another StorageClass than the one it was made for.
                 as_recorded(record.as_ref(), request.volume_capability.as_mut());
-                pool
+                (pool, record.as_ref().map(api::LocalPathVolume::moves))
             }
         };
         let (pools, node_name) = (self.pools.clone(), self.node_name.clone());
-        crate::blocking(move || publish(&pools, &node_name, &pool, &request)).await?;
+        crate::blocking(move || publish(&pools, &node_name, &pool, &request, moves)).await?;
         Ok(Response::new(csi::NodePublishVolumeResponse {}))
     }
 
@@ -495,6 +515,26 @@ mod tests {
             .join(format!("local-path-csi-node-{}-{test}/missing", std::process::id()))
             .display()
             .to_string()
+    }
+
+    #[test]
+    fn data_of_before_a_hand_over_is_not_given_to_a_pod_while_its_copy_waits_next_to_it() {
+        let passport = |moves| {
+            api::Passport::parse(&format!(
+                r#"{{"name":"pv-1","spec":{{"node":"a","pool":"thin","sizeBytes":1,"dirMode":"0750"}},"moves":{moves}}}"#
+            ))
+        };
+        assert!(passport(1).is_some(), "the passport of the test is one");
+        // Handed over, and the copy lies next to the data of before: the kubelet waits.
+        assert!(superseded(true, passport(1).as_ref(), 2));
+        // The copy has been put in its place: the data says the moves of the record.
+        assert!(!superseded(false, passport(2).as_ref(), 2));
+        // A copy of a change that was called back lies next to the volume, which is the volume.
+        assert!(!superseded(true, passport(2).as_ref(), 2));
+        // No copy waits: data that says fewer moves is all there is, and it is given.
+        assert!(!superseded(false, passport(1).as_ref(), 2));
+        // A passport that cannot be read puts nothing away, and keeps no pod waiting.
+        assert!(!superseded(true, None, 2));
     }
 
     #[tokio::test]

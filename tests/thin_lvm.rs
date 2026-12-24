@@ -1603,3 +1603,217 @@ fn copy_in_another_thin_pool_of_the_group_becomes_the_volume_once_what_it_was_is
     }
     remove_pool("pool-swap");
 }
+
+/// One pass of rsync between two trees of one node, as the agent makes it; the last one of a
+/// volume at rest when `last`. `Err` is what rsync ended with.
+fn tree_pass(
+    source: &Path,
+    destination: &Path,
+    ext4: (bool, bool),
+    last: bool,
+) -> Result<(), app::transfer::PullError> {
+    let local = app::transfer::Local {
+        rsync: PathBuf::from("rsync"),
+        volume: "pv-tree".into(),
+        source: source.to_path_buf(),
+        destination: destination.to_path_buf(),
+        source_is_ext4: ext4.0,
+        destination_is_ext4: ext4.1,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        match last {
+            true => app::transfer::local_finish(&local, true).await.map(|_| ()),
+            false => app::transfer::local_warm(&local, 1).await,
+        }
+    })
+}
+
+/// Files with everything rsync has to bring over: an owner, a mode, a time, a second name, an
+/// extended attribute, a link that leads out of the tree.
+fn plant(root: &Path) {
+    use std::os::unix::fs::{chown, symlink};
+    fs::create_dir_all(root.join("dir/deep")).unwrap();
+    write_file(&root.join("dir/deep/data"), &noise(11, 3 * MIB as usize));
+    chown(root.join("dir/deep/data"), Some(1234), Some(4321)).unwrap();
+    fs::set_permissions(root.join("dir/deep/data"), fs::Permissions::from_mode(0o640)).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    fs::File::options().write(true).open(root.join("dir/deep/data")).unwrap().set_modified(old).unwrap();
+    fs::hard_link(root.join("dir/deep/data"), root.join("dir/second-name")).unwrap();
+    symlink("/etc/hostname", root.join("dir/out")).unwrap();
+    write_file(&root.join("tagged"), b"with an attribute");
+    rustix::fs::setxattr(root.join("tagged"), "user.lpcsi", b"kept", rustix::fs::XattrFlags::empty()).unwrap();
+    fs::set_permissions(root.join("dir"), fs::Permissions::from_mode(0o2775)).unwrap();
+}
+
+/// Checks that `root` has what [`plant`] made.
+fn planted(root: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let data = fs::metadata(root.join("dir/deep/data")).unwrap();
+    assert!(fs::read(root.join("dir/deep/data")).unwrap() == noise(11, 3 * MIB as usize));
+    assert_eq!((data.uid(), data.gid(), data.mode() & 0o7777, data.mtime()), (1234, 4321, 0o640, 1_000_000_000));
+    assert_eq!(fs::metadata(root.join("dir/second-name")).unwrap().ino(), data.ino(), "two names of one file");
+    assert_eq!(data.nlink(), 2);
+    assert_eq!(fs::read_link(root.join("dir/out")).unwrap(), Path::new("/etc/hostname"), "the link, not its file");
+    let mut value = [0u8; 16];
+    let length = rustix::fs::getxattr(root.join("tagged"), "user.lpcsi", &mut value).unwrap();
+    assert_eq!(&value[..length], b"kept");
+    assert_eq!(fs::metadata(root.join("dir")).unwrap().mode() & 0o7777, 0o2775);
+}
+
+/// The filesystem mounted at `at`, by the mounts of the kernel.
+fn mounted_as(at: &Path) -> String {
+    let mounts = mountinfo();
+    let line = mounts.lines().find(|line| line.contains(&format!(" {} ", at.display()))).expect("mounted");
+    line.split(" - ").nth(1).and_then(|after| after.split(' ').next()).unwrap().to_string()
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn volume_gets_another_filesystem_in_its_pool_by_a_copy_of_its_tree() {
+    let backend = backend();
+    let volume = "pv-refs";
+    let size = 320 * MIB;
+    let made = passport(volume, "ext4", size, &[]);
+    ensure(&backend, &made).unwrap();
+    let at = target("refs-old");
+    publish(&backend, volume, &at, false, &[]).unwrap();
+    plant(&at);
+    write_file(&at.join("goes"), b"removed before the last pass");
+
+    // The warm pass, under the pod: the tree is the one of a snapshot, mounted to be read only.
+    let copy = backend.incoming_tree(volume, size, "xfs", 0o750).unwrap().expect("a thin pool has trees");
+    assert_eq!(mounted_as(&copy), "xfs");
+    let tree = backend.tree(volume, false).unwrap().expect("a thin pool has trees");
+    assert_eq!(snapshots_of(volume).len(), 1, "read from a snapshot");
+    assert!(fs::write(tree.join("no"), b"").is_err(), "which takes no writes");
+    // What the pod writes from now on is not in the snapshot.
+    write_file(&at.join("late"), b"written after the snapshot");
+    assert!(!tree.join("late").exists());
+    tree_pass(&tree, &copy, (true, false), false).unwrap();
+    assert!(copy.join("goes").exists() && !copy.join("lost+found").exists(), "lost+found is of the filesystem");
+    backend.release_tree(volume).unwrap();
+    assert!(snapshots_of(volume).is_empty(), "the snapshot was of that pass alone");
+    backend.release_incoming_tree(volume).unwrap();
+
+    // The copy is taken up by the next pass, with what it has; the volume in use is not given
+    // as one at rest.
+    let copy = backend.incoming_tree(volume, size, "xfs", 0o750).unwrap().unwrap();
+    assert!(copy.join("goes").exists(), "the copy of the pass before");
+    let refused = backend.tree(volume, true).expect_err("a pod has the volume");
+    assert_eq!(refused.kind(), ErrorKind::ResourceBusy, "{refused}");
+    fs::remove_file(at.join("goes")).unwrap();
+    unpublish(&at);
+
+    // The last pass, of the volume itself, at rest.
+    let tree = backend.tree(volume, true).unwrap().unwrap();
+    assert!(snapshots_of(volume).is_empty(), "nothing writes to it: no snapshot");
+    tree_pass(&tree, &copy, (true, false), true).unwrap();
+    backend.release_tree(volume).unwrap();
+    backend.release_incoming_tree(volume).unwrap();
+    let becomes = passport(volume, "xfs", size, &[]);
+    backend.seal_incoming(volume, &becomes.to_json()).unwrap();
+    assert!(backend.arrived(volume).unwrap() && backend.exists(volume).unwrap(), "both in one pool");
+
+    // Handed over: what the volume was goes to the trash, the copy takes its name.
+    backend.trash(volume, 4_000_000_000).unwrap();
+    backend.accept(volume).unwrap();
+    assert!(backend.exists(volume).unwrap() && !backend.arrived(volume).unwrap());
+    let moved = api::Passport { moves: 1, ..becomes };
+    ensure(&backend, &moved).unwrap();
+    let read = api::Passport::parse(&backend.passport(volume).unwrap()).unwrap();
+    assert_eq!((read.spec.fs_type.as_deref(), read.moves), (Some("xfs"), 1));
+    let at = target("refs-new");
+    publish(&backend, volume, &at, false, &[]).unwrap();
+    assert_eq!(mounted_as(&at), "xfs");
+    planted(&at);
+    assert_eq!(fs::read(at.join("late")).unwrap(), b"written after the snapshot");
+    assert!(!at.join("goes").exists(), "what was removed before the last pass is gone from the copy");
+    assert_eq!(fs::metadata(&at).unwrap().permissions().mode() & 0o7777, 0o750);
+    write_file(&at.join("new"), b"the volume takes writes");
+    unpublish(&at);
+
+    backend.remove(volume).unwrap();
+    for (entry, _) in backend.trashed().unwrap().iter().filter(|(entry, _)| entry.volume == volume) {
+        backend.purge(entry).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn directory_becomes_a_thin_volume_and_a_directory_again() {
+    let backend = backend();
+    let volume = "pv-totree";
+    let size = 128 * MIB;
+    let directory = target("totree-directory");
+    plant(&directory);
+
+    // Into the pool: a filesystem is made for the copy, and its lost+found stays whatever a pass
+    // removes.
+    let copy = backend.incoming_tree(volume, size, "ext4", 0o2770).unwrap().unwrap();
+    assert_eq!(mounted_as(&copy), "ext4");
+    tree_pass(&directory, &copy, (false, true), false).unwrap();
+    tree_pass(&directory, &copy, (false, true), true).unwrap();
+    assert!(copy.join("lost+found").is_dir(), "a pass that removes what the source has not leaves it");
+    backend.release_incoming_tree(volume).unwrap();
+    assert!(!copy.exists(), "nothing is left mounted");
+    let made = passport(volume, "ext4", size, &[]);
+    backend.seal_incoming(volume, &made.to_json()).unwrap();
+    backend.accept(volume).unwrap();
+    ensure(&backend, &made).unwrap();
+    let at = target("totree-thin");
+    publish(&backend, volume, &at, false, &[]).unwrap();
+    planted(&at);
+    let mode = fs::metadata(&at).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o750, "the mode of the passport, not the one of the directory the tree was read from");
+    unpublish(&at);
+
+    // And out of it: the lost+found of the filesystem is not of the volume.
+    let back = target("totree-back");
+    let tree = backend.tree(volume, true).unwrap().unwrap();
+    assert!(tree.join("lost+found").is_dir());
+    tree_pass(&tree, &back, (true, false), true).unwrap();
+    backend.release_tree(volume).unwrap();
+    planted(&back);
+    assert!(!back.join("lost+found").exists());
+
+    backend.remove(volume).unwrap();
+    for path in [directory, back] {
+        fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn tree_that_does_not_fit_into_its_copy_is_told_from_any_other_failure() {
+    let backend = backend();
+    let volume = "pv-nofit";
+    let directory = target("nofit-directory");
+    for part in 0..5 {
+        write_file(&directory.join(format!("part-{part}")), &noise(part, 16 * MIB as usize));
+    }
+    // 80 MiB of files, and a copy of 64 MiB.
+    let copy = backend.incoming_tree(volume, 64 * MIB, "ext4", 0o750).unwrap().unwrap();
+    let failed = tree_pass(&directory, &copy, (false, true), false).expect_err("the files do not fit");
+    assert!(app::transfer::Local::lacks_room(&failed), "{failed}");
+    backend.release_incoming_tree(volume).unwrap();
+
+    // A source that is not there is a failure of another kind.
+    let copy = backend.incoming_tree(volume, 64 * MIB, "ext4", 0o750).unwrap().unwrap();
+    let failed = tree_pass(Path::new("/no/such/tree"), &copy, (false, true), false).expect_err("nothing to read");
+    assert!(!app::transfer::Local::lacks_room(&failed), "{failed}");
+
+    // A copy that is still mounted goes with its mount; one made with another filesystem is not
+    // taken up.
+    backend.discard_incoming(volume).unwrap();
+    assert_eq!(backend.incoming().unwrap(), Vec::<String>::new());
+    let copy = backend.incoming_tree(volume, 320 * MIB, "ext4", 0o750).unwrap().unwrap();
+    write_file(&copy.join("of-ext4"), b"x");
+    backend.release_incoming_tree(volume).unwrap();
+    let copy = backend.incoming_tree(volume, 320 * MIB, "xfs", 0o750).unwrap().unwrap();
+    assert_eq!(mounted_as(&copy), "xfs");
+    assert!(!copy.join("of-ext4").exists(), "made anew");
+    backend.release_incoming_tree(volume).unwrap();
+    backend.discard_incoming(volume).unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}

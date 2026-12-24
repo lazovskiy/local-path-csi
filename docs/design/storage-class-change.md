@@ -300,6 +300,12 @@ one lies: keeping a volume writes the passport of the record on it, and the old 
 say it is the new volume, with a filesystem it does not have. Between the last pass and the
 hand over the volume is so left alone; its phase and conditions stay as they were.
 
+The hand over lets the kubelet mount the volume again, and it may ask before the agent has made
+the exchange. `NodePublishVolume` reads the same two facts: data whose passport has an older
+`moves` than the record, with a complete copy next to it, is given to no pod. The kubelet asks
+again and gets the copy. A pod given the old data would write to what goes to the trash, and
+the agent does not put away data a pod has.
+
 A complete copy next to data whose passport is not older than the record is not the volume to
 be: the hand over was not made and a call back has taken the record back. It is a copy nobody
 waits for, and the agent removes it, `Cancel` or no `Cancel`.
@@ -531,8 +537,6 @@ Read in the code:
 
 Not tried:
 
-- a snapshot of a volume in use mounted for rsync to read. A copy made of the blocks of such a
-  snapshot is mounted for its trial with the same options, which is why it is expected to work;
 - a limit of `inodesPerGiB` put in place on a volume in use.
 
 ## What is implemented
@@ -550,15 +554,21 @@ Not tried:
   its copy on the agent.
 - A copy of blocks between two thin pools of one node, for a volume whose filesystem stays and
   for a block volume: the passes of a move between nodes, with a pipe in place of the network.
-
-Not yet: a copy of a tree with a thin side - between a pool of directories and a thin pool, or
-to another filesystem of a thin pool. Such a migration is refused when it is resolved.
+- A copy of a tree with a thin side - between a pool of directories and a thin pool, and to
+  another filesystem of a thin pool, the pool of the volume too: `Backend::tree` and
+  `Backend::incoming_tree`, the reason `NoRoom` of an operation, the swap of a volume and its
+  copy inside one thin pool.
 
 Where the code differs from the text above:
 
 - A copy inside a node is one part, made by a local rsync: `parallelism` does not apply to it.
-- A copy that does not fit the quota of its new pool fails as any pass does: the migration
-  waits in `Precopying` with the message of the operation, and is not failed for lack of room.
+- A copy lacks room when its rsync ends with code 11, an error of file input or output: tried
+  for a filesystem that is full. A directory that cannot be made, as under a limit of
+  `inodesPerGiB`, ends rsync with another code, and such a copy fails as any pass does: the
+  migration waits in `Precopying` with the message of the operation.
+- The root of a copy that is written as a tree gets the mode of its new description when the
+  copy is sealed: rsync gives it the mode of the root it reads. A copy of blocks keeps the mode
+  of the root it was read from, whatever `dirMode` its new StorageClass names.
 - A volume has more files than the StorageClass lets when it has more than the limit of its
   size: the count is of the last measurement of the agent, not taken when the migration is
   resolved.

@@ -142,6 +142,29 @@ pub fn kept_copy(
     })
 }
 
+/// How what a pool has as a volume stands to the record of the volume, by the moves each has
+/// seen: a volume is handed over with one move more, and what it was is left with one less.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The data is of before the last hand over: it is put away, and a complete copy that lies
+    /// next to it in its pool is the volume.
+    Older,
+    /// The data is the volume: a copy next to it in its pool is of a change that was called
+    /// back, and goes.
+    NotOlder,
+    /// The passport cannot be read: nothing is put away, and nothing is removed.
+    Unknown,
+}
+
+/// See [`Standing`]: `passport` is the one of the data, `moves` the ones of the record.
+pub fn age(passport: Option<&api::Passport>, moves: u64) -> Standing {
+    match passport {
+        Some(passport) if passport.moves < moves => Standing::Older,
+        Some(_) => Standing::NotOlder,
+        None => Standing::Unknown,
+    }
+}
+
 /// Whether a `Copy` keeps a copy of `volume` in `pool` of `node` for a volume that is to change
 /// its StorageClass: the copy is made in the pool the volume is to be in, not in the one it has.
 pub fn copied_into(
@@ -842,6 +865,26 @@ impl Agent {
             tracing::info!(volume = %name, pool = %pool.pool().name, "the copy that arrived is the volume now");
             exists = true;
         }
+        if let Some(pool) =
+            usable.filter(|pool| exists && pool.blocks().is_some() && volume.metadata.deletion_timestamp.is_none())
+            && on_disk(pool, with(&name, |b, n| b.arrived(n))).await?
+        {
+            // A complete copy next to the volume, in one thin pool: the volume was given another
+            // filesystem there. By the same record as above the copy is the volume, once what
+            // it was - older by its passport than the record - is put away. Next to a volume
+            // that is not older the copy is of a change that was called back, and goes with
+            // the `Cancel` of it.
+            let read = self.volumes.get_opt(&name).await?;
+            let Some(read) = read.filter(|read| still_the_same(volume, Some(read))) else { return Ok(()) };
+            if read.data_node() != self.node || read.changing().is_some() || read.spec.pool != volume.spec.pool {
+                return Ok(());
+            }
+            if self.put_away_older(&read, pool, pool).await? {
+                on_disk(pool, with(&name, |b, n| b.accept(n))).await?;
+                metrics::count(&self.counters.accepted);
+                tracing::info!(volume = %name, pool = %pool.pool().name, "the copy that arrived is the volume now");
+            }
+        }
         let mut action = plan(volume, pool_state.filter(|_| pool.is_some()), exists);
         let unfinished = |b: &dyn backend::Backend, name: &str| b.incoming().is_ok_and(|i| i.iter().any(|n| n == name));
         if action == Action::MarkLost
@@ -1112,10 +1155,25 @@ impl Agent {
             {
                 continue;
             }
+            self.put_away_older(volume, other, pool).await?;
+        }
+        Ok(())
+    }
+
+    /// Puts away what `other` has as `volume` when it is older by its passport than the record:
+    /// the data of before a change of StorageClass that ended in `pool`. Returns whether it did.
+    async fn put_away_older(
+        &self,
+        volume: &api::LocalPathVolume,
+        other: &Arc<dyn backend::Backend>,
+        pool: &Arc<dyn backend::Backend>,
+    ) -> Result<bool, Error> {
+        let name = volume.metadata.name.clone().ok_or(Error::Unnamed)?;
+        {
             let passport = on_disk(other, with(&name, |b, n| b.passport(n))).await;
             let passport = passport.ok().and_then(|json| api::Passport::parse(&json));
-            if passport.is_none_or(|passport| passport.moves >= volume.moves()) {
-                continue;
+            if age(passport.as_ref(), volume.moves()) != Standing::Older {
+                return Ok(false);
             }
             let keep = self.config.transfer.keep_source_seconds;
             let expires = crate::unix_now() + keep;
@@ -1128,21 +1186,24 @@ impl Agent {
             )
             .await?;
             let former = &other.pool().name;
-            tracing::info!(volume = %name, pool = %former, now_in = %pool.pool().name, keep_seconds = keep, "the volume has changed its pool: what it was is put away");
+            tracing::info!(volume = %name, pool = %former, now_in = %pool.pool().name, keep_seconds = keep, "the volume has changed its StorageClass: what it was is put away");
             if keep == 0 {
                 metrics::count(&self.counters.removed);
-                continue;
+                return Ok(true);
             }
             metrics::count(&self.counters.trashed);
+            let now = match &pool.pool().name {
+                same if same == former => "is its copy in that pool now".to_string(),
+                pool => format!("is in pool {pool} now"),
+            };
             let note = format!(
-                "the volume is in pool {} now: what it was in pool {former} on node {} is kept in the trash until {}",
-                pool.pool().name,
+                "the volume {now}: what it was in pool {former} on node {} is kept in the trash until {}",
                 self.node,
                 api::timestamp(expires)
             );
             self.events.volume(volume, &events::Notice::normal("MovedToTrash", &note)).await;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Removes received copies nobody waits for: the volume was sent elsewhere, went back to the
@@ -1169,12 +1230,28 @@ impl Agent {
                 continue;
             }
             let cached = all.iter().find(|v| v.metadata.name.as_deref() == Some(name.as_str()));
-            if cached.is_some_and(|v| needed(v)) {
+            // A copy next to the volume, in one pool: of a volume that gets another filesystem
+            // there.
+            let beside = on_disk(backend, with(&name, |b, n| b.exists(n))).await?;
+            if cached.is_some_and(|v| needed(v)) && !beside {
                 continue;
             }
             // The cache may be behind: the API server has the last word before data is removed.
-            if self.volumes.get_opt(&name).await?.is_some_and(|fresh| needed(&fresh)) {
-                continue;
+            if let Some(fresh) = self.volumes.get_opt(&name).await?.filter(|fresh| needed(fresh)) {
+                // Needed, but for a copy that only lies next to data that is the volume: the
+                // change it was made for was called back, `Cancel` or no `Cancel`.
+                let waited_for = fresh.changing().is_some()
+                    || kept(&fresh)
+                    || warm(&fresh)
+                    || moving::wanted(&fresh, &self.node).is_some();
+                let passport = match beside && !waited_for {
+                    true => on_disk(backend, with(&name, |b, n| b.passport(n))).await.ok(),
+                    false => None,
+                };
+                let passport = passport.and_then(|json| api::Passport::parse(&json));
+                if age(passport.as_ref(), fresh.moves()) != Standing::NotOlder {
+                    continue;
+                }
             }
             on_disk(backend, with(&name, |b, n| b.discard_incoming(n))).await?;
             tracing::info!(volume = %name, pool = %pool.name, "a copy nobody waits for is removed");
@@ -1977,5 +2054,22 @@ mod tests {
         // A copy between nodes is made in the pool the volume has.
         let plain = testing::operation("pv-1-copy", api::OperationType::Copy, "a", "m-1", "pv-1", 3, "b");
         assert!(!warm(vec![plain], "a", "default", 0));
+    }
+
+    #[test]
+    fn data_is_put_away_for_its_copy_only_when_it_is_older_than_the_record() {
+        let data = |moves: u64| {
+            let spec = serde_json::json!({"pool": "thin", "sizeBytes": 1 << 30, "node": "a", "dirMode": "0750"});
+            api::Passport { name: "pv-1".into(), spec: serde_json::from_value(spec).unwrap(), moves }
+        };
+        // Handed over to its copy: the record has one move more than the data of before.
+        assert_eq!(age(Some(&data(2)), 3), Standing::Older);
+        // Called back: the record was never handed over, and the data is the volume.
+        assert_eq!(age(Some(&data(3)), 3), Standing::NotOlder);
+        // Ahead of the record, as after a restore of the cluster from a backup: the volume too.
+        assert_eq!(age(Some(&data(4)), 3), Standing::NotOlder);
+        // Data that does not say what it is: neither put away, nor a reason to remove a copy.
+        assert_eq!(age(None, 3), Standing::Unknown);
+        assert_eq!(age(None, 0), Standing::Unknown);
     }
 }

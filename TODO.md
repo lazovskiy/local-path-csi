@@ -45,4 +45,10 @@ between two thin pools of one volume group only. Left to do:
   by its group, so the trial mount of the copy and the growth of the filesystem of the data
   could meet there;
 - try a block volume in a cluster: its copy between thin pools of one node is covered by unit
-  tests of the controller and by the root tests of the backend only.
+  tests of the controller and by the root tests of the backend only;
+- give the root of a volume that was copied as blocks the mode of its new StorageClass: the
+  copy is sealed with the passport of the new description, the root keeps the mode it had, and
+  the agent sets a mode only when the one on record changes. A copy made as a tree gets its
+  mode when it is sealed;
+- tell a copy that ran out of files, not of bytes, as one that does not fit: rsync ends with
+  code 23 when a directory cannot be made, and only code 11 is taken for lack of room.

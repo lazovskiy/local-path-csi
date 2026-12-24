@@ -80,9 +80,11 @@ const TAG_MOUNTS: &str = "mounts";
 
 /// The tags of a copy that a pass over it makes untrue.
 const PASS_TAGS: [&str; 3] = [TAG_SEALED, TAG_BASE, TAG_PASS];
+/// On a copy that is written as a tree: the filesystem that was made on it for that.
+const TAG_TREE: &str = "tree=";
 
 /// The tags of a copy. On a volume they are what its arrival left, and go.
-const COPY_TAGS: [&str; 4] = [TAG_SEALED, TAG_BASE, TAG_MOUNTS, TAG_PASS];
+const COPY_TAGS: [&str; 5] = [TAG_SEALED, TAG_BASE, TAG_MOUNTS, TAG_PASS, TAG_TREE];
 
 /// The tags that make up a passport. The size comes last: it is what tells a volume whose
 /// expansion was completed.
@@ -276,6 +278,21 @@ fn trial_options(filesystem: &str) -> mount::Options {
         _ => "",
     };
     mount::Options { flags: MountFlags::RDONLY, data: data.to_string(), read_only: true }
+}
+
+/// Unmounts `at`, waiting a little for whoever read or wrote there to end: an rsync that was
+/// stopped a moment ago still has the filesystem open.
+fn unmount_when_free(at: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match mount::unmount(at) {
+            Err(error) if error.kind() == io::ErrorKind::ResourceBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// The volumes somebody works on now. The agent, a call of the kubelet and a pass that grows a
@@ -1147,6 +1164,124 @@ impl Backend for ThinLvm {
         Some(self)
     }
 
+    fn tree(&self, volume: &str, at_rest: bool) -> io::Result<Option<PathBuf>> {
+        let name = format!("{VOLUME}{volume}");
+        let at = self.mounts.join(format!("{SNAPSHOT}{volume}"));
+        let found = {
+            let _held = hold(self.group(), volume);
+            std::fs::create_dir_all(&at)?;
+            // What an earlier attempt left there.
+            mount::unmount(&at)?;
+            let found = self.fresh(&name)?.filter(|found| found.pool == self.settings.thin_pool);
+            found.ok_or_else(|| not_found(format!("volume {volume} is not in the pool")))?
+        };
+        let Some(filesystem) = tagged(&found.tags, TAG_FILESYSTEM).map(str::to_string) else {
+            let what = format!("volume {volume} is a device: it has no tree of the driver");
+            return Err(io::Error::new(io::ErrorKind::Unsupported, what));
+        };
+        let mounted = if at_rest {
+            // The volume itself: nothing writes to it. Under the hold a mount of it waits for:
+            // it is seen here, or finds the volume mounted read-only and fails.
+            let _held = hold(self.group(), volume);
+            let found = self.active(&name)?;
+            self.unused(volume, &found)?;
+            let device = self.device(&found)?;
+            let read_only = mount::Options { flags: MountFlags::RDONLY, data: String::new(), read_only: true };
+            mount::filesystem(&device, &at, &filesystem, &read_only).map_err(|refused| (device, refused))
+        } else {
+            // A snapshot of it, as a pass over its blocks takes one, also of a volume that
+            // nothing has mounted now: a pod may be given it in the middle of the pass. The
+            // snapshot of the pass before goes.
+            let device = blocks::Volumes::snapshot(self, volume, None, false)?.device;
+            mount::filesystem(&device, &at, &filesystem, &trial_options(&filesystem))
+                .map_err(|refused| (device, refused))
+        };
+        if let Err((device, refused)) = mounted {
+            let _ = std::fs::remove_dir(&at);
+            let _ = blocks::Volumes::forget(self, volume);
+            let what = format!("cannot mount {} as {filesystem} to read it: {refused}", device.display());
+            return Err(io::Error::new(refused.kind(), what));
+        }
+        Ok(Some(at))
+    }
+
+    fn release_tree(&self, volume: &str) -> io::Result<()> {
+        let at = self.mounts.join(format!("{SNAPSHOT}{volume}"));
+        let unmounted = {
+            let _held = hold(self.group(), volume);
+            let unmounted = unmount_when_free(&at);
+            let _ = std::fs::remove_dir(&at);
+            unmounted
+        };
+        // The snapshot was of this reading alone: no copy equals it.
+        unmounted.and_then(|()| blocks::Volumes::forget(self, volume))
+    }
+
+    fn incoming_tree(&self, volume: &str, size_bytes: u64, filesystem: &str, mode: u32) -> io::Result<Option<PathBuf>> {
+        if !tools::FILESYSTEMS.contains(&filesystem) {
+            let what = format!("volume {volume}: no filesystem {filesystem} can be made");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+        }
+        let _held = hold(self.group(), volume);
+        let name = format!("{INCOMING}{volume}");
+        let path = self.path(&name);
+        let at = self.mounts.join(format!("{INCOMING}{volume}"));
+        std::fs::create_dir_all(&at)?;
+        // What an earlier attempt left there.
+        mount::unmount(&at)?;
+        // LVM takes sizes in sectors.
+        let size_bytes = size_bytes.div_ceil(512) * 512;
+        let made = format!("{TAG_TREE}{filesystem}");
+        let found = self.fresh(&name)?;
+        let taken_up = found.as_ref().is_some_and(|found| found.tags.contains(&made) && found.size_bytes >= size_bytes);
+        match found {
+            Some(found) if taken_up => {
+                // In the middle of a pass the copy is not complete, whatever it was before.
+                let sealed: Vec<String> = found.tags.iter().filter(|tag| *tag == TAG_SEALED).cloned().collect();
+                self.retag(&path, &[], &sealed)?;
+                if found.is_read_only() {
+                    self.change("lvchange", &["-prw", &path])?;
+                }
+            }
+            found => {
+                // A copy of blocks, of another filesystem or of a smaller volume: not this one.
+                if found.is_some() {
+                    self.change("lvremove", &["-f", &path])?;
+                }
+                let (size, pool) = (format!("{size_bytes}b"), &self.settings.thin_pool);
+                self.change(
+                    "lvcreate",
+                    &["--yes", "--type", "thin", "-V", &size, "--thinpool", pool, "-n", &name, self.group()],
+                )?;
+                let created = self.active(&name)?;
+                tools::make_filesystem(filesystem, &self.device(&created)?)?;
+            }
+        }
+        let copy = self.active(&name)?;
+        let device = self.device(&copy)?;
+        mount::filesystem(&device, &at, filesystem, &mount_options(&[])?)
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot mount {} as {filesystem}: {e}", device.display())))?;
+        if !taken_up {
+            // The tag says that the filesystem is made, with the mode of its root: stopped
+            // before it, this is done again.
+            let prepared = std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode))
+                .and_then(|()| self.retag(&path, &[made], &[]));
+            if let Err(error) = prepared {
+                let _ = mount::unmount(&at);
+                return Err(error);
+            }
+        }
+        Ok(Some(at))
+    }
+
+    fn release_incoming_tree(&self, volume: &str) -> io::Result<()> {
+        let _held = hold(self.group(), volume);
+        let at = self.mounts.join(format!("{INCOMING}{volume}"));
+        let unmounted = unmount_when_free(&at);
+        let _ = std::fs::remove_dir(&at);
+        unmounted
+    }
+
     fn prepare_incoming(&self, _volume: &str, _mode: u32) -> io::Result<PathBuf> {
         let what = format!("pool {}: the copy of a volume of a thin pool is no directory", self.pool.name);
         Err(io::Error::new(io::ErrorKind::Unsupported, what))
@@ -1159,11 +1294,25 @@ impl Backend for ThinLvm {
         let _held = hold(self.group(), volume);
         let name = format!("{INCOMING}{volume}");
         let found = self.fresh(&name)?.ok_or_else(|| not_found(format!("volume {volume} has no copy in the pool")))?;
+        // A copy that was written as a tree has the root of the tree it was read from: the
+        // mode is the one of the passport, as the tag below says of it.
+        if let Some(filesystem) = tagged(&found.tags, TAG_TREE) {
+            let unknown =
+                || io::Error::new(io::ErrorKind::InvalidInput, format!("volume {volume}: no mode of its root"));
+            let mode = u32::from_str_radix(&passport.spec.dir_mode, 8).map_err(|_| unknown())?;
+            let device = self.device(&self.active(&name)?)?;
+            // The tree itself may still be mounted, by a pass that did not take it back.
+            unmount_when_free(&self.mounts.join(&name))?;
+            self.privately(&name, &device, filesystem, |root| {
+                std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))
+            })?;
+        }
         // The passport, as the volume will have it, and what tells a complete copy. What the
         // copy equals stays: a copy that has to be gone over again starts from there.
         let mut tags = passport_tags(&passport);
         tags.push(TAG_SEALED.to_string());
-        tags.extend(found.tags.iter().filter(|tag| tag.starts_with(TAG_BASE) || *tag == TAG_MOUNTS).cloned());
+        let kept = |tag: &&String| tag.starts_with(TAG_BASE) || tag.starts_with(TAG_TREE) || *tag == TAG_MOUNTS;
+        tags.extend(found.tags.iter().filter(kept).cloned());
         let (add, remove) = tag_changes(&found.tags, &tags);
         self.retag(&self.path(&name), &add, &remove)
     }
@@ -1194,6 +1343,8 @@ impl Backend for ThinLvm {
     fn discard_incoming(&self, volume: &str) -> io::Result<()> {
         let _held = hold(self.group(), volume);
         let name = format!("{INCOMING}{volume}");
+        // A copy that was written as a tree, by a pass that did not get to take its root back.
+        unmount_when_free(&self.mounts.join(&name))?;
         match self.fresh(&name)? {
             Some(_) => self.change("lvremove", &["-f", &self.path(&name)]),
             None => Ok(()),
