@@ -50,7 +50,10 @@
 - a small thin pool that fills: a migration whose snapshot is removed for room, and a pool that
   takes no more volumes until it has room again;
 - block volumes: a device given to two pods, one of them read-only, expansion under them, a
-  `Floating` one that follows its pod, and a migration under a pod that writes.
+  `Floating` one that follows its pod, and a migration under a pod that writes;
+- a volume that becomes a volume of a StorageClass of another thin pool of its node as blocks,
+  under a writing pod, the way back, a change of filesystem that is refused, and a change that
+  is called back.
 
 The nodes of kind share the kernel of the host, so the volume groups and their loop devices are
 those of the host. The script removes them at the end; with `KEEP=1` it prints what to remove.

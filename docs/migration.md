@@ -142,8 +142,9 @@ Where the data stays as it is - the new StorageClass names the pool of the volum
 
 A StorageClass of another pool takes a copy, made on the node of the volume:
 [A volume that changes its pool](#a-volume-that-changes-its-pool). This version copies between
-two pools of directories. A migration into or out of a thin pool, or to another filesystem
-inside one, is refused.
+two pools of directories, and between two thin pools when the filesystem of the volume stays. A
+migration from a pool of directories into a thin pool or back, or to another filesystem of a
+thin pool, is refused.
 
 The volume becomes what a new volume of the StorageClass would be:
 
@@ -206,8 +207,9 @@ Such a migration fails at once when:
 - a volume is not ready, is being deleted, is on its way to another node, is migrated by another
   migration, or was brought back from its directory and waits for approval;
 - the agent of the node of a volume does not report, or runs an older version;
-- the data would have to be copied and one of the two pools is not a pool of directories, or the
-  two pools are one directory of the node;
+- the data would have to be copied between a pool of directories and a thin pool, or the
+  volume would get another filesystem, or the two pools are one directory or one thin pool of
+  the node;
 - the data would have to be copied and its pool has no room for it next to the volume, or a pod
   of the volume has no controller that would start it again.
 
@@ -234,6 +236,9 @@ volume are stopped for the last pass, as in a move to another node:
   warm calls the change back.
 - `parallelism` does not apply: a copy inside a node is made in one part, with no limit of
   bandwidth.
+- A volume of a thin pool is copied as [blocks](thin-lvm.md#volumes-that-move): every pass is
+  made of a snapshot, the warm copy is compared with its snapshot and mounted once for a trial.
+  A block volume is copied the same way.
 - A volume that goes from a pool without a quota to one with it gets the limit of its size
   there: the copy fails, and the migration waits in `Precopying`, when the data is larger.
 

@@ -1543,3 +1543,63 @@ fn mode_of_the_root_follows_a_dir_mode_that_has_changed() {
     unpublish(&at);
     backend.remove(volume).unwrap();
 }
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn copy_in_another_thin_pool_of_the_group_becomes_the_volume_once_what_it_was_is_in_the_trash() {
+    let (old, new) = (backend(), other_pool("pool-swap"));
+    let volume = "pv-swap";
+    let size = 128 * MIB;
+    let made = passport(volume, "ext4", size, &[]);
+    ensure(&old, &made).unwrap();
+    let at = self::target("swap-old");
+    publish(&old, volume, &at, false, &[]).unwrap();
+    let kept = noise(7, 4 * MIB as usize);
+    write_file(&at.join("kept"), &kept);
+
+    // A warm pass under the pod, the trial of the copy, the comparison; then the last pass of
+    // the volume at rest. One node has both ends.
+    pass(&old, &new, volume, false).unwrap();
+    assert_eq!(new.try_mount(volume, "ext4").unwrap().map(|refused| refused.to_string()), None);
+    assert!(compare(&old, &new, volume).unwrap().compared_bytes >= 4 * MIB);
+    write_file(&at.join("late"), b"written after the warm copy");
+    unpublish(&at);
+    pass(&old, &new, volume, true).unwrap();
+    new.seal_incoming(volume, &made.to_json()).unwrap();
+    assert!(new.arrived(volume).unwrap());
+
+    // Both are in one group: while the data of before has the name of the volume, each pool
+    // sees its own of the two and no more.
+    assert!(old.exists(volume).unwrap() && !new.exists(volume).unwrap());
+    assert_eq!(old.incoming().unwrap(), Vec::<String>::new());
+    assert_eq!(new.incoming().unwrap(), [volume]);
+    assert_eq!(reported(&format!("vol.{volume}"), "pool_lv").as_deref(), Some(THIN_POOL));
+
+    // Handed over: what the volume was goes to the trash of its pool, with its snapshots, and
+    // the copy takes its name.
+    let expires = 4_000_000_000;
+    old.trash(volume, expires).unwrap();
+    assert!(!old.exists(volume).unwrap());
+    assert!(snapshots_of(volume).is_empty());
+    assert!(new.arrived(volume).unwrap(), "the copy that waits to become the volume stays");
+    new.accept(volume).unwrap();
+    assert!(new.exists(volume).unwrap() && !new.arrived(volume).unwrap());
+    assert_eq!(reported(&format!("vol.{volume}"), "pool_lv").as_deref(), Some("pool-swap"));
+    let trashed = old.trashed().unwrap();
+    assert!(trashed.iter().any(|(entry, _)| entry.volume == volume && entry.expires == expires), "{trashed:?}");
+    assert_eq!(new.trashed().unwrap().len(), 0, "the trash of the other pool has nothing of it");
+
+    let moved = api::Passport { moves: 1, ..made.clone() };
+    ensure(&new, &moved).unwrap();
+    let at = self::target("swap-new");
+    publish(&new, volume, &at, false, &[]).unwrap();
+    assert!(fs::read(at.join("kept")).unwrap() == kept);
+    assert_eq!(fs::read(at.join("late")).unwrap(), b"written after the warm copy");
+    unpublish(&at);
+
+    new.remove(volume).unwrap();
+    for (entry, _) in old.trashed().unwrap().iter().filter(|(entry, _)| entry.volume == volume) {
+        old.purge(entry).unwrap();
+    }
+    remove_pool("pool-swap");
+}

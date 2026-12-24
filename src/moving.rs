@@ -896,8 +896,12 @@ enum CopyError {
     /// another node.
     #[error("{0}")]
     Source(Refusal),
-    #[error("pool {from} and pool {to} on node {node} do not both keep their volumes as directories")]
+    #[error(
+        "pool {from} and pool {to} on node {node} are not two pools of directories, nor two thin pools that keep the volume with one filesystem"
+    )]
     NotTrees { node: String, from: String, to: String },
+    #[error("blocks of the volume on node {node}: {source}")]
+    LocalBlocks { node: String, source: std::io::Error },
     #[error("rsync on node {node}: {source}")]
     Local { node: String, source: transfer::PullError },
     #[error("volume without a name")]
@@ -1039,9 +1043,17 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         if in_place {
             // Both ends are on this node: no other agent is asked, and nothing crosses a network.
             let data_pool = volume.data_pool().to_string();
-            let both = context.pools.get(&data_pool).is_some_and(|from| from.blocks().is_none());
-            if !both || pool.blocks().is_some() || data_pool == *pool_name {
-                return Err(CopyError::NotTrees { node: here(), from: data_pool, to: pool_name.clone() });
+            let no_way = || CopyError::NotTrees { node: here(), from: data_pool.clone(), to: pool_name.clone() };
+            let from = context.pools.get(&data_pool).filter(|_| data_pool != *pool_name).ok_or_else(no_way)?;
+            match (from.blocks().is_some(), pool.blocks().is_some()) {
+                (false, false) => {}
+                // The blocks of a filesystem are that filesystem: they go where the volume is to
+                // have the same one, or is a device.
+                (true, true) if filesystem_of(&volume.as_kept().spec) == filesystem_of(target) => {
+                    report(context, fetch, generation, copying(received().await)).await?;
+                    return local_blocks(context, fetch, &data_pool, pool, filesystem_of(target)).await;
+                }
+                _ => return Err(no_way()),
             }
             let destination = prepare().await?;
             let at_rest = matches!(fetch.work, Work::Sync { .. });
@@ -1213,6 +1225,214 @@ async fn fetch_blocks(
     Ok(proof)
 }
 
+/// [`fetch_blocks`] for a volume that is copied on its own node, from `data_pool` into `pool`:
+/// the same passes, the same trial and the same comparison, with one agent at both ends.
+async fn local_blocks(
+    context: &Context,
+    fetch: &Fetch,
+    data_pool: &str,
+    pool: &Arc<dyn backend::Backend>,
+    filesystem: Option<String>,
+) -> Result<Proof, CopyError> {
+    let try_mount = || async {
+        let Some(filesystem) = filesystem.clone() else { return Ok(()) };
+        let name = fetch.name.clone();
+        match of_copy(pool, move |volumes| volumes.try_mount(&name, &filesystem)).await? {
+            Some(refused) => Err(CopyError::Trial { node: context.node.clone(), source: refused }),
+            None => Ok(()),
+        }
+    };
+    let passes = match fetch.work {
+        Work::Sync { .. } => 1,
+        Work::Copy => WARM_PASSES,
+    };
+    let mut proof = Proof::default();
+    for number in 1..=passes {
+        try_mount().await?;
+        let (token, received) = local_block_pass(context, fetch, data_pool, pool).await?;
+        let (written, discarded) = (received.written_bytes, received.discarded_bytes);
+        tracing::info!(volume = %fetch.name, pass = number, %token, written, discarded, "pass over the blocks of the volume, on its node");
+        proof.token = Some(token);
+    }
+    try_mount().await?;
+    if fetch.work == Work::Copy {
+        let compared = local_compare(context, fetch, data_pool, pool).await?;
+        tracing::info!(volume = %fetch.name, compared, "the copy holds what the snapshot of the volume holds");
+        proof.verified_at = Some(api::time(crate::unix_now()));
+    }
+    Ok(proof)
+}
+
+/// What this node gives out of the volume in `data_pool` for `asked`, as it would to another
+/// node. A pass of a volume at rest holds up the pods until its snapshot is made.
+async fn local_outgoing(
+    context: &Context,
+    fetch: &Fetch,
+    data_pool: &str,
+    asked: &blocks::Asked,
+) -> Result<transfer::Outgoing, CopyError> {
+    let at_rest = matches!(fetch.work, Work::Sync { .. });
+    let publishing_waits = locks::volume(&fetch.name).await;
+    let _publishing_waits = at_rest.then_some(publishing_waits);
+    let (pools, holder, data_pool) = (context.pools.clone(), context.node.clone(), data_pool.to_string());
+    let (volume, asked) = (fetch.name.clone(), asked.clone());
+    let made = crate::blocking(move || snapshot(&pools, &holder, &data_pool, &volume, &asked, at_rest)).await;
+    made.map_err(CopyError::Source)
+}
+
+/// Sends `outgoing` into what `take` makes of the stream: see [`piped`].
+async fn through_a_pipe<T: Send + 'static>(
+    outgoing: transfer::Outgoing,
+    asked: blocks::Asked,
+    take: impl FnOnce(&mut dyn std::io::Read) -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let transfer::Outgoing { pass, after } = outgoing;
+    let blocks::Pass { device, changes, .. } = pass;
+    piped(move || blocks::open(&device, false), changes, asked, after, take).await
+}
+
+/// Sends what `changes` say of the device `source` opens into what `take` makes of the stream,
+/// both on threads that may wait for a disk, with a pipe between them. What the sending side
+/// failed with is told first: the other side then only saw a stream that was cut. `after` is
+/// done when nothing reads the device any more, however the stream ended and whether or not
+/// anybody still waits for it.
+async fn piped<T: Send + 'static>(
+    source: impl FnOnce() -> std::io::Result<std::fs::File> + Send + 'static,
+    changes: Vec<blocks::Change>,
+    asked: blocks::Asked,
+    after: Box<dyn FnOnce() + Send>,
+    take: impl FnOnce(&mut dyn std::io::Read) -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    /// The reading end of the pipe, which ends the stream once nobody waits for the pass: a
+    /// copy that is called off is dropped, and its threads must not write the rest of it.
+    struct Wanted(std::io::PipeReader, Arc<std::sync::atomic::AtomicBool>);
+    impl std::io::Read for Wanted {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("the pass is not waited for any more"));
+            }
+            self.0.read(buffer)
+        }
+    }
+    struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let (reader, mut writer) = match std::io::pipe() {
+        Ok(ends) => ends,
+        Err(error) => {
+            crate::blocking(after).await;
+            return Err(error);
+        }
+    };
+    let unwanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _dropped = Dropped(unwanted.clone());
+    // The thread that reads the device does what comes after: it gets to its end even when
+    // the pass is dropped.
+    let sending = crate::blocking(move || {
+        let sent = source().and_then(|source| blocks::send(&source, &changes, &asked, &mut writer));
+        // Closed here, whatever was sent: the other side must not wait for more.
+        drop(writer);
+        after();
+        sent
+    });
+    let mut reader = Wanted(reader, unwanted);
+    let taking = crate::blocking(move || take(&mut reader));
+    match tokio::join!(sending, taking) {
+        // A pipe the other side has closed says nothing: that side says why.
+        (Err(sent), _) if sent.kind() != std::io::ErrorKind::BrokenPipe => Err(sent),
+        (_, taken) => taken,
+    }
+}
+
+/// [`block_pass`] inside this node.
+async fn local_block_pass(
+    context: &Context,
+    fetch: &Fetch,
+    data_pool: &str,
+    pool: &Arc<dyn backend::Backend>,
+) -> Result<(String, blocks::Received), CopyError> {
+    let name = fetch.name.clone();
+    let failed = |source| CopyError::LocalBlocks { node: context.node.clone(), source };
+    let have = of_copy(pool, {
+        let name = name.clone();
+        move |volumes| volumes.base(&name)
+    })
+    .await?;
+    let asked = blocks::Asked { have: have.clone(), compare: false, limit_kib: 0 };
+    let outgoing = local_outgoing(context, fetch, data_pool, &asked).await?;
+    let described = outgoing.pass.described.clone();
+    if described.base.is_some() && described.base != have {
+        crate::blocking(outgoing.after).await;
+        return Err(CopyError::OtherBase { node: context.node.clone(), sent: described.base, have });
+    }
+    let (whole, size_bytes) = (described.base.is_none(), described.size_bytes);
+    let pass = pass_name();
+    let opened = of_copy(pool, {
+        let (name, pass) = (name.clone(), pass.clone());
+        move |volumes| volumes.open(&name, size_bytes, whole, &pass).and_then(|device| blocks::open(&device, true))
+    })
+    .await;
+    let device = match opened {
+        Ok(device) => device,
+        Err(error) => {
+            crate::blocking(outgoing.after).await;
+            return Err(error);
+        }
+    };
+    let received = through_a_pipe(outgoing, asked, writer(device, size_bytes)).await.map_err(failed)?;
+    let token = described.token.clone();
+    of_copy(pool, move |volumes| volumes.confirm(&name, &token, &pass)).await?;
+    Ok((described.token, received))
+}
+
+/// [`compare_blocks`] inside this node.
+async fn local_compare(
+    context: &Context,
+    fetch: &Fetch,
+    data_pool: &str,
+    pool: &Arc<dyn backend::Backend>,
+) -> Result<u64, CopyError> {
+    let name = fetch.name.clone();
+    let failed = |source| CopyError::LocalBlocks { node: context.node.clone(), source };
+    let (have, copy) = of_copy(pool, {
+        let name = name.clone();
+        move |volumes| Ok((volumes.base(&name)?, volumes.copy(&name)?))
+    })
+    .await?;
+    let asked = blocks::Asked { have, compare: true, limit_kib: 0 };
+    let outgoing = local_outgoing(context, fetch, data_pool, &asked).await?;
+    let compared = through_a_pipe(outgoing, asked, move |stream| {
+        let device = blocks::open(&copy.device, false)?;
+        let mut stream = stream;
+        blocks::receive(&mut stream, &device, copy.size_bytes, Some(&copy.mapped))
+    });
+    match compared.await {
+        Ok(received) => Ok(received.compared_bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::error!(volume = %name, %error, "the copy of the volume is not what the volume holds: it is removed and made anew");
+            let pool = pool.clone();
+            let removed = crate::blocking(move || pool.discard_incoming(&name)).await;
+            removed.map_err(CopyError::Copy)?;
+            Err(failed(error))
+        }
+        Err(error) => Err(failed(error)),
+    }
+}
+
+/// A name of one pass alone: one that is stopped must not speak for the copy after the next
+/// one has opened it. With the time the agent first made one: a pass does not outlive its
+/// agent, and the next agent of the node counts from nothing again.
+fn pass_name() -> String {
+    static STARTED: OnceLock<u64> = OnceLock::new();
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+    let started = STARTED.get_or_init(crate::unix_now);
+    format!("{started}.{}", PASSES.fetch_add(1, Ordering::Relaxed))
+}
+
 /// The filesystem the driver made on a volume of a thin pool, when it made one: a volume that is
 /// given as a device has whatever its pod wrote there.
 fn filesystem_of(spec: &api::LocalPathVolumeSpec) -> Option<String> {
@@ -1356,13 +1576,7 @@ async fn block_pass(
         return Err(CopyError::OtherBase { node: fetch.source.clone(), sent: described.base, have });
     }
     let (whole, size_bytes) = (described.base.is_none(), described.size_bytes);
-    // A name of this pass alone: one that is stopped must not speak for the copy after the
-    // next one has opened it. With the time the agent first made one: a pass does not outlive
-    // its agent, and the next agent of the node counts from nothing again.
-    static STARTED: OnceLock<u64> = OnceLock::new();
-    static PASSES: AtomicU64 = AtomicU64::new(0);
-    let started = STARTED.get_or_init(crate::unix_now);
-    let pass = format!("{started}.{}", PASSES.fetch_add(1, Ordering::Relaxed));
+    let pass = pass_name();
     // From here on the copy equals no snapshot, until the pass is complete and checked.
     let device = of_copy(pool, {
         let name = name.clone();
@@ -1777,5 +1991,133 @@ mod tests {
         // An operation is written by a controller that may be newer than this agent.
         assert_eq!(wanted_parts(Some(0), 8), 1);
         assert_eq!(wanted_parts(Some(1000), 8), 64);
+    }
+
+    /// A file of `size` bytes that stands for a device, with `fill` in every byte.
+    fn plain_device(test: &str, size: usize, fill: u8) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("local-path-csi-piped-{}-{test}", std::process::id()));
+        std::fs::write(&path, vec![fill; size]).unwrap();
+        path
+    }
+
+    fn opened(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().read(true).write(write).open(path)
+    }
+
+    /// What `after` of a pass leaves when it was done.
+    fn flag() -> (Arc<std::sync::atomic::AtomicBool>, Box<dyn FnOnce() + Send>) {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let after = {
+            let done = done.clone();
+            Box::new(move || done.store(true, Ordering::SeqCst))
+        };
+        (done, after)
+    }
+
+    #[tokio::test]
+    async fn pass_inside_a_node_brings_the_copy_to_what_the_volume_holds() {
+        const SIZE: usize = 4 << 20;
+        let (source, copy) = (plain_device("whole-source", SIZE, 7), plain_device("whole-copy", SIZE, 0));
+        let changes = vec![blocks::Change::Write(blocks::Range { offset: 0, length: SIZE as u64 })];
+        let (done, after) = flag();
+        let device = opened(&copy, true).unwrap();
+        let from = source.clone();
+        let received = piped(
+            move || opened(&from, false),
+            changes.clone(),
+            Default::default(),
+            after,
+            writer(device, SIZE as u64),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received.written_bytes, SIZE as u64);
+        assert!(std::fs::read(&copy).unwrap() == std::fs::read(&source).unwrap());
+        assert!(done.load(Ordering::SeqCst), "the snapshots are put to rest");
+
+        // The comparison of a copy that holds something else says so, and no more is asked of
+        // the device.
+        std::fs::write(&copy, vec![9; SIZE]).unwrap();
+        let (done, after) = flag();
+        let asked = blocks::Asked { compare: true, ..Default::default() };
+        let (from, other) = (source.clone(), copy.clone());
+        let mapped = vec![blocks::Range { offset: 0, length: SIZE as u64 }];
+        let compared = piped(
+            move || opened(&from, false),
+            changes,
+            asked,
+            after,
+            move |stream| {
+                let mut stream = stream;
+                blocks::receive(&mut stream, &opened(&other, false)?, SIZE as u64, Some(&mapped))
+            },
+        );
+        let differs = compared.await.expect_err("the copy is not what the volume holds");
+        assert_eq!(differs.kind(), std::io::ErrorKind::InvalidData, "{differs}");
+        assert!(done.load(Ordering::SeqCst));
+        let _ = (std::fs::remove_file(source), std::fs::remove_file(copy));
+    }
+
+    #[tokio::test]
+    async fn pass_inside_a_node_fails_with_what_the_side_that_failed_says() {
+        const SIZE: usize = 1 << 20;
+        let changes = vec![blocks::Change::Write(blocks::Range { offset: 0, length: SIZE as u64 })];
+
+        // The device of the snapshot cannot be read: the copy saw a stream that was cut, and
+        // that is not what is told.
+        let copy = plain_device("unread-copy", SIZE, 0);
+        let (done, after) = flag();
+        let device = opened(&copy, true).unwrap();
+        let gone = || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no snapshot"));
+        let failed = piped(gone, changes.clone(), Default::default(), after, writer(device, SIZE as u64)).await;
+        let failed = failed.expect_err("nothing was sent");
+        assert_eq!((failed.kind(), failed.to_string().as_str()), (std::io::ErrorKind::NotFound, "no snapshot"));
+        assert!(done.load(Ordering::SeqCst), "what comes after is done all the same");
+
+        // The copy cannot be written: the sender saw a pipe that was closed, and that is not
+        // what is told.
+        let source = plain_device("unwritten-source", SIZE, 7);
+        let (done, after) = flag();
+        let from = source.clone();
+        let full = |_: &mut dyn std::io::Read| -> std::io::Result<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "the pool is full"))
+        };
+        let failed = piped(move || opened(&from, false), changes, Default::default(), after, full).await;
+        let failed = failed.expect_err("nothing was written");
+        assert_eq!((failed.kind(), failed.to_string().as_str()), (std::io::ErrorKind::StorageFull, "the pool is full"));
+        assert!(done.load(Ordering::SeqCst));
+        let _ = (std::fs::remove_file(source), std::fs::remove_file(copy));
+    }
+
+    #[tokio::test]
+    async fn pass_inside_a_node_that_nobody_waits_for_stops_and_does_what_comes_after() {
+        const SIZE: usize = 8 << 20;
+        let source = plain_device("dropped-source", SIZE, 7);
+        let changes = vec![blocks::Change::Write(blocks::Range { offset: 0, length: SIZE as u64 })];
+        let (done, after) = flag();
+        let from = source.clone();
+        // A copy that takes its time over every read.
+        let slow = |stream: &mut dyn std::io::Read| -> std::io::Result<u64> {
+            let (mut read, mut buffer) = (0, [0u8; 4096]);
+            loop {
+                std::thread::sleep(Duration::from_millis(5));
+                match stream.read(&mut buffer)? {
+                    0 => return Ok(read),
+                    more => read += more as u64,
+                }
+            }
+        };
+        let pass = tokio::spawn(piped(move || opened(&from, false), changes, Default::default(), after, slow));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        pass.abort();
+        // Far less than the whole of it would take at that pace.
+        for _ in 0..200 {
+            if done.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(done.load(Ordering::SeqCst), "the thread that read the device has ended");
+        let _ = std::fs::remove_file(source);
     }
 }

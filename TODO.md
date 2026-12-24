@@ -33,3 +33,16 @@ Left to do:
 
 The design of the check and of the parts is in
 [docs/design/parallel-copy.md](docs/design/parallel-copy.md), with what was measured for it.
+
+## A change of StorageClass between thin pools of two volume groups
+
+A volume is copied between two thin pools of one node as blocks
+([docs/design/storage-class-change.md](docs/design/storage-class-change.md)). It is tried
+between two thin pools of one volume group only. Left to do:
+
+- try it between thin pools of two volume groups. Read in the code and not tried: the two pools
+  mount a volume privately at one path, `<private mounts>/<pv>`, and take the lock of the volume
+  by its group, so the trial mount of the copy and the growth of the filesystem of the data
+  could meet there;
+- try a block volume in a cluster: its copy between thin pools of one node is covered by unit
+  tests of the controller and by the root tests of the backend only.
