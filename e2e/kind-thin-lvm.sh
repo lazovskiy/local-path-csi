@@ -920,6 +920,85 @@ kubectl delete deployment mover --wait >/dev/null
 kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
 kubectl delete pvc mover --wait >/dev/null
 
+echo "== thin volume that becomes a volume of a StorageClass of another thin pool"
+# to_class <migration> <claim> <StorageClass> [more of the spec]
+to_class() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: local-path-csi.domik.fi/v1alpha1
+kind: LocalVolumeMigration
+metadata: {name: $1}
+spec:
+  claims: [$2]
+  targetStorageClass: $3
+  ${4:-}
+YAML
+}
+# The pod of the Deployment is ready, on the node its volume was on when the section began.
+swap_ready() { mover_ready_on "$SWAP_NODE"; }
+# in_thin_pool <thin pool>: the logical volume of the volume is of that thin pool of its node.
+in_thin_pool() { test "$(lvs_on "$SWAP_NODE" pool_lv "vol.$SWAP_PV")" = "$1"; }
+# trashed_in <thin pool>: the trash of that thin pool of the node has the volume.
+trashed_in() { lvs_on "$SWAP_NODE" lv_name,pool_lv | grep -Eqx -- "trash\.$SWAP_PV\.[0-9]+$1"; }
+claim mover thin 300Mi
+mover 1
+check "a pod of a Deployment writes to a volume of a thin pool" eventually 180 kubectl wait pods -l app=mover --for=condition=Ready --timeout=5s
+SWAP_PV="$(jp '{.spec.volumeName}' pvc mover)"
+SWAP_NODE="$(lv '{.status.node}' "$SWAP_PV")"
+check "it has written what the copy is to bring" eventually 60 mover_sh 'test "$(stat -c %s /data/blob)" = 104857600'
+SWAP_BLOB="$(mover_sh 'md5sum < /data/blob')" || true
+check "its logical volume is of the first thin pool" in_thin_pool pool
+to_class swap-small mover thin-small
+SWAP_COPY="$SWAP_PV-copy-$(lvmig '{.metadata.uid}' swap-small | cut -c1-8)"
+check "a migration copies the volume into the other thin pool of its node while the pod writes" eventually 240 is = "Copied/$SWAP_NODE/$SWAP_NODE/small" jp '{.status.state}/{.spec.node}/{.spec.copy.sourceNode}/{.spec.copy.description.pool}' localcsiagentoperation "$SWAP_COPY"
+check "and compares the copy with the snapshot it names" sh -c "test -n \"\$(kubectl get localcsiagentoperation $SWAP_COPY -o jsonpath='{.status.token}')\" && test -n \"\$(kubectl get localcsiagentoperation $SWAP_COPY -o jsonpath='{.status.verifiedAt}')\""
+check "it succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' swap-small
+check "the volume is of the other StorageClass and pool, on its node, after one hand over" is = "thin-small/small/$SWAP_NODE/$SWAP_NODE/1/Ready" lv '{.spec.storageClass}/{.spec.pool}/{.spec.node}/{.status.node}/{.status.moves}/{.status.phase}' "$SWAP_PV"
+check "nothing is on record of what it was" is = "" lv '{.status.from}' "$SWAP_PV"
+check "its logical volume is of the other thin pool" in_thin_pool small
+check "what it was is kept in the trash, in the thin pool of before" eventually 60 trashed_in pool
+check "the pod is back on its node" eventually 180 swap_ready
+check "on ext4" mounted deploy/mover '^ext4 rw,'
+check "it finds what the pod of before wrote first" is = first mover_sh 'head -1 /data/log'
+check "and what it wrote before the copy, whole" is = "$SWAP_BLOB" mover_sh 'md5sum < /data/blob'
+check "every line of the log is whole: nothing was cut in the middle" mover_sh 'test "$(grep -cv "^first$" /data/log)" = "$(grep -c "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$" /data/log)"'
+LINES="$(mover_sh 'wc -l < /data/log')" || LINES=0
+check "and goes on writing" sh -c "sleep 2; test \"\$(kubectl exec deploy/mover -- sh -c 'wc -l < /data/log')\" -gt $LINES"
+check "the migration says how long the volume could not be mounted" test "$(lvmig '{.status.downtimeSeconds}' swap-small)" -ge 0
+check "the node keeps no copy half-done and no snapshot of the volume" eventually 90 clean "$SWAP_PV" "$SWAP_NODE"
+
+# The way back.
+to_class swap-thin mover thin
+check "a migration back to the StorageClass of the claim succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' swap-thin
+check "the volume is in the thin pool of before, after two hand overs" is = "thin/thin/$SWAP_NODE/2/Ready" lv '{.spec.storageClass}/{.spec.pool}/{.status.node}/{.status.moves}/{.status.phase}' "$SWAP_PV"
+check "and so is its logical volume" in_thin_pool pool
+check "what it was in the other thin pool is kept in its trash" eventually 60 trashed_in small
+check "the pod is back" eventually 180 swap_ready
+check "with every byte" is = "$SWAP_BLOB" mover_sh 'md5sum < /data/blob'
+check "the node keeps no copy half-done and no snapshot of the volume" eventually 90 clean "$SWAP_PV" "$SWAP_NODE"
+
+# The blocks of a filesystem do not go where the volume is to have another one.
+to_class swap-xfs mover thin-xfs
+check "a migration to a StorageClass of another filesystem is refused" eventually 60 is = Failed lvmig '{.status.phase}' swap-xfs
+check "with the reason" sh -c "kubectl get localvolumemigration swap-xfs -o 'jsonpath={.status.message}' | grep -q 'would have its data copied'"
+check "the volume is what it was" is = "thin/thin/2/" lv '{.spec.storageClass}/{.spec.pool}/{.status.moves}/{.status.from}' "$SWAP_PV"
+
+# A change that is called back.
+mover 60
+check "a pod that takes a minute to stop runs on the node" eventually 180 swap_ready
+to_class swap-late mover thin-small "cutoverTimeout: 15s"
+check "a migration whose pod does not stop within its cutoverTimeout fails" eventually 300 is = Failed lvmig '{.status.phase}' swap-late
+check "and says why" sh -c "kubectl get localvolumemigration swap-late -o jsonpath='{.status.message}' | grep -q 'not let go within 15s'"
+check "the volume is what it was" is = "thin/thin/$SWAP_NODE/2/" lv '{.spec.storageClass}/{.spec.pool}/{.status.node}/{.status.moves}/{.status.from}' "$SWAP_PV"
+check "its logical volume is where it was" in_thin_pool pool
+check "nothing of the copy stays, nor a snapshot" eventually 120 clean "$SWAP_PV" "$SWAP_NODE"
+check "its pod comes back" eventually 180 swap_ready
+check "with its data" is = "$SWAP_BLOB" mover_sh 'md5sum < /data/blob'
+kubectl delete localvolumemigration swap-small swap-thin swap-xfs swap-late --wait >/dev/null
+kubectl delete deployment mover --wait >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
+kubectl delete pvc mover --wait >/dev/null
+check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$SWAP_PV"
+
 if [ "$FAILED" != 0 ] && [ "${DEBUG:-0}" = 1 ]; then
   echo "== diagnostics"
   kubectl get localpathnodes,localpathvolumes,localvolumemigrations,localcsiagentoperations,pv,pvc,pods -A -o wide 2>&1 | tail -60

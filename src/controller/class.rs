@@ -86,6 +86,12 @@ fn kept_as_recorded(volume: &api::LocalPathVolume) -> bool {
             .is_some_and(|ready| ready.status == "True" && ready.observed_generation == volume.metadata.generation)
 }
 
+/// The filesystem a volume described by `spec` has of its own in a thin pool; none for a device.
+fn filesystem_of(spec: &api::LocalPathVolumeSpec) -> Option<&str> {
+    let made = spec.volume_mode == api::VolumeMode::Filesystem;
+    made.then(|| spec.fs_type.as_deref().unwrap_or(crate::backend::thin_lvm::DEFAULT_FILESYSTEM))
+}
+
 /// How the pool `name` keeps its volumes on the node that reports `status`.
 fn backend_of(status: Option<&api::LocalPathNodeStatus>, name: &str) -> Option<(api::PoolBackend, String)> {
     let pool = status?.pools.iter().find(|pool| pool.name == name)?;
@@ -185,18 +191,27 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             )));
         }
         let (old, new) = (backend_of(status, &volume.spec.pool), backend_of(status, &spec.pool));
-        let directories = |pool: &Option<(api::PoolBackend, String)>| {
-            pool.as_ref().is_some_and(|(backend, _)| *backend == api::PoolBackend::Directory)
+        let kind = |pool: &Option<(api::PoolBackend, String)>| pool.as_ref().map(|(backend, _)| *backend);
+        // The blocks of a thin volume are its filesystem: they go where the volume is to have
+        // the same one, or is a device as it was.
+        let way = match (kind(&old), kind(&new)) {
+            (Some(api::PoolBackend::Directory), Some(api::PoolBackend::Directory)) => {
+                (!volume.spec.is_device() && !spec.is_device()).then_some("directory")
+            }
+            (Some(api::PoolBackend::ThinLvm), Some(api::PoolBackend::ThinLvm)) => {
+                (filesystem_of(&volume.spec) == filesystem_of(spec)).then_some("thin pool")
+            }
+            _ => None,
         };
-        if !directories(&old) || !directories(&new) || volume.spec.is_device() || spec.is_device() {
+        let Some(one) = way else {
             return Ok(Some(format!(
-                "it would have its data copied, from pool {} to pool {} of StorageClass {class}, and this version copies only between two pools of directories",
+                "it would have its data copied, from pool {} to pool {} of StorageClass {class}, and this version copies only between two pools of directories, or between two thin pools without a change of filesystem",
                 volume.spec.pool, spec.pool
             )));
-        }
+        };
         if old.map(|(_, path)| path) == new.map(|(_, path)| path) {
             return Ok(Some(format!(
-                "pool {} and pool {} of StorageClass {class} are one directory on node {node}",
+                "pool {} and pool {} of StorageClass {class} are one {one} on node {node}",
                 volume.spec.pool, spec.pool
             )));
         }
@@ -1601,5 +1616,94 @@ mod tests {
         let operations: Vec<_> = store.operations.lock().unwrap().values().cloned().collect();
         let copy = operations.iter().find(|operation| operation.description().is_some()).unwrap();
         assert!(!copy.chain_open(&operations), "nothing holds the volume for the change any more");
+    }
+
+    /// The cluster of the tests with a second thin pool `thin2` on node a and a ready volume
+    /// `pv-db` of StorageClass `thin`, on ext4, that pod app-0 of a StatefulSet uses.
+    async fn thin_cluster() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
+        let (service, store) = cluster().await;
+        store.add_thin_pool("a", "thin2", "vg/pool2", 100 * GIB);
+        capable(&store, true);
+        let classes = [
+            ("thin2", class(&[("pool", "thin2")], &[])),
+            ("thin2-xfs", class(&[("pool", "thin2"), (PARAM_FSTYPE, "xfs")], &[])),
+        ];
+        store.classes.lock().unwrap().extend(classes.map(|(name, class)| (name.to_string(), class)));
+        let thin = serde_json::json!({"pool": "thin", "fsType": "ext4", "storageClass": "thin"});
+        add_volume(&store, "db", thin).await;
+        store.add_pod("default", owned("app-0", 1_000, &["db"]));
+        (service, store)
+    }
+
+    #[tokio::test]
+    async fn volume_of_a_thin_pool_is_copied_into_another_thin_pool_when_its_filesystem_stays() {
+        let (service, store) = thin_cluster().await;
+        store.add_migration(migration(&["db"], "thin2"));
+        until(&service, &store, NOW, "a copy is asked for", |store| !asked(store, api::OperationType::Copy).is_empty())
+            .await;
+        let copies = asked(&store, api::OperationType::Copy);
+        let [copy] = copies.as_slice() else { panic!("one warm copy is asked for: {copies:?}") };
+        assert_eq!((copy.spec.volume.as_str(), copy.spec.node.as_str(), copy.source_node()), ("pv-db", "a", Some("a")));
+        let becomes = copy.description().unwrap();
+        assert_eq!((becomes.pool.as_str(), becomes.storage_class.as_deref()), ("thin2", Some("thin2")));
+        until(&service, &store, NOW, "the volume is handed over", phase_is(api::MigrationPhase::Finishing)).await;
+        let handed = store.get("pv-db").unwrap();
+        assert_eq!((handed.data_pool(), handed.moves()), ("thin2", 1));
+        assert_eq!(handed.status.unwrap().from, None);
+    }
+
+    #[tokio::test]
+    async fn blocks_of_a_thin_volume_do_not_go_where_its_filesystem_would_change() {
+        // Another filesystem in another thin pool: the tree would have to be copied.
+        let (service, store) = thin_cluster().await;
+        let before = store.get("pv-db").unwrap();
+        store.add_migration(migration(&["db"], "thin2-xfs"));
+        service.migrate_once(NOW).await;
+        let refused = status(&store);
+        assert_eq!(refused.phase, Some(api::MigrationPhase::Failed), "{:?}", refused.message);
+        let message = refused.message.unwrap_or_default();
+        assert!(message.contains("from pool thin to pool thin2") && message.contains("filesystem"), "{message}");
+        assert_eq!(store.get("pv-db").unwrap(), before);
+        assert!(asked(&store, api::OperationType::Copy).is_empty());
+
+        // Out of a thin pool into a pool of directories.
+        let (service, store) = thin_cluster().await;
+        store.add_migration(migration(&["db"], "fast"));
+        service.migrate_once(NOW).await;
+        let message = status(&store).message.unwrap_or_default();
+        assert_eq!(status(&store).phase, Some(api::MigrationPhase::Failed), "{message}");
+        assert!(message.contains("from pool thin to pool fast"), "{message}");
+
+        // Two pools of the configuration that are one thin pool of the node.
+        let (service, store) = thin_cluster().await;
+        store.add_thin_pool("a", "same", "vg/pool", 100 * GIB);
+        capable(&store, true);
+        store.classes.lock().unwrap().insert("same".into(), class(&[("pool", "same")], &[]));
+        store.add_migration(migration(&["db"], "same"));
+        service.migrate_once(NOW).await;
+        let message = status(&store).message.unwrap_or_default();
+        assert_eq!(status(&store).phase, Some(api::MigrationPhase::Failed), "{message}");
+        assert!(message.contains("pool thin and pool same") && message.contains("one thin pool"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn block_volume_of_a_thin_pool_is_copied_into_another_thin_pool() {
+        let (service, store) = thin_cluster().await;
+        let raw = serde_json::json!({"pool": "thin", "volumeMode": "Block", "storageClass": "thin"});
+        add_volume(&store, "raw", raw).await;
+        store.add_pod("default", owned("app-0", 1_000, &["raw"]));
+        // Whatever filesystem the StorageClass names: a device gets none of the driver.
+        for target in ["thin2", "thin2-xfs"] {
+            store.migrations.lock().unwrap().clear();
+            store.operations.lock().unwrap().clear();
+            store.add_migration(migration(&["raw"], target));
+            until(&service, &store, NOW, "a copy is asked for", |store| {
+                !asked(store, api::OperationType::Copy).is_empty()
+            })
+            .await;
+            let copies = asked(&store, api::OperationType::Copy);
+            let becomes = copies[0].description().unwrap();
+            assert_eq!((becomes.pool.as_str(), becomes.volume_mode), ("thin2", api::VolumeMode::Block), "{target}");
+        }
     }
 }

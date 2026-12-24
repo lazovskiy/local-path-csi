@@ -548,9 +548,11 @@ Not tried:
 - A change that takes a copy between two pools of directories of one node: `status.from`, the
   fence, the hand over in one write of the status, the way back, and the swap of the data and
   its copy on the agent.
+- A copy of blocks between two thin pools of one node, for a volume whose filesystem stays and
+  for a block volume: the passes of a move between nodes, with a pipe in place of the network.
 
-Not yet: a copy into, out of or inside a thin pool. Such a migration is refused when it is
-resolved.
+Not yet: a copy of a tree with a thin side - between a pool of directories and a thin pool, or
+to another filesystem of a thin pool. Such a migration is refused when it is resolved.
 
 Where the code differs from the text above:
 
