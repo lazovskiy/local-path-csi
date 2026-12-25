@@ -148,15 +148,19 @@ Volumes that are being moved:
 
 | Metric | Description |
 |---|---|
-| `local_path_csi_volume_moving` | `1` for a volume that is being moved to another node. See below. |
+| `local_path_csi_volume_moving` | `1` for a volume whose data is being copied: to another node, or to another pool of its node. See below. |
 | `local_path_csi_volume_moving_received_bytes` | How many bytes of such a volume have arrived. It has the labels of `local_path_csi_volume_moving` without `state`. Absent in a pool without quota. |
 
-`local_path_csi_volume_moving` covers two cases:
+`local_path_csi_volume_moving` covers three cases:
 
 - A volume is assigned to another node and is being copied there, for example a `Floating`
   volume that follows its pod.
 - A [migration](migration.md) copies a volume to another node while the pods of the volume are
   still running.
+- A migration gives a volume
+  [another StorageClass](migration.md#a-volume-that-changes-its-pool) and copies its data to
+  another pool of the same node. In this case `source` and `target` are the same node. A change
+  of StorageClass that copies no data does not appear in the metric.
 
 Its labels are `persistentvolume`, `namespace`, `persistentvolumeclaim`, `source` (the node
 with the data), `target` (the node that receives the volume) and `state`:
@@ -268,6 +272,10 @@ Volumes:
 | `PersistentVolumeRestored` | An administrator approved a restored volume, and the controller created its PersistentVolume again. |
 | `DeletedWithoutNode` | A volume was deleted, and its node is no longer in the cluster. The data stays on the disk of that node. |
 | `VolumeCopyKept` | A node has a copy of a volume, and this copy is not older than the one that the cluster uses. The agent does not touch the copy. A person has to check it. |
+| `StorageClassLabelled` | A migration changed the StorageClass of a volume. The controller put [two labels](migration.md#labels-on-the-claim-and-the-persistentvolume) with the real StorageClass and pool on the claim and the PersistentVolume, because both still name the old StorageClass. |
+| `PersistentVolumeRecreated` | The controller created the PersistentVolume of a volume again, because the `LocalPathVolume` has the annotation `recreate-pv`. See [Make the claim and the PersistentVolume again](migration.md#make-the-claim-and-the-persistentvolume-again). |
+| `PersistentVolumeExists` | The `LocalPathVolume` has the annotation `recreate-pv`, but its PersistentVolume exists. The controller creates nothing and removes the annotation. |
+| `PersistentVolumeNotRecreated` | The `LocalPathVolume` has the annotation `recreate-pv`, but the controller cannot create the PersistentVolume yet. The event says why. This is a warning. |
 
 Moves of a volume to another node:
 
@@ -284,6 +292,7 @@ Moves of a volume to another node:
 | Reason | When |
 |---|---|
 | `MigrationStarted`, `MigrationCutover`, `PodEvicted`, `VolumesHandedOver`, `MigrationSucceeded` | The steps of a migration. |
+| `StorageClassChanged` | A volume of the migration got its new StorageClass without a copy of its data. The event names the claim, the new StorageClass and the old one. |
 | `MigrationRefused` | The migration cannot be done. The event says why. |
 | `MigrationRollingBack` | The migration is being cancelled. The event says why. |
 | `MigrationFailed` | The cancelled migration has failed. |
