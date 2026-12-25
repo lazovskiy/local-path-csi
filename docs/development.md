@@ -33,9 +33,19 @@ Integration tests in `tests/`:
   LOCAL_PATH_CSI_RSYNC=/usr/local/bin/rsync cargo test
   ```
 
+- A directory volume is copied between two agents in parts: several runs of a real rsync work
+  at the same time (`tests/tree_parts.rs`). This test needs `rsync` too.
 - The blocks of a volume are sent between two agents. Plain files are used instead of block
   devices.
 - The init process that the agent runs under. It cleans up after a copy that was abandoned.
+
+Two files in `tests/` need root and real storage, so `cargo test` skips their tests (they are
+marked `#[ignore]`). Scripts prepare the storage and run them:
+
+| File | What it tests | Run by |
+|---|---|---|
+| `tests/xfs_quota.rs` | The quota functions on a real XFS filesystem with project quota. | `e2e/xfs-quota.sh` |
+| `tests/thin_lvm.rs` | The thin LVM backend on a real volume group with a thin pool. | `e2e/thin-lvm.sh` |
 
 ### End-to-end tests
 
