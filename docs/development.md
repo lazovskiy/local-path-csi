@@ -132,6 +132,8 @@ Migrations to another StorageClass:
 
 - A volume gets a StorageClass of another thin pool of its node while a pod writes to it. The
   data is copied as blocks. Then the volume is changed back. Then such a change is cancelled.
+  Then the volume gets a StorageClass of that thin pool with another `dirMode`, and its root
+  directory gets the new mode.
 - A volume of a directory pool gets a StorageClass of a thin pool while a pod writes to it.
   Then it gets another filesystem inside that thin pool. Then a change of the filesystem is
   cancelled. Then the volume is changed back to the directory pool.
