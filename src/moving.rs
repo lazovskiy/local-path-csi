@@ -914,14 +914,19 @@ async fn receive(context: Arc<Context>, fetch: Fetch) -> Option<i64> {
                 tracing::warn!(volume = %name, %source, %error, "cannot fetch the volume, trying again");
                 let message = Some(error.to_string());
                 // The one failure that trying again does not mend: the controller is told so.
-                let lacks_room =
-                    matches!(&*error, CopyError::Local { source, .. } if transfer::Local::lacks_room(source));
+                let reason = match &*error {
+                    CopyError::Local { source, .. } if transfer::Local::out_of_files(source) => {
+                        Some(api::REASON_NO_FILES)
+                    }
+                    CopyError::Local { source, .. } if transfer::Local::lacks_room(source) => Some(api::REASON_NO_ROOM),
+                    _ => None,
+                };
                 let failed = Progress {
                     state: api::TransferState::Failed,
                     received_bytes: None,
                     message,
                     proof: Proof::default(),
-                    reason: lacks_room.then_some(api::REASON_NO_ROOM),
+                    reason,
                 };
                 if let Err(e) = report(&context, &fetch, generation, failed).await {
                     tracing::warn!(volume = %name, error = %e, "cannot report the failure");
@@ -938,7 +943,8 @@ struct Progress {
     message: Option<String>,
     /// What a copy made as blocks is known to be: see [`Proof`].
     proof: Proof,
-    /// Why the copy failed, when the controller acts on it: see [`api::REASON_NO_ROOM`].
+    /// Why the copy failed, when the controller acts on it: see [`api::REASON_NO_ROOM`] and
+    /// [`api::REASON_NO_FILES`].
     reason: Option<&'static str>,
 }
 

@@ -87,6 +87,16 @@ fn no_room(
     operation: &api::LocalCSIAgentOperation,
 ) -> String {
     let pool = operation.description().map_or(volume.spec.pool.as_str(), |becomes| becomes.pool.as_str());
+    if operation.out_of_files() {
+        let files = match volume.status.as_ref().and_then(|status| status.used_inodes) {
+            Some(files) => format!("{files} files are in it, and "),
+            None => String::new(),
+        };
+        return format!(
+            "the volume of claim {} does not fit into its copy in pool {pool} of StorageClass {class}: {files}the copy of {} bytes takes no more files",
+            entry.claim, volume.spec.size_bytes
+        );
+    }
     let written = match volume.status.as_ref().and_then(|status| status.used_bytes) {
         Some(used) => format!("{used} bytes are written in it, and "),
         None => String::new(),
@@ -1841,6 +1851,46 @@ mod tests {
         assert_eq!(store.get("pv-data").unwrap(), was, "the record was never touched");
         assert!(store.evicted.lock().unwrap().is_empty(), "no pod was stopped");
         assert_eq!(asked(&store, api::OperationType::Cancel).len(), 1, "the copy is given up");
+    }
+
+    #[tokio::test]
+    async fn warm_copy_that_takes_no_more_files_fails_the_migration_with_their_number() {
+        let (service, store) = restartable().await;
+        store.change("pv-data", |volume| volume.status.as_mut().unwrap().used_inodes = Some(70_000));
+        store.add_migration(migration(&["data"], "thin"));
+        let was = store.get("pv-data").unwrap();
+        until(&service, &store, NOW, "a copy is asked for", |store| !asked(store, api::OperationType::Copy).is_empty())
+            .await;
+        // The agent says so by a reason of its own: the bytes of the volume may well fit.
+        let out_of_files = |store: &memory::MemoryStore| {
+            for operation in store.operations.lock().unwrap().values_mut() {
+                if operation.spec.kind == api::OperationType::Copy {
+                    let status = operation.status.get_or_insert_with(Default::default);
+                    status.state = Some(api::TransferState::Failed);
+                    status.reason = Some(api::REASON_NO_FILES.to_string());
+                }
+            }
+        };
+        out_of_files(&store);
+        service.migrate_once(NOW).await;
+        assert_eq!(status(&store).phase, Some(api::MigrationPhase::RollingBack), "{:?}", status(&store));
+        for _ in 0..4 {
+            out_of_files(&store);
+            service.migrate_once(NOW).await;
+            let mut operations = store.operations.lock().unwrap();
+            for cancel in operations.values_mut().filter(|op| op.spec.kind == api::OperationType::Cancel) {
+                cancel.status.get_or_insert_with(Default::default).state = Some(api::TransferState::Completed);
+            }
+        }
+        let failed = status(&store);
+        assert_eq!(failed.phase, Some(api::MigrationPhase::Failed), "{:?}", failed.message);
+        let message = failed.message.unwrap_or_default();
+        assert!(message.contains("claim data does not fit into its copy in pool thin"), "{message}");
+        assert!(message.contains("70000 files are in it"), "{message}");
+        assert!(message.contains(&format!("the copy of {} bytes takes no more files", 10 * GIB)), "{message}");
+        assert!(!message.contains("is full"), "{message}");
+        assert_eq!(store.get("pv-data").unwrap(), was, "the record was never touched");
+        assert!(store.evicted.lock().unwrap().is_empty(), "no pod was stopped");
     }
 
     #[tokio::test]

@@ -1785,6 +1785,82 @@ fn directory_becomes_a_thin_volume_and_a_directory_again() {
 
 #[test]
 #[ignore = "needs root and a volume group with a thin pool"]
+fn tree_of_more_files_than_its_copy_holds_is_told_as_one_that_does_not_fit() {
+    let backend = backend();
+    let volume = "pv-nofiles";
+    let directory = target("nofiles-directory");
+    let copy = backend.incoming_tree(volume, 64 * MIB, "ext4", 0o750).unwrap().unwrap();
+    // More files than the filesystem of the copy has to give, and next to no bytes in them.
+    let holds = app::pool::stats(&copy).unwrap().total_inodes;
+    assert!(holds > 0, "an ext4 says how many files it holds");
+    for file in 0..holds + 200 {
+        let shelf = directory.join(format!("shelf-{}", file / 1000));
+        fs::create_dir_all(&shelf).unwrap();
+        fs::File::create(shelf.join(format!("file-{file}"))).unwrap();
+    }
+    let failed = tree_pass(&directory, &copy, (false, true), false).expect_err("the files do not fit");
+    assert!(app::transfer::Local::out_of_files(&failed), "{failed}");
+    assert!(app::transfer::Local::lacks_room(&failed), "{failed}");
+    let left = app::pool::stats(&copy).unwrap();
+    assert!(left.available_bytes > 32 * MIB, "the bytes of the copy are not what ran out: {left:?}");
+
+    // A pass that fails the same way of rsync for another reason, into a copy with files to
+    // give, is no lack of room.
+    for shelf in fs::read_dir(&copy).unwrap().map(|entry| entry.unwrap().path()) {
+        if shelf.file_name().is_some_and(|name| name != "lost+found") {
+            fs::remove_dir_all(shelf).unwrap();
+        }
+    }
+    let failed = tree_pass(Path::new("/no/such/tree"), &copy, (false, true), false).expect_err("nothing to read");
+    let code = match &failed {
+        app::transfer::PullError::Failed { status, .. } => status.code(),
+        _ => None,
+    };
+    assert_eq!(code, Some(23), "the same end of rsync as of a pass that could not make a file: {failed}");
+    assert!(app::pool::stats(&copy).unwrap().free_inodes > 0);
+    assert!(!app::transfer::Local::out_of_files(&failed), "{failed}");
+    assert!(!app::transfer::Local::lacks_room(&failed), "{failed}");
+
+    backend.release_incoming_tree(volume).unwrap();
+    backend.discard_incoming(volume).unwrap();
+    assert_eq!(backend.incoming().unwrap(), Vec::<String>::new());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn small_files_that_fill_an_xfs_are_told_as_a_tree_that_does_not_fit() {
+    let backend = backend();
+    let volume = "pv-smallfiles";
+    let directory = target("smallfiles-directory");
+    // 400 MiB in files of 4 KiB, and a copy of 320 MiB. An XFS makes no file once it has no
+    // room for one, and has files to give all the same: no write of a file ever fails.
+    let piece = vec![7u8; 4096];
+    for file in 0..100_000 {
+        let shelf = directory.join(format!("shelf-{}", file / 1000));
+        fs::create_dir_all(&shelf).unwrap();
+        fs::write(shelf.join(format!("file-{file}")), &piece).unwrap();
+    }
+    let copy = backend.incoming_tree(volume, 320 * MIB, "xfs", 0o750).unwrap().unwrap();
+    let failed = tree_pass(&directory, &copy, (false, false), false).expect_err("the files do not fit");
+    let code = match &failed {
+        app::transfer::PullError::Full { status, .. } => status.code(),
+        _ => None,
+    };
+    assert_eq!(code, Some(23), "not the end of rsync for a write that failed: {failed}");
+    let left = app::pool::stats(&copy).unwrap();
+    assert!(left.free_inodes > 0, "the files of the copy are not what ran out: {left:?}");
+    assert!(app::transfer::Local::lacks_room(&failed), "{failed}");
+    assert!(!app::transfer::Local::out_of_files(&failed), "{failed}");
+
+    backend.release_incoming_tree(volume).unwrap();
+    backend.discard_incoming(volume).unwrap();
+    assert_eq!(backend.incoming().unwrap(), Vec::<String>::new());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
 fn tree_that_does_not_fit_into_its_copy_is_told_from_any_other_failure() {
     let backend = backend();
     let volume = "pv-nofit";

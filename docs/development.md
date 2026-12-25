@@ -56,8 +56,8 @@
 - a volume of a pool of directories that becomes a volume of a thin pool under a writing pod,
   gets another filesystem inside that thin pool, a change of filesystem that is called back,
   and the volume becoming a directory again;
-- a volume that does not fit into the filesystem of its new StorageClass: the migration fails
-  while its pod runs on;
+- a volume that does not fit into the filesystem of its new StorageClass, by its bytes and by
+  the number of its files: the migration fails while its pod runs on;
 - the claim and the PersistentVolume of a StatefulSet made again around a volume that has
   changed its pool, after which the claim names the new StorageClass and has no labels;
 - a volume whose `LocalPathVolume` is lost after such a change: it is brought back from its

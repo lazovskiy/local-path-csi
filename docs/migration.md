@@ -253,6 +253,11 @@ volume are stopped for the last pass, as in a move to another node:
   how much is written and how large the copy is, and no pod was stopped. Make the volume larger
   first, or free some of it. A last pass that runs out of room, of what was written since,
   calls the change back at once.
+- An ext4 holds a number of files that is set when it is made: 65,536 per GiB for a volume of
+  512 MiB to 4 TiB, and four times that per GiB for a smaller one. A volume of more files does
+  not fit into a thin volume with ext4, whatever its bytes: the migration fails the same way,
+  and the message says that the copy takes no more files. A StorageClass with `fsType: xfs`,
+  for a volume of 300 MiB or more, has no such number: an XFS makes files while it has room.
 - The data of before is kept in the trash of its pool for `transfer.keepSource`, as the copy a
   move leaves on the old node is.
 - `cutoverTimeout` and what calls a move back hold for the change as well. A migration deleted

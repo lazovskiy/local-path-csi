@@ -494,6 +494,9 @@ pub struct LocalCSIAgentOperationStatus {
 /// The reason of an operation whose copy does not fit where it is made: the data is more than
 /// the volume it is to be takes.
 pub const REASON_NO_ROOM: &str = "NoRoom";
+/// The reason of an operation whose copy does not fit where it is made by the number of its
+/// files: the filesystem of the copy can hold no more of them.
+pub const REASON_NO_FILES: &str = "NoFiles";
 
 /// What an agent can do, as it declares in the report of its node.
 pub const CAPABILITY_OPERATIONS: &str = "operations";
@@ -506,11 +509,20 @@ pub const CAPABILITY_CLASSES: &str = "classes";
 
 impl LocalCSIAgentOperation {
     /// Whether the last attempt at the copy failed because the data does not fit where the copy
-    /// is made.
+    /// is made, by its bytes or by the number of its files.
     pub fn lacks_room(&self) -> bool {
+        self.failed_for(REASON_NO_ROOM) || self.out_of_files()
+    }
+
+    /// Whether the last attempt at the copy failed because the copy can hold no more files.
+    pub fn out_of_files(&self) -> bool {
+        self.failed_for(REASON_NO_FILES)
+    }
+
+    fn failed_for(&self, reason: &str) -> bool {
         let status = self.status.as_ref();
         status.is_some_and(|status| {
-            status.state == Some(TransferState::Failed) && status.reason.as_deref() == Some(REASON_NO_ROOM)
+            status.state == Some(TransferState::Failed) && status.reason.as_deref() == Some(reason)
         })
     }
 
