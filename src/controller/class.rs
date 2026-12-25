@@ -1,18 +1,24 @@
-//! Migrations that name a StorageClass: the volumes stay on their nodes and become volumes of
-//! that StorageClass.
+//! Migrations that set `targetStorageClass`: the volumes stay on their nodes and get another
+//! StorageClass.
 //!
-//! A volume becomes what a new volume of the StorageClass would be: its description is made with
-//! what `CreateVolume` makes one with. When the new description keeps the data where it is - the
-//! same pool, and in a pool that makes filesystems the same filesystem - the change is one write
-//! of the record, and no pod is stopped.
+//! The controller builds the new description (the spec) of the volume the same way `CreateVolume`
+//! builds the spec of a new volume of that StorageClass. The data stays where it is when the pool
+//! is the same and, in a pool that makes a filesystem for every volume, the filesystem is the same.
+//! In this case the change is one write of the `LocalPathVolume`, and no pod is stopped.
 //!
-//! Otherwise the data is copied into the pool of the new description on the node of the volume,
-//! in the steps of a move to another node: a warm `Copy` that carries the new description, a
-//! fence, the eviction of the pods, a last pass, the hand over. The fence is two writes: what
-//! the volume is goes to `status.from`, then the new description goes to `spec`. While
-//! `status.from` is there the agent keeps the volume by it. The hand over is one write of the
-//! status that removes it: from then on the copy is the volume. Called back, `spec` gets
-//! `status.from` again.
+//! Otherwise the agent copies the data into the pool of the new description, on the node of the
+//! volume. The steps are the same as in a move to another node:
+//!
+//! 1. A warm `Copy` operation that carries the new description, while the pods are running.
+//! 2. The fence, in two writes: the controller saves the current description in `status.from`, then
+//!    it writes the new description to `spec`. While `status.from` is set, the agent treats the
+//!    volume as `status.from` describes it.
+//! 3. The eviction of the pods.
+//! 4. The last pass of the copy (a `Sync` operation).
+//! 5. The hand over: one write of the status that removes `status.from`. From this moment the copy
+//!    is the volume.
+//!
+//! When the change is cancelled, the controller writes `status.from` back to `spec`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -29,11 +35,12 @@ use crate::csi::volume_capability::access_mode;
 use crate::store::pod_claims;
 use crate::{api, csi, events, store};
 
-/// The parameter of a StorageClass the provisioner reads for the filesystem of its volumes.
+/// The StorageClass parameter that names the filesystem of the volumes. The external provisioner
+/// (csi-provisioner) reads it.
 const PARAM_FSTYPE: &str = "csi.storage.k8s.io/fstype";
 
-/// What a claim of `class` would ask of the volume, for a volume with the access mode and the
-/// volume mode of `volume`: a claim changes neither.
+/// Builds the volume capability that a claim of StorageClass `class` would request. The access mode
+/// and the volume mode come from `volume`, because a change of StorageClass does not change them.
 fn capability(class: &store::StorageClass, volume: &api::LocalPathVolume) -> csi::VolumeCapability {
     let mode = match volume.spec.access_mode {
         api::AccessMode::ReadWriteOncePod => access_mode::Mode::SingleNodeSingleWriter,
@@ -53,9 +60,11 @@ fn capability(class: &store::StorageClass, volume: &api::LocalPathVolume) -> csi
     }
 }
 
-/// The description `volume` has as a volume of StorageClass `name`, whose pool on the node of
-/// the volume is `pool`: what `CreateVolume` would record for a claim of that StorageClass with
-/// the size, the access mode and the volume mode of the volume. The claim on record is kept.
+/// Builds the spec that `volume` gets as a volume of StorageClass `name`. `pool` is the pool of
+/// that StorageClass on the node of the volume. The result is what `CreateVolume` would write for a
+/// claim of that StorageClass with the size, the access mode and the volume mode of the volume. The
+/// claim reference of the volume (`spec.claim`) is kept. Returns an error when `CreateVolume` would
+/// refuse such a volume.
 pub(super) fn description(
     name: &str,
     class: &store::StorageClass,
@@ -72,14 +81,15 @@ pub(super) fn description(
     Ok(spec)
 }
 
-/// Whether a volume described by `old` has its data elsewhere, or in another form, than one
-/// described by `new`: in another pool, or with another filesystem of its own. A filesystem
-/// that is named and the same one taken by default are one.
+/// Returns `true` when the data must be copied to change the spec of a volume from `old` to `new`:
+/// the pool is different, or the filesystem of the volume is different. A filesystem that is named
+/// explicitly equals the same filesystem used by default.
 pub(super) fn moves_data(old: &api::LocalPathVolumeSpec, new: &api::LocalPathVolumeSpec) -> bool {
     old.pool != new.pool || filesystem_of(old) != filesystem_of(new)
 }
 
-/// What is said of a volume whose copy, made by `operation`, does not hold its data.
+/// Builds the message for a volume whose copy, made by `operation`, cannot hold the data of the
+/// volume: the copy has no space left, or it cannot hold more files.
 fn no_room(
     class: &str,
     entry: &api::MigratedVolume,
@@ -107,7 +117,8 @@ fn no_room(
     )
 }
 
-/// Whether the agent of the node of `volume` keeps it as the record says now.
+/// Returns `true` when the agent has reported the volume `Ready` for the current generation of its
+/// `LocalPathVolume`.
 fn kept_as_recorded(volume: &api::LocalPathVolume) -> bool {
     volume.phase() == Some(api::Phase::Ready)
         && volume
@@ -115,20 +126,23 @@ fn kept_as_recorded(volume: &api::LocalPathVolume) -> bool {
             .is_some_and(|ready| ready.status == "True" && ready.observed_generation == volume.metadata.generation)
 }
 
-/// The filesystem a volume described by `spec` has of its own in a thin pool; none for a device.
+/// Returns the filesystem of a volume with this spec in a thin pool: `spec.fsType`, or the default
+/// filesystem when the spec names none. Returns `None` for a block volume (`volumeMode: Block`):
+/// the driver makes no filesystem for it.
 fn filesystem_of(spec: &api::LocalPathVolumeSpec) -> Option<&str> {
     let made = spec.volume_mode == api::VolumeMode::Filesystem;
     made.then(|| spec.fs_type.as_deref().unwrap_or(crate::backend::thin_lvm::DEFAULT_FILESYSTEM))
 }
 
-/// How the pool `name` keeps its volumes on the node that reports `status`.
+/// Returns the backend and the path of pool `name` from the node report `status`, or `None` when
+/// the node does not report this pool.
 fn backend_of(status: Option<&api::LocalPathNodeStatus>, name: &str) -> Option<(api::PoolBackend, String)> {
     let pool = status?.pools.iter().find(|pool| pool.name == name)?;
     Some((pool.backend, pool.path.clone()))
 }
 
 impl<S: store::Store + store::Migrations> ControllerService<S> {
-    /// One step of a migration that names StorageClass `class`.
+    /// Runs one step of a migration that sets `targetStorageClass` to `class`.
     pub(super) async fn change_class(
         &self,
         migration: &api::LocalVolumeMigration,
@@ -145,8 +159,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         }
     }
 
-    /// The description `volume` gets as a volume of StorageClass `name`, or why it cannot be
-    /// one now. Everything is read anew: the StorageClass, the pool, the agent.
+    /// Builds the spec that `volume` gets as a volume of StorageClass `name`. The inner `Err` says
+    /// why the volume cannot get this StorageClass now. Every call reads the StorageClass, the node
+    /// report and the pool from the store again.
     async fn described(
         &self,
         name: &str,
@@ -192,7 +207,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             Ok(spec) => spec,
             Err(refusal) => return Ok(Err(format!("it cannot be of StorageClass {name}: {}", refusal.message()))),
         };
-        // What is known not to fit. A pool that counts no files says nothing, and limits none.
+        // Refuse a volume that already has more files than the new limit. Skip the check when the
+        // pool does not report the number of files (`used_inodes` is `None`) or when the new spec
+        // has no limit (0).
         let files = volume.status.as_ref().and_then(|status| status.used_inodes);
         let limit = spec.inode_limit();
         if let Some(files) = files.filter(|files| limit != 0 && *files > limit) {
@@ -203,8 +220,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(Ok(spec))
     }
 
-    /// Why the data of `volume` cannot be copied on its node into what `spec` describes; `None`
-    /// when it can. Read anew: the pools, the agent.
+    /// Says why the agent cannot copy the data of `volume`, on its node, into a volume described by
+    /// `spec`. Returns `None` when it can. Every call reads the node report from the store again.
     async fn uncopied(
         &self,
         class: &str,
@@ -227,9 +244,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             )));
         };
         let thin = |backend: api::PoolBackend| backend == api::PoolBackend::ThinLvm;
-        // The blocks of a thin volume are its filesystem: they go where the volume is to have
-        // the same one, or is a device as it was. Anything else goes as a tree of files, and a
-        // device has none the driver knows.
+        // Between two thin pools the agent copies the blocks of the volume when the filesystem
+        // stays the same, or when the volume is a block volume before and after. In every other
+        // case the agent copies the files, and both sides must have a tree of files. A block volume
+        // has no files that the driver knows.
         let as_blocks = thin(old) && thin(new) && filesystem_of(&volume.spec) == filesystem_of(spec);
         let has_tree = |backend: api::PoolBackend, spec: &api::LocalPathVolumeSpec| match thin(backend) {
             true => filesystem_of(spec).is_some(),
@@ -241,8 +259,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                 volume.spec.pool, spec.pool
             )));
         }
-        // One thin pool gives a volume another filesystem; two names of one place give nothing
-        // to copy between.
+        // A copy inside one pool is allowed: it gives a thin volume another filesystem. But two
+        // pools with different names and the same path are one place on the node, and there is
+        // nothing to copy between them.
         if volume.spec.pool != spec.pool && old_path == new_path {
             let one = if thin(old) { "thin pool" } else { "directory" };
             return Ok(Some(format!(
@@ -250,8 +269,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                 volume.spec.pool, spec.pool
             )));
         }
-        // A tree that has outgrown the size of its volume, which a pool of directories without
-        // quotas lets it do, fits into no copy of that size.
+        // A directory pool without quotas lets a volume grow larger than `spec.sizeBytes`. Such a
+        // tree of files does not fit into a copy of that size.
         let used = volume.status.as_ref().and_then(|status| status.used_bytes);
         if let Some(used) = used.filter(|used| !as_blocks && *used > volume.spec.size_bytes) {
             return Ok(Some(format!(
@@ -262,7 +281,7 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(None)
     }
 
-    /// Why `volume` cannot be given another description now; `None` when it can.
+    /// Says why `volume` cannot get another description now. Returns `None` when it can.
     fn unfit(volume: &api::LocalPathVolume) -> Option<String> {
         if volume.metadata.deletion_timestamp.is_some() {
             return Some("is being deleted".into());
@@ -308,11 +327,13 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         let migrations = self.store.migrations().await?;
         let uid = migration.metadata.uid.as_deref().unwrap_or_default();
         let mut admitted = Vec::new();
-        // The claims whose volumes are copied, and what the copies take of each pool of a node.
+        // `copied`: the claims whose volumes need a copy. `needed`: the bytes that the copies need,
+        // per node and pool.
         let mut copied: Vec<String> = Vec::new();
         let mut needed: BTreeMap<(String, String), u64> = BTreeMap::new();
         for (claim, volume) in found {
-            // Before anything else: what the volume is now says little while another changes it.
+            // Check this first. While another migration works on the volume, the other checks would
+            // read a state that is about to change.
             if let Some(other) = holder(&migrations, uid, volume.metadata.uid.as_deref().unwrap_or_default()) {
                 return refused(format!("the volume of claim {claim} {}", held_by(other))).await;
             }
@@ -386,7 +407,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                 .await
                 .map(|_| ());
         }
-        // The pods of the volumes that are copied are stopped for the last pass.
+        // The migration stops the pods of the copied volumes for the last pass, so a controller
+        // must be able to start these pods again.
         for pod in pods.iter().filter(|pod| pod_claims(pod).iter().any(|claim| copied.contains(claim))) {
             if let Some(why) = unmovable(pod) {
                 return refused(why).await;
@@ -406,13 +428,13 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         .map(|_| ())
     }
 
-    /// Calls the change back, for `reason`.
+    /// Cancels the change for `reason`: moves the migration to `RollingBack`.
     async fn give_up_class(&self, migration: &api::LocalVolumeMigration, reason: String) -> Result<(), Status> {
         let notice = events::Notice::warning("MigrationRollingBack", format!("the change is called back: {reason}"));
         self.enter(migration, api::MigrationPhase::RollingBack, notice, |_| {}).await.map(|_| ())
     }
 
-    /// The `Copy` this migration has asked for `volume`, when it has.
+    /// Returns the `Copy` operation that this migration created for `volume`, if it exists.
     fn copy_of<'a>(
         operations: &'a [api::LocalCSIAgentOperation],
         client: &api::ClientRef,
@@ -422,13 +444,14 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         operations.iter().find(|op| op.metadata.name.as_deref() == Some(name.as_str()) && op.description().is_some())
     }
 
-    /// The pods of the namespace of `migration` that are alive and mount one of `claims`.
+    /// Returns the pods in the namespace of `migration` that have not finished and use one of
+    /// `claims`.
     async fn users_of(&self, migration: &api::LocalVolumeMigration, claims: &[String]) -> Result<Vec<Pod>, Status> {
         self.users(migration.metadata.namespace.as_deref().unwrap_or_default(), claims).await
     }
 
-    /// Copies the volumes whose data has to be elsewhere while their pods run, then checks that
-    /// the pods can be stopped and starts the cutover.
+    /// Copies the volumes that need a copy while their pods are running. When all copies are done,
+    /// it checks that the pods can be evicted and starts the cutover.
     async fn precopy_class(&self, migration: &api::LocalVolumeMigration, class: &str, now: u64) -> Result<(), Status> {
         let current = match self.current(migration).await? {
             Ok(current) => current,
@@ -437,7 +460,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         let client = client_ref(migration);
         let retain = cutover_timeout(migration).unwrap_or_default() + RETAIN_MARGIN.as_secs();
         let operations = self.store.operations().await?;
-        // What each volume that is copied is to be: of its `Copy`, or made now for a new one.
+        // `copies`: every volume that needs a copy, with its `Copy` operation when the operation
+        // exists. `missing`: the volumes that have no `Copy` operation yet, with the new spec built
+        // now.
         let mut copies: Vec<(&api::MigratedVolume, &api::LocalPathVolume, Option<&api::LocalCSIAgentOperation>)> =
             Vec::new();
         let mut missing: Vec<(&api::LocalPathVolume, api::LocalPathVolumeSpec)> = Vec::new();
@@ -470,7 +495,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             missing.push((volume, spec));
         }
         if !missing.is_empty() {
-            // The room is looked at and taken under the lock of every placement.
+            // Hold the placement lock while the free space is checked and the operations are
+            // created, so that no other placement takes the same space in between.
             let _placing = self.placing.lock().await;
             let mut pools: BTreeMap<(&str, &str), u64> = BTreeMap::new();
             for (volume, spec) in &missing {
@@ -491,14 +517,16 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             }
             return Ok(());
         }
-        // A copy that does not fit is not made by trying again: the pods have not been touched.
+        // A copy that does not fit will not fit on a retry either, so cancel the change. The pods
+        // are still running: nothing was stopped.
         for (entry, volume, copy) in &copies {
             if let Some(copy) = copy.filter(|copy| copy.lacks_room()) {
                 return self.give_up_class(migration, no_room(class, entry, volume, copy)).await;
             }
         }
-        // A Floating volume follows its pods while the copy is warm: the copy was of a volume of
-        // another node then, and its agent makes it no more.
+        // A `Floating` volume can follow its pod to another node during the warm copy. Then the
+        // copy was made on the old node, and the agent there does not continue it. Cancel the
+        // change.
         for (entry, volume, _) in &copies {
             if volume.data_node() != entry.source_node {
                 let why =
@@ -516,14 +544,16 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return self.note(migration, note).await;
         }
 
-        // Before the volumes are fenced: whatever stops the cutover now leaves the pods running.
+        // Run these checks before the fence: if something blocks the cutover now, the pods keep
+        // running.
         for (entry, volume, _) in &copies {
             if let Some(node) = volume.destination() {
                 let note =
                     format!("the volume of claim {} is on its way to node {node}, after a pod: waiting", entry.claim);
                 return self.note(migration, note).await;
             }
-            // The pods come back to the node of the volume.
+            // After the eviction the pods start again on the node of the volume, so this node must
+            // be schedulable.
             if !self.store.schedulable(volume.data_node()).await? {
                 let note = format!("node {} is closed for scheduling: waiting until it opens", volume.data_node());
                 return self.note(migration, note).await;
@@ -549,8 +579,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         .map(|_| ())
     }
 
-    /// Fences the volumes that are copied, evicts their pods, runs the last pass and hands the
-    /// volumes over, all of them at once.
+    /// Fences the volumes that are copied, evicts their pods, runs the last pass, and then hands
+    /// over all volumes at once.
     async fn cut_over_class(&self, migration: &api::LocalVolumeMigration, class: &str, now: u64) -> Result<(), Status> {
         let current = match self.current(migration).await? {
             Ok(current) => current,
@@ -575,8 +605,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             })
             .collect();
 
-        // The fence: how the data is kept goes on record first, then the volume is described
-        // anew. From then on its node gives it to no pod.
+        // The fence, in two writes. First save the current description of the volume in
+        // `status.from`. Then write the new description to `spec`. After that the node does not
+        // give the volume to any pod.
         let mut fenced = true;
         for (entry, volume, becomes) in &copies {
             if let Some(why) = self.silent(volume.data_node()).await? {
@@ -599,7 +630,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                 let Some(written) = self.store.volume(&name).await? else { continue };
                 read = written;
             }
-            // Written only over the record the first write left: of this size, on this node.
+            // Write the new spec only if `status.from` still equals the current spec: nothing
+            // changed the volume after the first write. Keep the node, the size and the claim that
+            // the volume has now.
             if read.status.as_ref().and_then(|status| status.from.as_ref()) != Some(&read.spec.described()) {
                 continue;
             }
@@ -617,8 +650,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return Ok(());
         }
 
-        // The pods that may have the volumes mounted: the ones created before the cutover. The
-        // ones created since cannot mount them.
+        // Only the pods created before the cutover started can have the volumes mounted. Pods
+        // created later cannot mount them, so they are not evicted.
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         let claims: Vec<String> = copies.iter().map(|(entry, _, _)| entry.claim.clone()).collect();
         let before: Vec<Pod> = self
@@ -645,15 +678,17 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return self.note(migration, format!("waiting for pods {} to stop", listed(&names))).await;
         }
 
-        // The last pass of each volume, as soon as nothing has it mounted.
+        // No pod has the volumes mounted now. Create the last pass (`Sync`) for every volume and
+        // wait until all of them are copied.
         let mut copied = 0;
         for (entry, volume, _) in &copies {
             let sync = operations.iter().find(|op| op.syncs(volume) && op.spec.client_ref.uid == client.uid);
             match sync {
                 None => self.store.create_operation(&last_pass(&client, volume, volume.data_node())).await?,
                 Some(sync) if sync.state() == Some(api::TransferState::Copied) => copied += 1,
-                // What was written since the warm copy does not fit: the pods are stopped, and
-                // waiting for the timeout would only keep them so.
+                // The data written after the warm copy does not fit into the copy. Cancel now: the
+                // pods are stopped, and waiting for `cutoverTimeout` would only make the downtime
+                // longer.
                 Some(sync) if sync.lacks_room() => {
                     return self.give_up_class(migration, no_room(class, entry, volume, sync)).await;
                 }
@@ -665,7 +700,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return self.note(migration, note).await;
         }
 
-        // The point of no return: the decision is written first, the handover follows it.
+        // The point of no return. Write the `Finishing` phase first, then hand over the volumes. If
+        // the controller stops in between, `finish_class` completes the hand over.
         let note = format!("the volumes of claims {} are handed over to their copies", listed(&claims));
         let downtime = now.saturating_sub(started);
         let notice = events::Notice::normal("VolumesHandedOver", note);
@@ -680,8 +716,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(())
     }
 
-    /// Hands over what is not yet, gives every volume that needs no copy its new description,
-    /// and ends the migration once the agents keep the volumes by it.
+    /// Hands over the volumes that are not handed over yet, and writes the new description to every
+    /// volume that needs no copy. Marks the migration `Succeeded` when the agents have reported
+    /// every volume `Ready` with its new description.
     async fn finish_class(&self, migration: &api::LocalVolumeMigration, class: &str, now: u64) -> Result<(), Status> {
         let status = migration.status.clone().unwrap_or_default();
         let client = client_ref(migration);
@@ -690,10 +727,12 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         for entry in &status.volumes {
             let volume = self.store.volume(&entry.volume).await?;
             let volume = volume.filter(|v| v.metadata.uid.as_deref().unwrap_or_default() == entry.volume_uid);
-            // A volume deleted meanwhile has nothing to become.
+            // Skip a volume that was deleted in the meantime: there is nothing to change.
             let Some(volume) = volume.filter(|v| v.metadata.deletion_timestamp.is_none()) else { continue };
             if volume.changing().is_some() {
-                // Fenced and not handed over yet: by its last pass, one more when it has changed.
+                // The volume is fenced but not handed over yet. Hand it over when its last pass is
+                // copied. If no `Sync` matches the volume, the volume changed after the last pass:
+                // create one more pass.
                 waiting.push(&entry.claim);
                 let sync = operations.iter().find(|op| op.syncs(&volume) && op.spec.client_ref.uid == client.uid);
                 match sync {
@@ -712,7 +751,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                 continue;
             }
             waiting.push(&entry.claim);
-            // The checks are made of the record that is written: of this one, read just now.
+            // Run the checks again on the volume that was just read: the write below goes over
+            // exactly this version of the `LocalPathVolume`.
             let kept = |why: String| format!("the volume of claim {} is not changed yet: {why}", entry.claim);
             if let Some(why) = Self::unfit(&volume) {
                 return self.note(migration, kept(format!("it {why}"))).await;
@@ -745,7 +785,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             .map(|_| ())
     }
 
-    /// Calls the change of every volume back; then the migration has failed.
+    /// Cancels the change of every volume. When nothing is left to undo, marks the migration
+    /// `Failed`.
     async fn roll_back_class(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let client = client_ref(migration);
         let status = migration.status.clone().unwrap_or_default();
@@ -772,9 +813,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
 }
 
 impl<S: store::Store> ControllerService<S> {
-    /// Takes one step to call back what `client` began with a volume that stays on its node: a
-    /// `Cancel` of its chain, which removes the copy; the spec set to what the data is kept as;
-    /// that taken off the record. Returns whether nothing is left to do.
+    /// Takes one step to undo what `client` started on a volume that stays on its node. The steps
+    /// are: create a `Cancel` for the chain of operations, which makes the agent remove the copy;
+    /// write the description from `status.from` back to `spec`; clear `status.from`. Returns `true`
+    /// when nothing is left to do.
     pub(super) async fn call_back_in_place(
         &self,
         volume: &api::LocalPathVolume,
@@ -782,7 +824,8 @@ impl<S: store::Store> ControllerService<S> {
         operations: &[api::LocalCSIAgentOperation],
     ) -> Result<bool, Status> {
         let name = volume.metadata.name.as_deref().unwrap_or_default();
-        // The copy is called off where it was asked for: the volume may have left that node since.
+        // Send the `Cancel` to the node of the `Copy` operation, not to the current node of the
+        // volume: the volume may have moved to another node since.
         let copy = operations
             .iter()
             .find(|op| op.spec.volume == name && op.spec.client_ref.uid == client.uid && op.description().is_some());
@@ -809,8 +852,8 @@ impl<S: store::Store> ControllerService<S> {
         Ok(done)
     }
 
-    /// Takes a volume that has `status.from` one step back to what that says: the spec first,
-    /// then `status.from` off the record.
+    /// Takes one step to restore a volume that has `status.from`. The first call writes the
+    /// description from `status.from` back to `spec`. The next call clears `status.from`.
     pub(super) async fn set_back(&self, volume: &api::LocalPathVolume) -> Result<(), Status> {
         let name = volume.metadata.name.as_deref().unwrap_or_default();
         match volume.changing() {
@@ -863,7 +906,8 @@ mod tests {
         .unwrap()
     }
 
-    /// The agent of the node of the volume says that it keeps the volume as the record says now.
+    /// Makes the agent of the node report the volume `Ready` for the current generation of its
+    /// `LocalPathVolume`.
     fn kept(store: &memory::MemoryStore, name: &str) {
         store.change(name, |volume| {
             let ready = Condition {
@@ -880,8 +924,9 @@ mod tests {
         });
     }
 
-    /// A ready volume `pv-<claim>` on node a with `spec` over the defaults of a volume of
-    /// StorageClass `local`, bound to claim `claim` of namespace default.
+    /// Adds a ready volume `pv-<claim>` on node a, bound to claim `claim` in namespace default. Its
+    /// spec is the default spec of a volume of StorageClass `local`, with the fields of `spec`
+    /// merged over it.
     async fn add_volume(store: &memory::MemoryStore, claim: &str, spec: serde_json::Value) {
         let name = format!("pv-{claim}");
         let mut all = serde_json::json!({
@@ -896,9 +941,9 @@ mod tests {
         store.bound.lock().unwrap().insert(("default".into(), claim.into()), name);
     }
 
-    /// Node a with an agent of this version, directory pools `default` and `fast` and thin pool
-    /// `thin`; the StorageClasses of the tests; a ready volume `pv-data` of StorageClass `local`
-    /// that pod app-0 uses.
+    /// Builds the test cluster: node a with an agent of this version, directory pools `default` and
+    /// `fast`, thin pool `thin`; the StorageClasses of the tests; a ready volume `pv-data` with
+    /// StorageClass `local`, used by pod app-0.
     async fn cluster() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
         let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
@@ -919,7 +964,8 @@ mod tests {
         (Arc::new(ControllerService::new(store.clone())), store)
     }
 
-    /// Whether the agent of node a says that it keeps a volume whose StorageClass has changed.
+    /// Sets whether the agent of node a reports that it can keep a volume whose StorageClass has
+    /// changed (`CAPABILITY_CLASSES`).
     fn capable(store: &memory::MemoryStore, capable: bool) {
         let mut nodes = store.nodes.lock().unwrap();
         let status = nodes.get_mut("a").and_then(|node| node.status.as_mut()).unwrap();
@@ -947,7 +993,8 @@ mod tests {
         store.migration("default", "change").and_then(|m| m.status).unwrap_or_default()
     }
 
-    /// The migration of claim `data` to `class`, taken one step: what it says when it is refused.
+    /// Adds a migration of claim `data` to `class`, runs one step, checks that the migration is
+    /// refused, and returns its message.
     async fn refusal(
         service: &ControllerService<memory::MemoryStore>,
         store: &memory::MemoryStore,
@@ -983,14 +1030,14 @@ mod tests {
         .unwrap();
         let volume = api::LocalPathVolume::new("pv-1", recorded);
 
-        // Every parameter of a StorageClass of directories.
+        // A StorageClass of a directory pool with every parameter set.
         let parameters = [
             ("pool", "p"),
             ("mobility", "Floating"),
             ("dirMode", "0750"),
             ("inodesPerGiB", "1000"),
             ("deleteGracePeriod", "24h"),
-            // What the provisioner reads, and a pool of directories has no use for.
+            // The external provisioner reads this parameter. A directory pool ignores it.
             (PARAM_FSTYPE, "xfs"),
         ];
         let directory = pool(api::PoolBackend::Directory);
@@ -1003,7 +1050,7 @@ mod tests {
         .unwrap();
         assert_eq!(spec, expected);
 
-        // A StorageClass of a pool that makes a filesystem for every volume.
+        // A StorageClass of a thin pool: such a pool makes a filesystem for every volume.
         let thin = pool(api::PoolBackend::ThinLvm);
         let parameters = [("pool", "p"), (PARAM_FSTYPE, "xfs")];
         let spec = description("other", &class(&parameters, &["noatime", "nodev"]), &volume, Some(&thin)).unwrap();
@@ -1014,17 +1061,18 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(spec, expected);
-        // The filesystem of the driver when the StorageClass names none.
+        // When the StorageClass names no filesystem, the volume gets the default filesystem of the
+        // driver.
         let spec = description("other", &class(&[("pool", "p")], &[]), &volume, Some(&thin)).unwrap();
         assert_eq!(spec.fs_type.as_deref(), Some("ext4"));
 
-        // A block volume stays one, and has no filesystem of the driver.
+        // A block volume stays a block volume and gets no filesystem from the driver.
         let mut device = volume.clone();
         device.spec.volume_mode = api::VolumeMode::Block;
         let spec = description("other", &class(&parameters, &["noatime"]), &device, Some(&thin)).unwrap();
         assert_eq!((spec.volume_mode, spec.fs_type, spec.mount_options.len()), (api::VolumeMode::Block, None, 0));
 
-        // What CreateVolume refuses is refused here, in its words.
+        // What `CreateVolume` refuses is refused here too, with the same message.
         let refused = |class: store::StorageClass, volume: &api::LocalPathVolume, pool: &api::PoolStatus| {
             let refusal = description("other", &class, volume, Some(pool)).unwrap_err();
             assert_eq!(refusal.code(), Code::InvalidArgument);
@@ -1061,7 +1109,8 @@ mod tests {
         assert_eq!(written.spec, expected);
         assert_eq!(written.metadata.generation, before.metadata.generation.map(|generation| generation + 1));
         assert_eq!(written.status, before.status, "the status is not written");
-        // The agent has not said yet that it keeps the volume by the new record.
+        // The agent has not reported the volume `Ready` with the new spec yet, so the migration
+        // waits.
         service.migrate_once(NOW).await;
         assert_eq!(status(&store).phase, Some(api::MigrationPhase::Finishing));
         assert_eq!(store.get("pv-data").unwrap().metadata.generation, written.metadata.generation, "written once");
@@ -1099,7 +1148,7 @@ mod tests {
         let (_, store) = cluster().await;
         let read = store.get("pv-data").unwrap();
         let wanted = api::LocalPathVolumeSpec { mobility: api::Mobility::Floating, ..read.spec.clone() };
-        // The volume grows meanwhile.
+        // Another writer makes the volume larger in the meantime.
         store.change("pv-data", |volume| volume.spec.size_bytes = 20 * GIB);
         assert!(!store.set_description(&read, &wanted).await.unwrap());
         let kept = store.get("pv-data").unwrap().spec;
@@ -1144,7 +1193,7 @@ mod tests {
         let message = waiting.message.unwrap_or_default();
         assert!(message.contains("claim data") && message.contains("on its way to node b"), "{message}");
         assert_eq!(store.get("pv-data").unwrap().spec.storage_class.as_deref(), Some("local"));
-        // Back where it was, it is changed.
+        // When `spec.node` is node a again, the migration changes the volume.
         store.change("pv-data", |volume| volume.spec.node = "a".into());
         kept(&store, "pv-data");
         service.migrate_once(NOW).await;
@@ -1165,11 +1214,12 @@ mod tests {
             other
         };
 
-        // Admitted and not written yet: the volume is of the first migration already. The names
-        // put the others before it in a pass.
+        // The first migration has admitted the volume but has not written the new spec yet. The
+        // volume already belongs to this migration. The names of the other migrations sort before
+        // `change`, so the controller processes them first in every pass.
         let (service, store) = cluster().await;
         store.add_pool("b", "default", 100 * GIB);
-        // A pod a migration to a node would move: one with a controller.
+        // A pod that a migration to another node can move: it has a controller.
         let mut owned = pod("app-0", &["data"]);
         owned.metadata.owner_references = Some(vec![
             serde_json::from_value(serde_json::json!({
@@ -1195,13 +1245,14 @@ mod tests {
         }
         assert!(store.operations.lock().unwrap().is_empty(), "nothing is copied for a migration that is refused");
         assert!(store.evicted.lock().unwrap().is_empty());
-        // The first one ends, and the volume was written once.
+        // The first migration succeeds, and it wrote the volume once.
         assert_eq!(status(&store).phase, Some(api::MigrationPhase::Succeeded));
         let volume = store.get("pv-data").unwrap();
         assert_eq!(volume.spec.storage_class.as_deref(), Some("local-floating"));
         assert_eq!(volume.metadata.generation, Some(2));
 
-        // A migration to a node has the volume: one that names a StorageClass does not take it.
+        // A migration to another node holds the volume: a migration that sets a StorageClass does
+        // not take it.
         let (service, store) = cluster().await;
         store.add_pool("b", "default", 100 * GIB);
         let mut moving = other("a-node", "b", None);
@@ -1224,18 +1275,18 @@ mod tests {
 
     #[tokio::test]
     async fn migration_is_refused_with_its_reason() {
-        // A StorageClass whose name cannot be the value of a label.
+        // A StorageClass whose name cannot be a label value.
         let (service, store) = cluster().await;
         store.classes.lock().unwrap().insert("not a label".into(), class(&[("pool", "default")], &[]));
         let message = refusal(&service, &store, "not a label").await;
         assert!(message.contains("cannot be the value of a label"), "{message}");
 
-        // A StorageClass there is none of.
+        // A StorageClass that does not exist.
         let (service, store) = cluster().await;
         let message = refusal(&service, &store, "none").await;
         assert!(message.contains("StorageClass none does not exist"), "{message}");
 
-        // One of another provisioner.
+        // A StorageClass of another provisioner.
         let (service, store) = cluster().await;
         let foreign =
             store::StorageClass { provisioner: "ebs.csi.aws.com".into(), ..class(&[("pool", "default")], &[]) };
@@ -1243,13 +1294,13 @@ mod tests {
         let message = refusal(&service, &store, "gp3").await;
         assert!(message.contains("provisioner ebs.csi.aws.com"), "{message}");
 
-        // One CreateVolume would refuse for a volume like this.
+        // A StorageClass that `CreateVolume` would refuse for such a volume.
         let (service, store) = cluster().await;
         store.classes.lock().unwrap().insert("odd".into(), class(&[("pool", "default"), ("dirMode", "rwx")], &[]));
         let message = refusal(&service, &store, "odd").await;
         assert!(message.contains("claim data") && message.contains("dirMode"), "{message}");
 
-        // A pool the node has not, and one that is not ready.
+        // A pool that the node does not have, and a pool that is not ready.
         let (service, store) = cluster().await;
         store.classes.lock().unwrap().insert("elsewhere".into(), class(&[("pool", "elsewhere")], &[]));
         let message = refusal(&service, &store, "elsewhere").await;
@@ -1261,14 +1312,15 @@ mod tests {
         let message = refusal(&service, &store, "broken").await;
         assert!(message.contains("pool broken") && message.contains("not ready on node a"), "{message}");
 
-        // More files than the StorageClass lets a volume of this size have.
+        // More files than the StorageClass allows for a volume of this size.
         let (service, store) = cluster().await;
         store.classes.lock().unwrap().insert("few".into(), class(&[("pool", "default"), ("inodesPerGiB", "100")], &[]));
         store.change("pv-data", |volume| volume.status.as_mut().unwrap().used_inodes = Some(1001));
         let message = refusal(&service, &store, "few").await;
         assert!(message.contains("1001 files") && message.contains("1000"), "{message}");
 
-        // An agent that does not say it keeps such a volume, and one that is silent.
+        // An agent that does not report that it can keep such a volume, and an agent that has not
+        // reported for too long.
         let (service, store) = cluster().await;
         capable(&store, false);
         let message = refusal(&service, &store, "local-floating").await;
@@ -1284,7 +1336,7 @@ mod tests {
         let message = refusal(&service, &store, "local-floating").await;
         assert!(message.contains("claim data is not ready"), "{message}");
 
-        // A node and a StorageClass in one migration.
+        // A migration that sets both a node and a StorageClass.
         let (service, store) = cluster().await;
         let mut both = migration(&["data"], "local-floating");
         both.spec.target_node = "b".into();
@@ -1294,7 +1346,7 @@ mod tests {
         assert_eq!(refused.phase, Some(api::MigrationPhase::Failed));
         assert!(refused.message.unwrap_or_default().contains("one of the two"));
 
-        // Neither.
+        // A migration that sets neither.
         let (service, store) = cluster().await;
         let mut neither = migration(&["data"], "local-floating");
         neither.spec.target_storage_class = None;
@@ -1305,7 +1357,7 @@ mod tests {
         assert!(refused.message.unwrap_or_default().contains("neither targetNode nor targetStorageClass"));
     }
 
-    /// Pod `name` of a StatefulSet, made at `created`, that uses `claims` on node a.
+    /// Builds pod `name` of a StatefulSet, created at `created`, that uses `claims` on node a.
     fn owned(name: &str, created: u64, claims: &[&str]) -> Pod {
         let mut pod = pod(name, claims);
         pod.metadata.creation_timestamp = Some(api::time(created));
@@ -1316,14 +1368,15 @@ mod tests {
         pod
     }
 
-    /// The cluster of the tests, pod app-0 being one of a StatefulSet.
+    /// Builds the test cluster where pod app-0 belongs to a StatefulSet, so a controller starts it
+    /// again after an eviction.
     async fn restartable() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
         let (service, store) = cluster().await;
         store.add_pod("default", owned("app-0", 1_000, &["data"]));
         (service, store)
     }
 
-    /// The agents do what they are asked at once.
+    /// Makes the agents complete every operation immediately.
     fn agents(store: &memory::MemoryStore) {
         for operation in store.operations.lock().unwrap().values_mut() {
             let state = match operation.spec.kind {
@@ -1338,7 +1391,9 @@ mod tests {
         store.operations.lock().unwrap().values().filter(|operation| operation.spec.kind == kind).cloned().collect()
     }
 
-    /// Passes of the loop at `now`, the agents doing their part between them, until `reached`.
+    /// Runs passes of the migration loop at `now` until `reached` returns `true`. After each pass
+    /// the agents complete their operations. Panics after 20 passes; `what` names the awaited state
+    /// in the panic message.
     async fn until(
         service: &ControllerService<memory::MemoryStore>,
         store: &memory::MemoryStore,
@@ -1360,8 +1415,9 @@ mod tests {
         move |store| status(store).phase == Some(phase)
     }
 
-    /// The migration of claim `data` to StorageClass `fast`, taken to where the volume is fenced:
-    /// the record describes the volume it is to be, the data is as it was.
+    /// Adds a migration of claim `data` to StorageClass `fast` and runs it until the volume is
+    /// fenced: `spec` describes the volume with the new StorageClass, and the data is still where
+    /// it was.
     async fn fenced() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
         let (service, store) = restartable().await;
         let mut change = migration(&["data"], "fast");
@@ -1438,8 +1494,9 @@ mod tests {
         store.add_migration(migration(&["data"], "fast"));
         let was = store.get("pv-data").unwrap().spec.described();
         until(&service, &store, NOW, "the pods are being stopped", phase_is(api::MigrationPhase::CuttingOver)).await;
-        // Whichever write is lost to a change made meanwhile, the record never describes the
-        // volume it is to be without saying what its data is.
+        // Another writer changes the volume before every second pass, so a write of the fence
+        // fails. Whichever write fails, `spec` must never have the new description unless
+        // `status.from` holds the old one.
         for pass in 0..12 {
             if pass % 2 == 0 {
                 let touch = |store: &memory::MemoryStore| {
@@ -1483,7 +1540,8 @@ mod tests {
 
     #[tokio::test]
     async fn change_deleted_before_the_hand_over_is_called_back() {
-        // While the copy is warm: the copy is given up, the record was never touched.
+        // The migration is deleted during the warm copy: the controller cancels the copy, and the
+        // `LocalPathVolume` was never changed.
         let (service, store) = restartable().await;
         store.add_migration(migration(&["data"], "fast"));
         let was = store.get("pv-data").unwrap();
@@ -1498,7 +1556,8 @@ mod tests {
         let operations: Vec<_> = store.operations.lock().unwrap().values().cloned().collect();
         assert!(store.get("pv-data").unwrap().migration(operations.iter()).is_none());
 
-        // Fenced: the description of before comes back.
+        // The migration is deleted when the volume is fenced: the controller restores the old
+        // description.
         let (service, store) = fenced().await;
         let was = store.get("pv-data").unwrap().changing().cloned().unwrap();
         store.migrations.lock().unwrap().clear();
@@ -1561,7 +1620,7 @@ mod tests {
 
     #[tokio::test]
     async fn copy_is_refused_where_it_cannot_be_made() {
-        // No room for the copy next to the data.
+        // The pool of the new StorageClass does not have enough space for the copy.
         let (service, store) = restartable().await;
         store.add_pool("a", "small", 5 * GIB);
         capable(&store, true);
@@ -1569,12 +1628,12 @@ mod tests {
         let message = refusal(&service, &store, "small").await;
         assert!(message.contains("pool small on node a") && message.contains("needed"), "{message}");
 
-        // A pod nothing would start again.
+        // A pod that no controller would start again.
         let (service, store) = cluster().await;
         let message = refusal(&service, &store, "fast").await;
         assert!(message.contains("pod app-0 has no controller"), "{message}");
 
-        // An agent that makes no copies.
+        // An agent that cannot make copies: it does not report `CAPABILITY_OPERATIONS`.
         let (service, store) = restartable().await;
         {
             let mut nodes = store.nodes.lock().unwrap();
@@ -1584,7 +1643,7 @@ mod tests {
         let message = refusal(&service, &store, "fast").await;
         assert!(message.contains("agent of node a"), "{message}");
 
-        // Two pools that are one directory.
+        // Two pools that are the same directory.
         let (service, store) = restartable().await;
         store.add_pool("a", "alias", 100 * GIB);
         capable(&store, true);
@@ -1636,7 +1695,7 @@ mod tests {
         store.add_migration(migration(&["data"], "fast"));
         until(&service, &store, NOW, "a copy is asked for", |store| !asked(store, api::OperationType::Copy).is_empty())
             .await;
-        // The volume is handed over to node b, after a pod, before its copy is made.
+        // The volume follows a pod and is handed over to node b before the copy is done.
         store.operations.lock().unwrap().values_mut().for_each(|operation| operation.status = None);
         store.change("pv-data", |volume| {
             volume.spec.node = "b".into();
@@ -1654,8 +1713,8 @@ mod tests {
         assert!(!copy.chain_open(&operations), "nothing holds the volume for the change any more");
     }
 
-    /// The cluster of the tests with a second thin pool `thin2` on node a and a ready volume
-    /// `pv-db` of StorageClass `thin`, on ext4, that pod app-0 of a StatefulSet uses.
+    /// Builds the test cluster with a second thin pool `thin2` on node a and a ready volume `pv-db`
+    /// with StorageClass `thin` and ext4, used by pod app-0 of a StatefulSet.
     async fn thin_cluster() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
         let (service, store) = cluster().await;
         store.add_thin_pool("a", "thin2", "vg/pool2", 100 * GIB);
@@ -1690,7 +1749,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_names_of_one_thin_pool_give_nothing_to_copy_between() {
-        // Two pools of the configuration that are one thin pool of the node.
+        // Two pools of the configuration that are the same thin pool on the node.
         let (service, store) = thin_cluster().await;
         store.add_thin_pool("a", "same", "vg/pool", 100 * GIB);
         capable(&store, true);
@@ -1708,7 +1767,8 @@ mod tests {
         let raw = serde_json::json!({"pool": "thin", "volumeMode": "Block", "storageClass": "thin"});
         add_volume(&store, "raw", raw).await;
         store.add_pod("default", owned("app-0", 1_000, &["raw"]));
-        // Whatever filesystem the StorageClass names: a device gets none of the driver.
+        // The filesystem that the StorageClass names does not matter: the driver makes no
+        // filesystem for a block volume.
         for target in ["thin2", "thin2-xfs"] {
             store.migrations.lock().unwrap().clear();
             store.operations.lock().unwrap().clear();
@@ -1723,7 +1783,8 @@ mod tests {
         }
     }
 
-    /// The agent of the operations of `kind` says that its copy does not hold the volume.
+    /// Makes the agent report, for every operation of `kind`, that the copy has no space for the
+    /// data of the volume.
     fn out_of_room(store: &memory::MemoryStore, kind: api::OperationType) {
         for operation in store.operations.lock().unwrap().values_mut().filter(|op| op.spec.kind == kind) {
             let status = operation.status.get_or_insert_with(Default::default);
@@ -1734,7 +1795,7 @@ mod tests {
 
     #[tokio::test]
     async fn volume_goes_between_a_pool_of_directories_and_a_thin_pool_as_a_tree() {
-        // Into a thin pool.
+        // From a directory pool into a thin pool.
         let (service, store) = restartable().await;
         store.add_migration(migration(&["data"], "thin"));
         until(&service, &store, NOW, "a copy is asked for", |store| !asked(store, api::OperationType::Copy).is_empty())
@@ -1747,7 +1808,7 @@ mod tests {
         let handed = store.get("pv-data").unwrap();
         assert_eq!((handed.data_pool(), handed.moves(), handed.changing()), ("thin", 1, None));
 
-        // Out of one.
+        // From a thin pool into a directory pool.
         let (service, store) = thin_cluster().await;
         store.add_migration(migration(&["db"], "fast"));
         until(&service, &store, NOW, "the volume is handed over", phase_is(api::MigrationPhase::Finishing)).await;
@@ -1780,7 +1841,7 @@ mod tests {
         let (service, store) = cluster().await;
         let named = class(&[("pool", "thin"), (PARAM_FSTYPE, "ext4")], &[]);
         store.classes.lock().unwrap().insert("thin-ext4".into(), named);
-        // Made by a StorageClass that names no filesystem: ext4.
+        // A StorageClass that names no filesystem made the volume, so the volume has ext4.
         add_volume(&store, "db", serde_json::json!({"pool": "thin", "storageClass": "thin"})).await;
         store.add_migration(migration(&["db"], "thin-ext4"));
         until(&service, &store, NOW, "the volume is described anew", |store| {
@@ -1833,7 +1894,7 @@ mod tests {
         out_of_room(&store, api::OperationType::Copy);
         service.migrate_once(NOW).await;
         assert_eq!(status(&store).phase, Some(api::MigrationPhase::RollingBack), "{:?}", status(&store));
-        // The agent goes on trying, and takes the copy away when it is told to.
+        // The agent keeps retrying the copy, and removes the copy when it gets the `Cancel`.
         for _ in 0..4 {
             out_of_room(&store, api::OperationType::Copy);
             service.migrate_once(NOW).await;
@@ -1861,7 +1922,8 @@ mod tests {
         let was = store.get("pv-data").unwrap();
         until(&service, &store, NOW, "a copy is asked for", |store| !asked(store, api::OperationType::Copy).is_empty())
             .await;
-        // The agent says so by a reason of its own: the bytes of the volume may well fit.
+        // The agent reports this with a separate reason (`REASON_NO_FILES`): the bytes of the
+        // volume may fit even when the files do not.
         let out_of_files = |store: &memory::MemoryStore| {
             for operation in store.operations.lock().unwrap().values_mut() {
                 if operation.spec.kind == api::OperationType::Copy {
@@ -1902,7 +1964,7 @@ mod tests {
         })
         .await;
         out_of_room(&store, api::OperationType::Sync);
-        // Long before the 30 seconds the pods were given.
+        // Long before the end of the 30 seconds that the pods have to stop (`cutoverTimeout`).
         service.migrate_once(NOW + 6).await;
         assert_eq!(status(&store).phase, Some(api::MigrationPhase::RollingBack), "{:?}", status(&store));
         assert!(status(&store).message.unwrap_or_default().contains("does not fit"), "{:?}", status(&store));

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Converts PersistentVolumes created by an earlier version of the driver to the node affinity
-# of this one: a node that carries the label of the volume. See hack/README.md.
+# Converts PersistentVolumes that an earlier version of the driver created: their node affinity
+# becomes the node label of the volume, as this version requires. See hack/README.md.
 #
-#   hack/convert-pv.sh --list            # the PersistentVolumes still to convert
+#   hack/convert-pv.sh --list            # print the PersistentVolumes that are not converted yet
 #   hack/convert-pv.sh pvc-1234 pvc-5678 # convert these
-#   hack/convert-pv.sh --all             # convert every one that is not in use
+#   hack/convert-pv.sh --all             # convert all that are not in use
 #
-# Env: DRIVER_NAME and API_GROUP (as the chart was installed with), SAVE_DIR (where the manifests
-# are kept, default ./converted-pv), TIMEOUT (seconds to wait for a claim to be bound, default 120).
+# Env: DRIVER_NAME, API_GROUP (the values the chart was installed with), SAVE_DIR (directory for
+# the saved manifests, default ./converted-pv), TIMEOUT (seconds to wait for a claim, default 120).
 set -Eeuo pipefail
 
 DRIVER_NAME="${DRIVER_NAME:-local-path.csi.domik.fi}"
@@ -24,7 +24,8 @@ done
 
 label_of() { echo "volume.$API_GROUP/$1"; }
 
-# The PersistentVolumes of the driver whose node affinity is not the label of the volume.
+# legacy: prints the PersistentVolumes of the driver whose node affinity is not the label of the
+# volume.
 legacy() {
   kubectl get pv -o json | jq -r --arg driver "$DRIVER_NAME" --arg prefix "volume.$API_GROUP/" '
     .items[]
@@ -34,10 +35,11 @@ legacy() {
     | .metadata.name'
 }
 
-# exists <pv>: whether the cluster has the PersistentVolume.
+# exists <pv>: succeeds when the cluster has the PersistentVolume.
 exists() { kubectl get pv "$1" -o name >/dev/null 2>&1; }
 
-# create <pv>: creates the PersistentVolume from its new manifest and waits for its claim.
+# create <pv>: creates the PersistentVolume from its new manifest and waits until its claim is
+# Bound.
 create() {
   local name="$1" new="$SAVE_DIR/$1.new.json" namespace claim
   kubectl create -f "$new" >/dev/null
@@ -52,12 +54,13 @@ create() {
   fi
 }
 
-# remove <pv>: deletes the PersistentVolume, which keeps its data, and waits until it is gone.
+# remove <pv>: deletes the PersistentVolume and waits until it is deleted. The data of the
+# volume stays.
 remove() {
   local name="$1"
   kubectl delete pv "$name" --wait=false >/dev/null
-  # The protection of a volume in use and the finalizers of the sidecars: none of them has
-  # anything left to do for an object that is created again at once.
+  # Remove the finalizers: the protection of a volume in use and the finalizers of the sidecars.
+  # They have nothing to do here, because the object is created again immediately.
   kubectl patch pv "$name" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
   kubectl wait --for=delete "pv/$name" --timeout=60s >/dev/null || die "$name: is not deleted after 60s"
 }
@@ -66,7 +69,8 @@ convert() {
   local name="$1" saved="$SAVE_DIR/$1.json" new="$SAVE_DIR/$1.new.json" pv label node attached
   label="$(label_of "$name")"
 
-  # A run that was interrupted: the manifest is kept, the object is gone or on its way out.
+  # An earlier run was interrupted: the new manifest is saved, and the object is already deleted
+  # or is being deleted. Finish that run.
   if [ -f "$new" ]; then
     if ! exists "$name"; then
       say "$name: found deleted by an earlier run: creating it from $new"
@@ -89,15 +93,15 @@ convert() {
     return
   fi
 
-  # The new controller keeps the label on the node with the data. Without it the pod of the
-  # converted volume could be scheduled nowhere.
+  # The new controller keeps the label on the node that has the data. Without the label, no node
+  # matches the converted PersistentVolume, and its pod cannot be scheduled.
   node="$(kubectl get "localpathvolumes.$API_GROUP" "$name" -o json | jq -r '.status.node // .spec.node')" \
     || die "$name: no LocalPathVolume of this name"
   [ "$(kubectl get node "$node" -o json | jq -r --arg label "$label" '.metadata.labels[$label] // empty')" = true ] \
     || die "$name: node $node does not carry label $label: upgrade the driver first"
 
-  # A volume in use is left alone: its claim is Lost for a moment, and the attachment names
-  # the object that is replaced.
+  # A volume in use is not converted: during the conversion its claim is Lost for a moment, and
+  # its VolumeAttachment names the PersistentVolume that is replaced.
   attached="$(kubectl get volumeattachments -o json \
     | jq -r --arg name "$name" '[.items[] | select(.spec.source.persistentVolumeName == $name) | .spec.nodeName] | join(", ")')"
   [ -z "$attached" ] || die "$name: attached to node $attached: stop the pods of its claim first"
@@ -123,7 +127,8 @@ convert() {
   jq -e '.metadata.name and .spec.csi.volumeHandle' "$new" >/dev/null || die "$name: $new is not a PersistentVolume"
   say "$name: manifest kept in $saved, the new one in $new"
 
-  # With `Delete` the provisioner would remove the data of a PersistentVolume that is deleted.
+  # Set the reclaim policy to Retain first. With `Delete` the provisioner would remove the data
+  # when the PersistentVolume is deleted.
   kubectl patch pv "$name" --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null
   [ "$(kubectl get pv "$name" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" = Retain ] \
     || die "$name: cannot be made to keep its data: nothing is deleted"
@@ -150,8 +155,8 @@ esac
 
 failed=0
 for name in "${names[@]}"; do
-  # One volume that cannot be converted now does not stop the others. Not `( ... ) || ...`:
-  # there a step that fails would not stop the conversion of its volume.
+  # A volume that cannot be converted now must not stop the others. `( ... ) || ...` is not used:
+  # inside it bash ignores `set -e`, so a failed step would not stop the conversion of its volume.
   set +e
   (set -e; convert "$name")
   status=$?

@@ -1,8 +1,9 @@
-//! The store of the controller against a mock API server: what it reads comes from the caches of
-//! its watches, and what it writes is in them when the write returns.
+//! Tests of the store of the controller (`store::KubeStore`) against a mock API server. The store
+//! reads from the caches of its watches. When a write returns, the caches already contain the
+//! written object.
 //!
-//! The caches are filled by the test, as the watches would fill them. The server answers the
-//! writes and the few reads that still go to it, and remembers every request.
+//! The test fills the caches in the way the watches would fill them. The mock server answers the
+//! writes and the few reads that still go to the API server, and it records every request.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,15 +29,15 @@ const DRIVER: &str = "local-path.csi.domik.fi";
 
 #[derive(Default)]
 struct Server {
-    /// `(method, path)` of every request.
+    /// The `(method, path)` of every request.
     log: Mutex<Vec<(Method, String)>>,
-    /// Every write with a condition is answered 409 while set.
+    /// While this is set, every conditional write (a PATCH of a volume) gets 409 Conflict.
     conflict: AtomicBool,
-    /// Nothing may be created while set: 403.
+    /// While this is set, every creation of a volume gets 403 Forbidden.
     forbidden: AtomicBool,
-    /// What a list of VolumeAttachments answers.
+    /// The VolumeAttachments that a list request returns.
     attachments: Mutex<Vec<Value>>,
-    /// What the last patch of a volume said.
+    /// The body of the last PATCH of a volume.
     patch: Mutex<Value>,
 }
 
@@ -68,14 +69,14 @@ fn attachment(volume: &str, node: &str) -> Value {
 impl Server {
     fn answer(&self, method: &Method, path: &str, body: &[u8]) -> (StatusCode, Value) {
         match (method, path) {
-            // A created volume gets version 7.
+            // The server gives a created volume the resourceVersion 7.
             (&Method::POST, VOLUMES) if self.forbidden.load(Ordering::SeqCst) => failure(403, "Forbidden"),
             (&Method::POST, VOLUMES) => {
                 let mut created: Value = serde_json::from_slice(body).unwrap();
                 created["metadata"]["resourceVersion"] = json!("7");
                 (StatusCode::CREATED, created)
             }
-            // A patched one is pv-1 of size 2 at version 9.
+            // The answer to every PATCH is the volume `pv-1` with size 2 and resourceVersion 9.
             (&Method::PATCH, path) if path.starts_with(VOLUMES) => {
                 *self.patch.lock().unwrap() = serde_json::from_slice(body).unwrap();
                 if self.conflict.load(Ordering::SeqCst) {
@@ -88,7 +89,8 @@ impl Server {
                 let list = json!({"apiVersion": "storage.k8s.io/v1", "kind": "VolumeAttachmentList", "metadata": {"resourceVersion": "3"}, "items": items});
                 (StatusCode::OK, list)
             }
-            // A PersistentVolume that names no claim: nothing more is asked about its pods.
+            // This PersistentVolume has no `claimRef`, so the store asks nothing more about its
+            // pods.
             (&Method::GET, "/api/v1/persistentvolumes/pv-1") => {
                 let volume =
                     json!({"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "pv-1"}, "spec": {}});
@@ -118,14 +120,15 @@ async fn serve(server: Arc<Server>) -> kube::Client {
     kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap()
 }
 
-/// A store on a server of its own, and what fills its caches.
+/// Creates a store with its own mock server. Returns the store, the feeds that fill its caches, and
+/// the server.
 async fn store() -> (store::KubeStore, store::Feeds, Arc<Server>) {
     let server = Arc::new(Server::default());
     let (caches, feeds) = store::caches();
     (store::KubeStore::new(serve(server.clone()).await, caches), feeds, server)
 }
 
-/// How long the watch of a test takes to show what was written.
+/// The delay after which the watch of a test delivers a written object to the cache.
 const WATCH_LAG: Duration = Duration::from_millis(300);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -145,8 +148,9 @@ async fn volumes_and_nodes_are_read_without_a_request() {
     assert_eq!(server.requests(), vec![], "a read is a look into the cache");
 }
 
-/// The room of a pool is counted from the volumes the store lists: a volume a call has just
-/// created must be among them for the next call, or both take the same room.
+/// The controller counts the free space of a pool from the volumes that the store lists. So a
+/// volume must be in the list as soon as `create_volume` returns. Otherwise the next call does not
+/// see the volume, and both calls take the same space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volume_is_listed_as_soon_as_its_creation_returns() {
     let (store, mut feeds, _) = store().await;
@@ -176,8 +180,9 @@ async fn write_is_read_back_as_soon_as_it_returns() {
     watch.await.unwrap();
 }
 
-/// A write the watch never shows went through all the same: the call fails, and what repeats
-/// it finds the volume written.
+/// The watch never delivers the written object. The write itself has succeeded, but the call fails
+/// after a timeout instead of waiting forever. The caller repeats the call and then finds that the
+/// volume is already written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_the_watch_does_not_show_fails_instead_of_waiting_for_ever() {
     let (store, mut feeds, _) = store().await;
@@ -188,8 +193,9 @@ async fn write_the_watch_does_not_show_fails_instead_of_waiting_for_ever() {
     assert!(refusal.to_string().contains("pv-1") && refusal.to_string().contains("watch"), "{refusal}");
 }
 
-/// A call that lost to another writer reads the volume again and decides anew: what it reads
-/// then must be the newer volume, not the one it has just lost with.
+/// The write loses to another writer (409 Conflict). The caller then reads the volume again and
+/// decides again. That read must return the newer volume, not the version that the write has just
+/// failed with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_that_lost_to_another_is_followed_by_a_read_of_the_newer_volume() {
     let (store, mut feeds, server) = store().await;
@@ -220,8 +226,10 @@ async fn attachment_in_the_cache_is_not_asked_for() {
     assert_eq!(listed_attachments(&server), 0);
 }
 
-/// The attacher calls for an attachment it has seen, and the watch of the controller may be
-/// behind it: that the cache has no attachment is no reason to cancel a move.
+/// The external attacher calls the driver for a VolumeAttachment that it has already seen, while
+/// the watch of the controller may not have delivered it yet. So when the cache has no such
+/// attachment, the store asks the API server before it answers that the attachment does not exist.
+/// A missing entry in the cache is not a reason to cancel a move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_the_cache_has_not_seen_yet_is_asked_for_before_it_is_taken_for_gone() {
     let (store, _feeds, server) = store().await;
@@ -239,14 +247,14 @@ fn node_reported_at(unix_seconds: u64) -> api::LocalPathNode {
     serde_json::from_value(node).unwrap()
 }
 
-/// Everything that asks how old a report is reads `status.reportedAt` of the node the store
-/// gives it. That is the time this process saw the report change, not the time the agent wrote
-/// by the clock of its node.
+/// All code that asks how old the report of a node is reads `status.reportedAt` of the node that
+/// the store returns. The store puts there the time when this process saw the report change, not
+/// the time that the agent wrote by the clock of its node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_is_read_with_the_time_its_report_was_seen_to_change() {
     let (store, mut feeds, _) = store().await;
     let age = |node: Option<api::LocalPathNode>| node.unwrap().status.unwrap().report_age(app::unix_now()).unwrap();
-    // The clock of the node is ten minutes behind.
+    // The clock of the node is ten minutes behind the clock of this process.
     let now = app::unix_now();
     let first = node_reported_at(now - 600);
     feeds.sightings.observe(&first, Instant::now(), now);
@@ -266,8 +274,9 @@ async fn node_is_read_with_the_time_its_report_was_seen_to_change() {
     assert!(listed <= 2, "{listed}");
 }
 
-/// What the agent of the former node said of a volume does not describe the copy on the new one:
-/// the handover takes it back, the condition with the phase.
+/// The report of the agent on the old node does not describe the copy on the new node. So
+/// `commit_move` clears the reported fields, `conditions` among them, and sets the phase to
+/// `Pending`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handover_takes_back_the_report_of_the_former_node() {
     let (store, mut feeds, server) = store().await;
@@ -283,8 +292,8 @@ async fn handover_takes_back_the_report_of_the_former_node() {
     }
 }
 
-/// The node that holds the data of a volume is put on record only while the volume is as it was
-/// read: a handover that has happened meanwhile must not be undone.
+/// `record_data_node` writes the node that holds the data of a volume only if the volume has not
+/// changed since it was read. A handover that happened in the meantime must not be undone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn data_node_is_recorded_only_for_the_volume_that_was_read() {
     let (store, mut feeds, server) = store().await;
@@ -308,8 +317,8 @@ async fn data_node_is_recorded_only_for_the_volume_that_was_read() {
     watch.await.unwrap();
 }
 
-/// What the API server refused with is what decides the answer to the CSI call: it must not be
-/// lost on the way.
+/// The status code that the API server refuses a request with decides the answer to the CSI call.
+/// So the error of the store must keep this code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusal_of_the_api_server_keeps_its_code() {
     let (store, _feeds, server) = store().await;
@@ -322,15 +331,15 @@ async fn refusal_of_the_api_server_keeps_its_code() {
     );
     assert!(store.volume("pv-1").await.unwrap().is_none());
 
-    // A server that cannot be reached is no refusal.
+    // When the server cannot be reached, the error is `Client` and not `Refused`.
     let nobody = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
     let unreachable = store::KubeStore::new(nobody, store::caches().0);
     let failure = unreachable.create_volume("pv-1", volume("pv-1", "1", 1).spec).await.unwrap_err();
     assert!(matches!(failure, store::StoreError::Client(_)), "{failure:?}");
 }
 
-/// Which volumes a pod mounts is told by the claims the PersistentVolumes are bound to now, as
-/// the watches show them: nothing is asked of the API server.
+/// The store finds the volumes of a pod through the claims that the PersistentVolumes are bound to
+/// now, as the watches show them. It sends no request to the API server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pod_is_told_its_volumes_by_the_claims_the_persistent_volumes_are_bound_to() {
     let (store, mut feeds, server) = store().await;
@@ -346,7 +355,8 @@ async fn pod_is_told_its_volumes_by_the_claims_the_persistent_volumes_are_bound_
         .unwrap()
     };
     feeds.persistent_volumes.apply_watcher_event(&Event::Apply(persistent_volume("pvc-1", "data", "Bound")));
-    // Its claim was deleted, and a claim of the same name is not bound to it.
+    // The claim of this PersistentVolume was deleted. A claim with the same name is not bound to
+    // it.
     feeds.persistent_volumes.apply_watcher_event(&Event::Apply(persistent_volume("pvc-2", "logs", "Released")));
     let pod = |name: &str, namespace: &str, claims: &[&str]| -> k8s_openapi::api::core::v1::Pod {
         let volumes: Vec<Value> =
@@ -360,7 +370,7 @@ async fn pod_is_told_its_volumes_by_the_claims_the_persistent_volumes_are_bound_
     };
     feeds.pods.apply_watcher_event(&Event::Apply(pod("db-0", "shop", &["data", "logs"])));
     feeds.pods.apply_watcher_event(&Event::Apply(pod("app-0", "shop", &["logs"])));
-    // A claim of the same name in another namespace is another claim.
+    // A claim with the same name in another namespace is a different claim.
     feeds.pods.apply_watcher_event(&Event::Apply(pod("db-0", "office", &["data"])));
 
     let pods = store::Placement::claimants(&store).await.unwrap();

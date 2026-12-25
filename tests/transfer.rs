@@ -1,6 +1,8 @@
-//! A volume travels between two agents: a real rsync on both ends, TLS in between.
+//! Tests of the copy of a volume between two agents: a real rsync runs on both nodes, and the data
+//! goes over TLS.
 //!
-//! Needs the `rsync` binary; `LOCAL_PATH_CSI_RSYNC` names it when it is not on the PATH.
+//! The tests need the `rsync` binary. Set `LOCAL_PATH_CSI_RSYNC` to its path when it is not on the
+//! PATH.
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -24,7 +26,8 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
-/// Gives `directory` out as volume `pv-1` to node `b`, when it presents `certificate`.
+/// A gate that serves `directory` as volume `pv-1` to node `b`, and only when the node presents
+/// `certificate`.
 struct OneVolume {
     directory: PathBuf,
     certificate: Vec<u8>,
@@ -51,12 +54,13 @@ struct Nodes {
     receiver: tls::Identity,
 }
 
-/// Starts the agent of the node with the data, giving out `directory`.
+/// Starts the agent of the node with the data. It serves `directory`.
 async fn nodes(directory: &Path) -> Nodes {
     nodes_compressing(directory, Some(1)).await
 }
 
-/// The same, with the level the node with the data compresses at; `None` is not at all.
+/// The same as `nodes`, with the zstd level that the node with the data compresses at. `None` turns
+/// compression off.
 async fn nodes_compressing(directory: &Path, zstd_level: Option<i32>) -> Nodes {
     let (holder, receiver) = (tls::Identity::generate().unwrap(), tls::Identity::generate().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -65,7 +69,7 @@ async fn nodes_compressing(directory: &Path, zstd_level: Option<i32>) -> Nodes {
         directory: directory.to_path_buf(),
         certificate: tls::certificate(receiver.certificate_pem()).unwrap().to_vec(),
     });
-    // Any certificate passes the handshake: these tests are about what the gate decides.
+    // The TLS handshake accepts any certificate, because these tests check what the gate decides.
     let tls = holder.server_config(Arc::new(|_| true)).unwrap();
     tokio::spawn(transfer::serve(listener, tls, gate, rsync(), zstd_level));
     let tls = receiver.client_config(holder.certificate_pem()).unwrap();
@@ -114,7 +118,7 @@ async fn volume_arrives_whole_and_a_second_fetch_brings_only_the_changes() {
     assert_eq!(file.mtime(), fs::metadata(from.join("file")).unwrap().mtime());
     assert_eq!(fs::metadata(&to).unwrap().permissions().mode() & 0o7777, 0o2770, "the volume directory itself");
 
-    // The volume lived on: a file changed, one appeared, one was removed.
+    // The volume changes after the first copy: one file is changed, one is added, one is removed.
     fs::write(from.join("file"), "changed payload").unwrap();
     fs::write(from.join("new"), "new").unwrap();
     fs::remove_file(from.join("dir/deep/big")).unwrap();
@@ -123,14 +127,16 @@ async fn volume_arrives_whole_and_a_second_fetch_brings_only_the_changes() {
     assert_eq!(fs::read_to_string(to.join("new")).unwrap(), "new");
     assert!(!to.join("dir/deep/big").exists(), "what is gone from the volume is gone from the copy");
 
-    // A copy that is already complete takes a single pass.
+    // A copy that is already complete needs only one pass.
     assert_eq!(transfer::pull(&request("pv-1", &to), &nodes.source).await.unwrap(), 1);
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// What the rsync of this machine asks of the far side when a volume is fetched.
+/// Returns the command that the local rsync sends to the remote side when it fetches a volume, one
+/// argument per element.
 fn asked_of_the_far_side(root: &Path, bwlimit_kib: u64, checksum: bool) -> Vec<String> {
-    // A remote shell that only writes down the command it is given, one argument on a line.
+    // A fake remote shell: it only writes the command that it gets to a file, one argument per
+    // line, and fails.
     let (shell, asked) = (root.join("shell"), root.join("asked"));
     fs::write(&shell, format!("#!/bin/sh\nshift\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n", asked.display())).unwrap();
     fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
@@ -157,10 +163,11 @@ fn receiver_asks_the_far_side_for_nothing_but_what_the_holder_lets_through() {
                 panic!("the holder would refuse what {} asks for: {asked:?}: {refusal}", rsync().display())
             });
         assert_eq!(command.last().unwrap(), "/pool/volumes/pv-1/data/");
-        // The list is not wider than what is asked for: every letter of it is a way in.
+        // `SENDER_FLAGS` allows no more flags than rsync really sends: every allowed flag widens
+        // what a remote node can ask of the sender.
         let clusters = asked.iter().filter(|option| option.starts_with('-') && !option.starts_with("--"));
         let flags: String = clusters.map(|cluster| cluster[1..].split('e').next().unwrap()).collect();
-        // Only a copy that compares contents asks for `c`.
+        // rsync sends the flag `c` only for a copy that compares contents.
         let allowed = transfer::SENDER_FLAGS.chars().filter(|flag| checksum || *flag != 'c');
         let (mut sent, mut allowed): (Vec<char>, Vec<char>) = (flags.chars().collect(), allowed.collect());
         sent.sort_unstable();
@@ -194,7 +201,7 @@ async fn node_with_another_certificate_gets_nothing() {
     fs::write(from.join("file"), "payload").unwrap();
 
     let nodes = nodes(&from).await;
-    // An agent that says it is node b, with a key of its own.
+    // An agent that claims to be node `b`, but has its own key and certificate.
     let stranger = tls::Identity::generate().unwrap();
     let source = transfer::Source {
         address: nodes.source.address.clone(),
@@ -214,7 +221,7 @@ async fn holder_that_is_not_the_one_expected_is_not_talked_to() {
     fs::create_dir(&to).unwrap();
 
     let nodes = nodes(&from).await;
-    // The receiver was told another certificate for the node with the data.
+    // The receiver expects another certificate from the node with the data.
     let other = tls::Identity::generate().unwrap();
     let source = transfer::Source {
         address: nodes.source.address.clone(),
@@ -225,7 +232,7 @@ async fn holder_that_is_not_the_one_expected_is_not_talked_to() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// 8 MiB of text that repeats.
+/// Returns 8 MiB of repeating text.
 fn text() -> Vec<u8> {
     b"the quick brown fox jumps over the lazy dog\n".repeat((8 << 20) / 44)
 }
@@ -270,7 +277,7 @@ async fn holder_told_not_to_compress_sends_the_data_as_it_is() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// Gives `directory` out to whoever asks, and counts how often it was asked.
+/// A gate that serves `directory` to any node and counts the requests.
 struct Counting {
     directory: PathBuf,
     asked: std::sync::atomic::AtomicU32,
@@ -298,7 +305,7 @@ async fn stranger_is_turned_away_in_the_handshake_before_anything_is_done_for_it
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let gate = Arc::new(Counting { directory: from.clone(), asked: Default::default() });
-    // The cluster knows one agent besides the holder.
+    // The cluster knows one agent besides the holder: the receiver.
     let known = tls::certificate(receiver.certificate_pem()).unwrap().to_vec();
     let tls = holder.server_config(Arc::new(move |certificate| certificate == known.as_slice())).unwrap();
     tokio::spawn(transfer::serve(listener, tls, gate.clone(), rsync(), Some(1)));
@@ -310,7 +317,8 @@ async fn stranger_is_turned_away_in_the_handshake_before_anything_is_done_for_it
     assert!(error.contains(&address), "the failure is one of the connection: {error}");
     assert_eq!(fs::read_dir(&to).unwrap().count(), 0, "nothing was copied");
 
-    // An agent the cluster knows gets as far as the gate, once for every pass.
+    // An agent that the cluster knows passes the handshake and reaches the gate, once for every
+    // pass.
     let source = transfer::Source { address, tls: receiver.client_config(holder.certificate_pem()).unwrap() };
     let passes = transfer::pull(&request("pv-1", &to), &source).await.unwrap();
     assert_eq!(fs::read_to_string(to.join("file")).unwrap(), "payload");
@@ -318,7 +326,8 @@ async fn stranger_is_turned_away_in_the_handshake_before_anything_is_done_for_it
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// The senders this process has started for `directory`: `rsync --server --sender` among its children.
+/// Returns the pids of the senders that this process has started for `directory`: its child
+/// processes whose command line contains `--sender` and the directory.
 fn senders_of(directory: &Path) -> Vec<u32> {
     let mine = std::process::id().to_string();
     let mut found = Vec::new();
@@ -345,7 +354,8 @@ async fn sender_does_not_outlive_the_node_it_was_sending_to() {
     let (from, to) = (root.join("from"), root.join("to"));
     fs::create_dir(&from).unwrap();
     fs::create_dir(&to).unwrap();
-    // Random, so that it does not shrink on its way, and slow enough to be caught in the middle.
+    // The data is random, so compression does not shrink it. With the bandwidth limit below, the
+    // copy is slow enough for the test to interrupt it in the middle.
     let mut blob = vec![0u8; 48 << 20];
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     for chunk in blob.chunks_mut(8) {
@@ -356,9 +366,9 @@ async fn sender_does_not_outlive_the_node_it_was_sending_to() {
     }
     fs::write(from.join("blob"), &blob).unwrap();
 
-    // The connection goes through a relay that can play a node whose agent was killed: its
-    // side of the connection is closed, and what is still sent to it is neither taken nor
-    // refused - the pod is gone, with its address.
+    // The connection goes through a relay. The relay can imitate a node whose agent was killed: it
+    // closes its side of the connection, and after that it neither accepts nor refuses what is
+    // still sent to it, as when the pod and its address no longer exist.
     let nodes = nodes(&from).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let through = listener.local_addr().unwrap().to_string();
@@ -393,8 +403,8 @@ async fn sender_does_not_outlive_the_node_it_was_sending_to() {
     assert_eq!(senders_of(&from).len(), 1, "the node with the data runs a sender for the copy");
 
     killed.notify_one();
-    // The file may be replaced or removed now, and what the sender has open would stay on the
-    // disk, charged to the volume, for as long as the sender lives.
+    // The sender has to exit. The file may be replaced or removed now, and as long as the sender
+    // has the old file open, that file stays on the disk and is charged to the volume.
     let mut left = senders_of(&from);
     for _ in 0..150 {
         if left.is_empty() {
@@ -409,9 +419,10 @@ async fn sender_does_not_outlive_the_node_it_was_sending_to() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// The processes of the copy into `directory` that still run: the rsync that fetches, the
-/// receiver it splits off - both name the directory - and what they have started, the remote
-/// shell. A process that has ended and waits to be collected is not one of them.
+/// Returns the pids of the processes that still run for the copy into `directory`: the rsync that
+/// fetches, the receiver process that it forks (the command lines of both contain the directory),
+/// and the processes that these two started, that is the remote shell. A process that has exited
+/// and waits to be collected (a zombie) is not counted.
 fn fetching_into(directory: &Path) -> Vec<u32> {
     let mut running = Vec::new();
     for entry in fs::read_dir("/proc").unwrap().flatten() {
@@ -433,7 +444,8 @@ fn fetching_into(directory: &Path) -> Vec<u32> {
     fetching.iter().copied().chain(started.map(|(pid, ..)| *pid)).collect()
 }
 
-/// Those of `processes` that still run: neither gone nor ended and waiting to be collected.
+/// Returns those of `processes` that still run. A process that does not exist any more, or that has
+/// exited and waits to be collected, does not count.
 fn still_running(processes: &[u32]) -> Vec<u32> {
     let runs = |pid: &&u32| {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -448,7 +460,8 @@ async fn copy_that_is_given_up_leaves_nothing_running() {
     let (from, to) = (root.join("from"), root.join("to"));
     fs::create_dir(&from).unwrap();
     fs::create_dir(&to).unwrap();
-    // Random, so that it does not shrink on its way, and slow enough to be caught in the middle.
+    // The data is random, so compression does not shrink it. With the bandwidth limit below, the
+    // copy is slow enough for the test to interrupt it in the middle.
     let mut blob = vec![0u8; 48 << 20];
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     for chunk in blob.chunks_mut(8) {
@@ -474,11 +487,13 @@ async fn copy_that_is_given_up_leaves_nothing_running() {
     let processes = fetching_into(&to);
     assert!(processes.len() >= 3, "rsync, its receiver and its remote shell carry the copy: {processes:?}");
 
-    // What the agent does when the volume is not sent to its node any more.
+    // The agent does the same when the volume is no longer being moved to its node: it drops the
+    // copy.
     copy.abort();
     let _ = copy.await;
-    // Left alone, the receiver goes on writing until the node with the data gives the copy up:
-    // five seconds, in which the directory of the copy cannot be removed for good.
+    // If nobody stopped the receiver, it would keep writing until the node with the data gives the
+    // copy up, five seconds later. During that time the directory of the copy could not be removed
+    // for good.
     let given_up = std::time::Instant::now();
     let mut left = still_running(&processes);
     while !left.is_empty() && given_up.elapsed() < std::time::Duration::from_secs(3) {
@@ -503,8 +518,8 @@ async fn warm_passes_copy_the_volume_and_ask_nothing_of_the_last_one() {
     assert_eq!(fs::read_to_string(to.join("file")).unwrap(), "payload");
     assert_eq!(fs::read_to_string(to.join("dir/other")).unwrap(), "other");
 
-    // What changed after the warm passes is what the final copy brings, in one pass and the
-    // one that finds nothing.
+    // The final copy brings what changed after the warm passes. It takes two passes: one that
+    // copies and one that finds nothing left.
     fs::write(from.join("file"), "changed payload").unwrap();
     assert_eq!(transfer::pull(&request("pv-1", &to), &nodes.source).await.unwrap(), 2);
     assert_eq!(fs::read_to_string(to.join("file")).unwrap(), "changed payload");
@@ -521,8 +536,8 @@ async fn final_copy_that_checks_contents_finds_a_file_changed_behind_its_time() 
     let nodes = nodes(&from).await;
     transfer::pull(&request("pv-1", &to), &nodes.source).await.unwrap();
 
-    // What a write through a mapping looks like until the page is written back: the same size,
-    // the same time of change, other contents.
+    // A write through a memory mapping looks like this until the page is written back: the size and
+    // the modification time are the same, and the contents differ.
     let modified = fs::metadata(from.join("mapped")).unwrap().modified().unwrap();
     fs::write(from.join("mapped"), "bbbb").unwrap();
     fs::File::options().write(true).open(from.join("mapped")).unwrap().set_modified(modified).unwrap();
@@ -540,7 +555,7 @@ async fn final_copy_that_checks_contents_finds_a_file_changed_behind_its_time() 
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// Gives `directory` out, and writes down the operation each request named.
+/// A gate that serves `directory` and records the operation that each request named.
 struct ByOperation {
     directory: PathBuf,
     named: std::sync::Mutex<Vec<Option<String>>>,

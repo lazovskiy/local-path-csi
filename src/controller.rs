@@ -1,7 +1,7 @@
-//! CSI Controller service: decides where a volume lives and on which node it may be used.
+//! CSI Controller service: decides which node a volume is on, and on which node it can be used.
 //!
-//! The controller never touches a disk. It records what it wants in a LocalPathVolume and waits for
-//! the agent of the node to make it true.
+//! The controller never touches a disk. It writes what it wants into a `LocalPathVolume` and waits
+//! until the agent of the node has done it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +28,8 @@ pub use self::capacity::{Closed, allocated_in_pool, copied_to, fits, free_in_poo
 pub use self::migration::DEFAULT_CUTOVER_TIMEOUT;
 pub(crate) use self::migration::holder;
 pub use self::placement::{Cause, Change, Picture, Wanted, changes, follows_label, node_affinity, wanted};
-// The in-memory store plays the agents, and asks for copies as the controller does.
+// The in-memory store of the tests acts as the agents, and creates copy operations the same way the
+// controller does.
 #[cfg(test)]
 pub(crate) use self::relocation::sync_operation;
 pub use self::request::CONTEXT_POOL;
@@ -36,31 +37,34 @@ pub(crate) use self::request::is_block;
 
 pub struct ControllerService<S> {
     store: Arc<S>,
-    /// How long one call waits for an agent before it asks the sidecar to retry.
+    /// How long one call waits for an agent before it returns an error that makes the sidecar
+    /// retry.
     wait: Duration,
     poll: Duration,
-    /// A node whose agent has not reported for this long has no agent.
+    /// A node whose agent has not reported for this long is treated as a node without an agent.
     agent_timeout: Duration,
-    /// How often a call that waits for a volume to move looks whether the cluster still wants
-    /// the volume there, and how often it tells in an event how far the copy is.
+    /// `attachment_check`: how often a call that waits for a move checks that the cluster still
+    /// wants the volume on the node. `progress_note`: how often that call sends an event about the
+    /// progress of the copy.
     attachment_check: Duration,
     progress_note: Duration,
     events: Option<Arc<events::Events>>,
-    /// Held from the look at what a pool has left to the write that takes of it: two calls that
-    /// looked at the same time would both find the room and both take it. One lock for all
-    /// pools: what it guards is a read of the node, a list of the volumes and one write.
+    /// Held from the read of the free space of a pool until the write that takes some of it.
+    /// Without the lock, two calls that read at the same time would both see the space and both
+    /// take it. One lock serves all pools, because it only covers a read of the node, a list of the
+    /// volumes and one write.
     ///
-    /// It is a lock of this process. The sidecars elect their leaders one by one, so a volume
-    /// may be created by one replica while another resizes or moves one: those two still do
-    /// not see each other.
+    /// The lock works inside this process only. Each sidecar elects its leader separately, so one
+    /// replica may create a volume while another replica resizes or moves a volume. The lock does
+    /// not protect these two from each other.
     placing: tokio::sync::Mutex<()>,
-    /// Becomes `true` when the process is told to stop. A server that stops waits for the calls
-    /// it is answering, and a call that waits for a volume to arrive may take hours: the calls
-    /// that wait are answered then, and their sidecars repeat them to the next controller.
+    /// Becomes `true` when the process is told to stop. A gRPC server that stops waits for its open
+    /// calls, and a call that waits for a volume to arrive may take hours. So the waiting calls
+    /// return an error at that moment, and their sidecars repeat them to the next controller.
     stopping: tokio::sync::watch::Receiver<bool>,
 }
 
-/// Default of `agent_timeout`: four reports of an agent.
+/// Default of `agent_timeout`: the time of four reports of an agent.
 pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl<S: store::Store> ControllerService<S> {
@@ -83,11 +87,12 @@ impl<S: store::Store> ControllerService<S> {
         self
     }
 
-    /// Waits for `time`, unless the process is told to stop meanwhile.
+    /// Waits for `time`. Fails with `UNAVAILABLE` when the process is told to stop meanwhile.
     async fn pause(&self, time: Duration) -> Result<(), Status> {
         let mut stopping = self.stopping.clone();
         let told = async move {
-            // Nobody is left to tell: the process is not stopped through this.
+            // The sender is dropped, so no stop signal can arrive any more: only the timer ends the
+            // wait.
             if stopping.wait_for(|stopping| *stopping).await.is_err() {
                 std::future::pending::<()>().await;
             }
@@ -109,28 +114,28 @@ impl<S: store::Store> ControllerService<S> {
     }
 }
 
-/// The answer to a CSI call that failed at the store. The code is what its sidecar goes by:
-/// whether to repeat the call, and whether anything may have been done.
+/// Converts an error of the store into the answer to a CSI call. The sidecar acts on the gRPC code:
+/// it decides whether to repeat the call, and whether something may already have been done.
 impl From<store::StoreError> for Status {
     fn from(error: store::StoreError) -> Self {
         let text = format!("Kubernetes API: {error}");
         match error {
-            // Another writer was first, or the object is there already or gone: the call is
-            // to be repeated, and reads anew.
+            // Another writer was first, or the object already exists, or it is deleted. The sidecar
+            // repeats the call, and the call reads the state again.
             store::StoreError::Refused { code: StatusCode::NOT_FOUND | StatusCode::CONFLICT, .. } => {
                 Status::aborted(text)
             }
-            // No repeat helps until the rights of the service account are put right.
+            // A retry does not help until the permissions of the service account are fixed.
             store::StoreError::Refused { code: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, .. } => {
                 Status::permission_denied(text)
             }
-            // The API server does not take what the driver wrote, or the driver wrote by a
-            // volume that never came from the API server: a fault of the driver.
+            // The API server rejects what the driver wrote, or the driver tried to write with a
+            // volume object that did not come from the API server. Both are bugs of the driver.
             store::StoreError::Refused { code: StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, .. }
             | store::StoreError::Unversioned { .. }
             | store::StoreError::Unnamed => Status::internal(text),
-            // An API server that is busy or failing, a network that is, a watch that is behind:
-            // the next attempt may get through.
+            // The API server is busy or failing, the network is failing, or the watch is behind.
+            // The next attempt may succeed.
             store::StoreError::Refused { .. } | store::StoreError::Client(_) | store::StoreError::NotShown { .. } => {
                 Status::unavailable(text)
             }
@@ -147,7 +152,7 @@ fn capability(kind: rpc::Type) -> csi::ControllerServiceCapability {
 }
 
 impl<S: store::Inventory + store::Operations> ControllerService<S> {
-    /// The metrics page of the controller.
+    /// Returns the metrics page of the controller.
     pub async fn metrics(&self) -> String {
         match (self.store.volumes().await, self.store.nodes().await, self.store.operations().await) {
             (Ok(volumes), Ok(nodes), Ok(operations)) => {
@@ -242,7 +247,7 @@ impl<S: store::Store> controller_server::Controller for ControllerService<S> {
         let volume = self.expand(&name, requested).await?;
         Ok(Response::new(csi::ControllerExpandVolumeResponse {
             capacity_bytes: volume.spec.size_bytes as i64,
-            // The limit of a mounted volume changes in place.
+            // The limit of a mounted volume changes in place: the node has nothing to expand.
             node_expansion_required: false,
         }))
     }
@@ -257,9 +262,9 @@ impl<S: store::Store> controller_server::Controller for ControllerService<S> {
                 capability(rpc::Type::PublishUnpublishVolume),
                 capability(rpc::Type::GetCapacity),
                 capability(rpc::Type::ExpandVolume),
-                // Without it the sidecars send ReadWriteOnce and ReadWriteOncePod alike, as
-                // SINGLE_NODE_WRITER; with it, as SINGLE_NODE_MULTI_WRITER and
-                // SINGLE_NODE_SINGLE_WRITER, and `access_mode` can tell a claim for one pod.
+                // Without this capability the sidecars send ReadWriteOnce and ReadWriteOncePod as
+                // the same mode, SINGLE_NODE_WRITER. With it they send SINGLE_NODE_MULTI_WRITER and
+                // SINGLE_NODE_SINGLE_WRITER, and `access_mode` can recognize a claim for one pod.
                 capability(rpc::Type::SingleNodeMultiWriter),
             ],
         }))
@@ -329,8 +334,8 @@ mod tests {
 
     #[test]
     fn volume_that_was_brought_back_is_in_place_as_soon_as_it_has_a_persistent_volume() {
-        // The agent writes `Ready` when it sees that the mark of the restore is gone; a pod of
-        // the claim may ask for the volume before that. The directory is there, with its limits.
+        // The agent writes `Ready` when it sees that the restore label is removed. A pod of the
+        // claim may ask for the volume before that. The directory exists and has its limits.
         let mut volume = api::LocalPathVolume::new("pv-1", restored_spec());
         let applied = volume.spec.size_bytes;
         volume.status = Some(crate::api::LocalPathVolumeStatus {
@@ -339,7 +344,7 @@ mod tests {
             ..Default::default()
         });
         assert!(provision::ready(Some(&volume)).unwrap());
-        // As with any volume: not before the limits it has are the ones it is to have.
+        // As for any volume: it is not ready until the applied limits are the ones in the spec.
         volume.status.as_mut().unwrap().capacity_bytes = Some(applied - 1);
         assert!(!provision::ready(Some(&volume)).unwrap());
     }
@@ -424,7 +429,8 @@ mod tests {
         })
     }
 
-    /// Nodes a and b, each with a ready 100 GiB pool `default`, and agents that act at once.
+    /// Returns a service and its store: nodes a and b, each with a ready 100 GiB pool `default`,
+    /// and agents that act immediately.
     fn service() -> (ControllerService<memory::MemoryStore>, Arc<memory::MemoryStore>) {
         let store = Arc::new(memory::MemoryStore::with_agent());
         store.add_pool("a", "default", 100 * GIB);
@@ -444,7 +450,7 @@ mod tests {
         assert_eq!(service.create_volume(Request::new(request)).await.unwrap_err().code(), Code::InvalidArgument);
     }
 
-    /// A capability as the sidecars send it: with the way the volume is used.
+    /// Returns a capability as the sidecars send it: with an access type.
     fn typed(access_type: volume_capability::AccessType) -> csi::VolumeCapability {
         csi::VolumeCapability { access_type: Some(access_type), ..capability(access_mode::Mode::SingleNodeWriter) }
     }
@@ -471,21 +477,22 @@ mod tests {
             assert!(error.message().contains(word), "{}", error.message());
             assert!(store.get("pv-1").is_none(), "{word}: nothing is recorded");
         }
-        // What the sidecars send for a claim with volumeMode Filesystem of a class without mountOptions.
+        // This is what the sidecars send for a claim with volumeMode Filesystem and a StorageClass
+        // without mountOptions.
         let mut request = create("pv-1", "a", GIB, &[]).into_inner();
         request.volume_capabilities = vec![mounted(&[])];
         service.create_volume(Request::new(request)).await.unwrap();
     }
 
-    /// Node a with a ready 100 GiB pool `thin` that is thin pool `vg/pool` of LVM, next to the
-    /// pools of [`service`].
+    /// Like [`service`], and node a also has a ready 100 GiB pool `thin`, which is the LVM thin
+    /// pool `vg/pool`.
     fn service_with_a_thin_pool() -> (ControllerService<memory::MemoryStore>, Arc<memory::MemoryStore>) {
         let (service, store) = service();
         store.add_thin_pool("a", "thin", "vg/pool", 100 * GIB);
         (service, store)
     }
 
-    /// A capability of a volume that is mounted with a filesystem of `fs_type`.
+    /// Returns a capability for a volume that is mounted with filesystem `fs_type`.
     fn filesystem(fs_type: &str, mount_flags: &[&str]) -> csi::VolumeCapability {
         typed(volume_capability::AccessType::Mount(volume_capability::MountVolume {
             fs_type: fs_type.into(),
@@ -509,15 +516,16 @@ mod tests {
     #[tokio::test]
     async fn volume_of_a_thin_pool_is_recorded_with_its_filesystem_and_mount_options() {
         let (service, store) = service_with_a_thin_pool();
-        // Nothing asked: ext4, and no options but the ones the driver adds itself at the mount.
+        // Nothing is asked for: the filesystem is ext4, and the only mount options are the ones
+        // that the driver adds itself at mount time.
         service.create_volume(Request::new(create_thin("pv-1", mounted(&[]), &[]))).await.unwrap();
         let spec = store.get("pv-1").unwrap().spec;
         assert_eq!((spec.fs_type.as_deref(), spec.mount_options.len()), (Some("ext4"), 0));
         assert_eq!(spec.volume_mode, api::VolumeMode::Filesystem);
         assert!(spec.is_device());
 
-        // What the StorageClass asks for is kept with the volume: the PersistentVolume of a
-        // volume that is brought back is made of it.
+        // The volume keeps what the StorageClass asks for, because the PersistentVolume of a
+        // restored volume is built from it.
         let asked = filesystem("xfs", &["noatime", "inode64"]);
         service.create_volume(Request::new(create_thin("pv-2", asked, &[("dirMode", "0750")]))).await.unwrap();
         let spec = store.get("pv-2").unwrap().spec;
@@ -525,7 +533,7 @@ mod tests {
         assert_eq!(spec.mount_options, ["noatime", "inode64"]);
         assert_eq!(spec.dir_mode, "0750");
 
-        // A volume of the pool of directories next to it has none of that.
+        // A volume of the directory pool on the same node has none of that.
         service.create_volume(create("pv-3", "a", GIB, &[])).await.unwrap();
         let spec = store.get("pv-3").unwrap().spec;
         assert_eq!((spec.fs_type.as_deref(), spec.mount_options.len()), (None, 0));
@@ -553,7 +561,7 @@ mod tests {
 
     #[tokio::test]
     async fn volume_does_not_move_to_a_pool_of_another_kind() {
-        // Pool thin is a thin pool on node a, and a directory on node b.
+        // Pool `thin` is a thin pool on node a and a directory pool on node b.
         let (service, store) = service_with_a_thin_pool();
         store.add_pool("b", "thin", 100 * GIB);
         service
@@ -568,7 +576,7 @@ mod tests {
         assert_eq!((volume.spec.node.as_str(), volume.data_node()), ("a", "a"), "the volume is sent nowhere");
         assert!(store.operations.lock().unwrap().is_empty(), "and nothing is asked of an agent");
 
-        // The other way round: a directory does not become a logical volume.
+        // The reverse: a directory does not become a logical volume.
         let (other, store) = self::service();
         store.add_thin_pool("c", "default", "vg/pool", 100 * GIB);
         other.create_volume(create("pv-2", "a", GIB, &[("mobility", "Floating")])).await.unwrap();
@@ -585,15 +593,16 @@ mod tests {
         let long_option = format!("context={}", "x".repeat(1024));
         let long_name = format!("pvc-{}", "x".repeat(120));
         let refused: Vec<(csi::CreateVolumeRequest, &str)> = vec![
-            // Blocks that files free are given back to the thin pool: that is not switched off.
+            // Blocks that deleted files free are returned to the thin pool. This cannot be switched
+            // off.
             (create_thin("pv-1", mounted(&["nodiscard"]), &[]), "nodiscard"),
-            // Read-only is of the mount of one pod, not of the filesystem.
+            // Read-only is a property of the mount of one pod, not of the filesystem.
             (create_thin("pv-1", mounted(&["noatime", "ro"]), &[]), "ro"),
             (create_thin("pv-1", mounted(&[&long_option]), &[]), "too long"),
             (create_thin("pv-1", filesystem("btrfs", &[]), &[]), "btrfs"),
-            // A filesystem of its own has inodes of its own.
+            // A volume with its own filesystem has its own number of inodes.
             (create_thin("pv-1", mounted(&[]), &[("inodesPerGiB", "1000")]), "inodesPerGiB"),
-            // The name of the device of the entry in the trash would be longer than the kernel takes.
+            // The device name of the trash entry would be longer than the kernel accepts.
             (create_thin(&long_name, mounted(&[]), &[]), "volume group vg"),
         ];
         for (request, word) in refused {
@@ -608,7 +617,8 @@ mod tests {
     #[tokio::test]
     async fn block_volume_of_a_thin_pool_is_a_device_with_no_filesystem_of_the_driver() {
         let (service, store) = service_with_a_thin_pool();
-        // Smaller than a filesystem could be, and with a parameter that is of a directory.
+        // The volume is smaller than a filesystem could be, and has a parameter that only applies
+        // to a directory.
         let mut request = create_thin("pv-1", block(), &[("dirMode", "0750")]);
         request.capacity_range = Some(csi::CapacityRange { required_bytes: 4 << 20, limit_bytes: 0 });
         service.create_volume(Request::new(request)).await.unwrap();
@@ -617,7 +627,7 @@ mod tests {
         assert!(spec.is_device());
         assert_eq!((spec.fs_type, spec.mount_options.len()), (None, 0));
 
-        // A volume is one or the other, for all who ask.
+        // A volume is either a block device or a filesystem, for every capability of the request.
         let both = csi::CreateVolumeRequest {
             volume_capabilities: vec![block(), mounted(&[])],
             ..create_thin("pv-2", block(), &[])
@@ -637,7 +647,7 @@ mod tests {
         };
         let confirmed = validate("pv-1", block()).await.unwrap().into_inner();
         assert_eq!(confirmed.confirmed.map(|c| c.volume_capabilities), Some(vec![block()]));
-        // What was made as one is not given as the other.
+        // A volume that was created with one volume mode is not given with the other.
         for (volume, asked, word) in [("pv-1", mounted(&[]), "Block"), ("pv-3", block(), "Filesystem")] {
             let refused = validate(volume, asked).await.unwrap().into_inner();
             assert_eq!(refused.confirmed, None, "{volume}");
@@ -647,7 +657,7 @@ mod tests {
 
     #[tokio::test]
     async fn volume_too_small_for_its_filesystem_is_refused() {
-        // mkfs.xfs makes nothing on less than 300 MiB; ext4 has no such limit.
+        // mkfs.xfs cannot make a filesystem smaller than 300 MiB; ext4 has no such limit.
         let (service, store) = service_with_a_thin_pool();
         let sized = |name: &str, fs_type: &str, bytes: i64| {
             let mut request = create_thin(name, filesystem(fs_type, &[]), &[]);
@@ -664,7 +674,8 @@ mod tests {
 
     #[tokio::test]
     async fn volume_is_not_made_in_a_pool_of_a_kind_the_controller_does_not_know() {
-        // An agent newer than the controller reports a pool of a backend that came after.
+        // An agent that is newer than the controller reports a pool with a backend that the
+        // controller does not know.
         let (service, store) = service_with_a_thin_pool();
         store.nodes.lock().unwrap().get_mut("a").unwrap().status.as_mut().unwrap().pools[1].backend =
             api::PoolBackend::Unknown;
@@ -803,7 +814,8 @@ mod tests {
     async fn repeated_create_returns_the_same_volume_and_a_different_one_conflicts() {
         let (service, store) = service();
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
-        // The retry may come after the scheduler has moved on to another node: the volume stays where it is.
+        // The retry may come after the scheduler has chosen another node: the volume stays on its
+        // node.
         let again = service.create_volume(create("pv-1", "b", GIB, &[])).await.unwrap().into_inner().volume.unwrap();
         assert_eq!(again.accessible_topology, vec![topology(&crate::placement_label("pv-1"), "true")]);
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
@@ -820,7 +832,7 @@ mod tests {
         let service = ControllerService::new(store.clone());
         let error = service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap_err();
         assert_eq!(error.code(), Code::Aborted);
-        // The request stays recorded, with its node: the retry picks it up.
+        // The `LocalPathVolume` stays, with its node: the retry continues from it.
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().node.as_deref(), Some("a"));
     }
 
@@ -851,15 +863,16 @@ mod tests {
             assert_eq!(error.code(), Code::ResourceExhausted);
             assert!(error.message().contains("has not reported"), "{}", error.message());
             assert!(store.get("pv-2").is_none());
-            // The size in the spec is what the agent applies: it is not raised with nobody to apply it.
-            // UNAVAILABLE is what the resizer keeps retrying; FAILED_PRECONDITION would tell it
-            // that the volume has to be expanded offline.
+            // The agent applies the size in the spec, so the size is not raised when no agent can
+            // apply it. The resizer keeps retrying after UNAVAILABLE. FAILED_PRECONDITION would
+            // tell it that the volume must be expanded offline.
             let error = service.controller_expand_volume(expand("pv-1", 20 * GIB)).await.unwrap_err();
             assert_eq!(error.code(), Code::Unavailable);
             assert!(error.message().contains("has not reported"), "{}", error.message());
             assert_eq!(store.get("pv-1").unwrap().spec.size_bytes, 10 * GIB);
         }
-        // A report within the timeout is a live agent, and other nodes are not affected meanwhile.
+        // A report within the timeout means a live agent. A silent agent on node a does not affect
+        // other nodes.
         store.age_report("a", Some(121));
         assert_eq!(free(&service, "b").await, 100 * GIB);
         store.age_report("a", Some(100));
@@ -917,8 +930,8 @@ mod tests {
     async fn expansion_that_comes_after_a_larger_one_does_not_shrink_the_volume() {
         let (service, store) = service();
         service.create_volume(create("pv-1", "a", 10 * GIB, &[])).await.unwrap();
-        // A request for 12 GiB has read the size of the volume. Before it writes, a request for
-        // 20 GiB is done.
+        // A request for 12 GiB has read the size of the volume. Before it writes, a request for 20
+        // GiB completes.
         *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &memory::MemoryStore| {
             store.change("pv-1", |v| v.spec.size_bytes = 20 * GIB);
         }));
@@ -950,7 +963,7 @@ mod tests {
         let error = service.controller_publish_volume(publish("pv-1", "b")).await.unwrap_err();
         assert_eq!(error.code(), Code::FailedPrecondition);
 
-        // Unpublishing from a node the volume is not on changes nothing.
+        // Unpublishing from a node that the volume is not published to changes nothing.
         service.controller_unpublish_volume(unpublish("pv-1", "b")).await.unwrap();
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().attached_node.as_deref(), Some("a"));
         service.controller_unpublish_volume(unpublish("pv-1", "a")).await.unwrap();
@@ -962,8 +975,8 @@ mod tests {
         let (service, store) = service();
         service.create_volume(create("pv-1", "a", GIB, &[("mobility", "Floating")])).await.unwrap();
         service.controller_publish_volume(publish("pv-1", "a")).await.unwrap();
-        // A repeated call for node a has read the volume. Before it writes, the call it repeats
-        // is done and the volume is published to node b.
+        // A repeated call for node a has read the volume. Before it writes, the original call
+        // completes and the volume is published to node b.
         *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &memory::MemoryStore| {
             store.change("pv-1", |v| v.status.as_mut().unwrap().attached_node = Some("b".into()));
         }));
@@ -989,7 +1002,8 @@ mod tests {
     async fn volume_that_was_brought_back_is_given_to_no_pod_until_it_is_approved() {
         let (service, store) = service();
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
-        // An agent recreated it from a directory: whose data that is, only the agent has said.
+        // An agent recreated the volume from a directory. Only that agent claims that the data
+        // belongs to this volume.
         let mark = |volume: &mut api::LocalPathVolume| {
             volume.metadata.labels = Some([(crate::restore_label().to_string(), "true".to_string())].into());
             volume.status.as_mut().unwrap().phase = Some(api::Phase::Orphaned);
@@ -997,12 +1011,12 @@ mod tests {
         store.change("pv-1", mark);
         let refused = service.controller_publish_volume(publish("pv-1", "a")).await.unwrap_err();
         assert_eq!(refused.code(), Code::FailedPrecondition);
-        // Whoever looks at the pod that waits is told what to do.
+        // The message tells the person who inspects the waiting pod what to do.
         assert!(refused.message().contains(&format!("{}=true", crate::restore_approval())), "{}", refused.message());
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().attached_node, None);
 
-        // Approved: the controller takes the mark off. The agent writes `Ready` after that, and
-        // a pod may ask before it has.
+        // Approved: the controller removes the restore label. The agent writes `Ready` after that,
+        // and a pod may ask for the volume before the agent has done so.
         store.change("pv-1", |volume| volume.metadata.labels = None);
         service.controller_publish_volume(publish("pv-1", "a")).await.unwrap();
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().attached_node.as_deref(), Some("a"));
@@ -1012,7 +1026,7 @@ mod tests {
     async fn publish_of_an_unknown_volume_is_not_found() {
         let (service, _) = service();
         assert_eq!(service.controller_publish_volume(publish("pv-9", "a")).await.unwrap_err().code(), Code::NotFound);
-        // Unpublish of a volume that is gone has nothing left to do.
+        // Unpublish of a deleted volume has nothing to do and succeeds.
         service.controller_unpublish_volume(unpublish("pv-9", "a")).await.unwrap();
     }
 
@@ -1024,10 +1038,11 @@ mod tests {
         service.create_volume(create("pv-1", "a", GIB, &[])).await.unwrap();
         service.delete_volume(delete("pv-1")).await.unwrap();
         assert!(store.get("pv-1").is_none());
-        // Deleting what is not there succeeds: the sidecar retries deletes.
+        // Deleting a volume that does not exist succeeds, because the sidecar retries deletes.
         service.delete_volume(delete("pv-1")).await.unwrap();
 
-        // Without an agent the volume stays, marked for deletion, and the sidecar is asked to retry.
+        // Without an agent the volume stays, marked for deletion, and the call returns an error
+        // that makes the sidecar retry.
         let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         store.create_volume("pv-2", store_spec()).await.unwrap();
@@ -1064,7 +1079,7 @@ mod tests {
     #[tokio::test]
     async fn controller_tells_the_sidecars_that_it_tells_one_writer_from_many() {
         // Without this capability the sidecars send ReadWriteOnce and ReadWriteOncePod as one mode,
-        // SINGLE_NODE_WRITER, and a claim for a single pod cannot be told from any other.
+        // SINGLE_NODE_WRITER, and the controller cannot recognize a claim for a single pod.
         let (service, _) = service();
         let request = Request::new(csi::ControllerGetCapabilitiesRequest {});
         let capabilities = service.controller_get_capabilities(request).await.unwrap().into_inner().capabilities;
@@ -1073,7 +1088,7 @@ mod tests {
 
     #[tokio::test]
     async fn claim_for_many_pods_of_a_node_is_recorded_as_read_write_once() {
-        // What the sidecars send for ReadWriteOnce once the capability is declared.
+        // This is what the sidecars send for ReadWriteOnce when the capability is declared.
         let (service, store) = service();
         let mut request = create("pv-1", "a", GIB, &[]).into_inner();
         request.volume_capabilities = vec![capability(access_mode::Mode::SingleNodeMultiWriter)];
@@ -1111,15 +1126,16 @@ mod tests {
         }
     }
 
-    /// What the node a volume is sent to reports about the copy of the volume as it is now.
+    /// Returns what the target node of a volume reports about the copy of the volume in its current
+    /// generation.
     fn reported(store: &memory::MemoryStore, name: &str) -> Option<api::TransferState> {
         let volume = store.get(name)?;
         let operations = store.operations.lock().unwrap();
         operations.values().find(|operation| operation.syncs(&volume)).and_then(|operation| operation.state())
     }
 
-    /// Nodes a and b with 100 GiB pools and no agents: the test plays them. A floating volume
-    /// of `size` is ready on node a.
+    /// Returns a service and its store: nodes a and b with 100 GiB pools and no agents (the test
+    /// acts as the agents). A floating volume of `size` is ready on node a.
     async fn floating_at_rest(size: u64) -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
         let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
@@ -1140,9 +1156,9 @@ mod tests {
         tokio::spawn(async move { service.controller_publish_volume(publish("pv-1", node)).await })
     }
 
-    /// Waits until the volume looks as `expected` says. The tests that wait run with the clock
-    /// of the runtime paused: it moves on only when every task is waiting for it, so a sleep
-    /// is a number of turns the controller gets, not a guess at how long a busy machine takes.
+    /// Waits until the volume matches `expected`. The tests that wait run with the clock of the
+    /// runtime paused. The clock advances only when every task waits for it, so a sleep gives the
+    /// controller a fixed number of turns and does not depend on the speed of the machine.
     async fn until(store: &memory::MemoryStore, what: &str, expected: impl Fn(&api::LocalPathVolume) -> bool) {
         for _ in 0..500 {
             if expected(&store.get("pv-1").unwrap()) {
@@ -1167,12 +1183,14 @@ mod tests {
         assert_eq!(status.attached_node.as_deref(), Some("b"));
         assert_eq!(status.moves, 1);
         assert_eq!(volume.destination(), None, "the volume is at rest again");
-        // The node it left has its room back, the node it is on has less.
+        // The node that the volume left has its space back, and the node that holds it now has
+        // less.
         assert_eq!((free(&service, "a").await, free(&service, "b").await), (100 * GIB, 99 * GIB));
     }
 
-    /// A floating volume as a driver of an earlier version left it when it was brought back
-    /// from a directory on node a and approved: in place, with no node on record.
+    /// Returns a floating volume in the state that an older version of the driver left it in, after
+    /// the volume was restored from a directory on node a and approved: ready, without
+    /// `status.node`.
     async fn floating_with_no_node_on_record() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>)
     {
         let store = Arc::new(memory::MemoryStore::default());
@@ -1213,7 +1231,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn volume_that_changes_while_its_node_is_put_on_record_is_not_sent_anywhere() {
         let (service, store) = floating_with_no_node_on_record().await;
-        // The agent reports the usage between the read of the call and its write.
+        // The agent reports the usage between the read and the write of the call.
         *store.meanwhile.lock().unwrap() = Some(Box::new(|store: &memory::MemoryStore| {
             store.change("pv-1", |v| v.status.as_mut().unwrap().used_bytes = Some(GIB));
         }));
@@ -1223,7 +1241,7 @@ mod tests {
         assert_eq!(volume.spec.node, "a", "decided on a volume that has changed, the move does not start");
         assert_eq!(volume.status.unwrap().node, None);
 
-        // The call is repeated, and goes through.
+        // The repeated call starts the move.
         let call = publishing(&service, "b");
         until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().node.as_deref(), Some("a"));
@@ -1233,8 +1251,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn lost_volume_with_no_node_on_record_gets_none_from_a_guess() {
         let (service, store) = floating_with_no_node_on_record().await;
-        // A driver of an earlier version had sent the volume to node a without its data, and the
-        // agent there found no directory: the data is on some other node, which one nobody knows.
+        // An older version of the driver had set `spec.node` to node a without moving the data, and
+        // the agent there found no directory. The data is on another node, and nobody knows which
+        // one.
         store.change("pv-1", |v| v.status.as_mut().unwrap().phase = Some(api::Phase::Lost));
         let call = publishing(&service, "b");
         until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
@@ -1242,7 +1261,8 @@ mod tests {
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().node, None, "node a is not written down as its holder");
         assert!(!call.is_finished(), "no agent has said that the volume is in place");
 
-        // Node b is the one that has the directory: its agent says so, and the pod starts.
+        // Node b is the node that has the directory: its agent reports the volume as ready, and the
+        // pod starts.
         store.report_ready("pv-1", "b");
         call.await.unwrap().unwrap();
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().attached_node.as_deref(), Some("b"));
@@ -1284,7 +1304,7 @@ mod tests {
         let (service, store) = floating_at_rest(60 * GIB).await;
         let call = publishing(&service, "b");
         until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
-        // On its way the volume takes room on both nodes.
+        // While it moves, the volume takes space on both nodes.
         assert_eq!((free(&service, "a").await, free(&service, "b").await), (40 * GIB, 40 * GIB));
 
         for state in [api::TransferState::Queued, api::TransferState::Copying, api::TransferState::Failed] {
@@ -1302,7 +1322,7 @@ mod tests {
         assert_eq!(reported(&store, "pv-1"), None, "the copy is the volume now");
         assert_eq!(free(&service, "a").await, 100 * GIB, "node a has its room back");
 
-        // The agent of the former node writes its last report late: it must not count.
+        // The agent of the previous node writes its last report late: the report must not count.
         store.report_ready("pv-1", "a");
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!call.is_finished(), "node b has not made the copy the volume yet");
@@ -1318,7 +1338,7 @@ mod tests {
         let (service, store) = floating_at_rest(GIB).await;
         let call = publishing(&service, "b");
         until(&store, "the volume is sent to node b", |v| v.spec.node == "b").await;
-        // The pod was deleted: Kubernetes gives up on the attachment.
+        // The pod was deleted, so Kubernetes no longer wants the attachment.
         store.unwanted.lock().unwrap().insert(("pv-1".into(), "b".into()));
         assert_eq!(call.await.unwrap().unwrap_err().code(), Code::Aborted);
         let volume = store.get("pv-1").unwrap();
@@ -1329,7 +1349,7 @@ mod tests {
 
     #[tokio::test]
     async fn volume_does_not_set_out_for_a_node_where_nothing_waits_for_it() {
-        // Kubernetes goes on asking for the attachment of a pod that is gone already.
+        // Kubernetes keeps asking for the attachment of a pod that is already deleted.
         let (service, store) = floating_at_rest(GIB).await;
         store.unwanted.lock().unwrap().insert(("pv-1".into(), "b".into()));
         let before = store.get("pv-1").unwrap().metadata.resource_version;
@@ -1363,7 +1383,7 @@ mod tests {
         until(&store, "the volume is sent to node c", |v| v.spec.node == "c").await;
         assert_eq!(to_b.await.unwrap().unwrap_err().code(), Code::Aborted, "the call for node b gives up");
 
-        // What node b had reported was about a copy nobody waits for any more.
+        // The report of node b was about a copy that nobody waits for any more.
         assert_eq!(reported(&store, "pv-1"), None);
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
         store.report_transfer("pv-1", api::TransferState::Copied, None);
@@ -1376,14 +1396,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn report_about_a_cancelled_move_does_not_hand_the_volume_over() {
         let (service, store) = floating_at_rest(GIB).await;
-        // The copy on node b was complete when its pod went away, and no call was there to see it.
+        // The copy on node b was complete when its pod was deleted, and no call was waiting to see
+        // it.
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
         store.report_transfer("pv-1", api::TransferState::Copied, None);
         service.controller_unpublish_volume(unpublish("pv-1", "b")).await.unwrap();
         assert_eq!(store.get("pv-1").unwrap().spec.node, "a");
         assert_eq!(reported(&store, "pv-1"), None);
 
-        // The pod comes back to node b: what was copied then is not the volume as it is now.
+        // The pod returns to node b. The old copy is not a copy of the volume in its current
+        // generation.
         let call = publishing(&service, "b");
         until(&store, "the volume is sent to node b again", |v| v.spec.node == "b").await;
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1402,7 +1424,7 @@ mod tests {
         let neighbour = api::LocalPathVolumeSpec { node: "b".into(), size_bytes: 85 * GIB, ..store_spec() };
         store.create_volume("pv-2", neighbour).await.unwrap();
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
-        // Node a, where the data is, has 90 GiB left; node b, where the volume is sent, has 5.
+        // Node a, which holds the data, has 90 GiB free. Node b, the target node, has 5 GiB free.
         assert_eq!((free(&service, "a").await, free(&service, "b").await), (90 * GIB, 5 * GIB));
 
         let error = service.controller_expand_volume(expand("pv-1", 20 * GIB)).await.unwrap_err();
@@ -1410,7 +1432,8 @@ mod tests {
         assert!(error.message().contains("node b"), "{}", error.message());
         assert_eq!(store.get("pv-1").unwrap().spec.size_bytes, 10 * GIB);
 
-        // What fits on both is taken; no agent is there to apply it, so the call asks for a retry.
+        // A size that fits on both nodes is accepted. No agent is there to apply it, so the call
+        // returns an error that asks for a retry.
         let error = service.controller_expand_volume(expand("pv-1", 15 * GIB)).await.unwrap_err();
         assert_eq!(error.code(), Code::Aborted, "{}", error.message());
         assert_eq!(store.get("pv-1").unwrap().spec.size_bytes, 15 * GIB);
@@ -1435,7 +1458,7 @@ mod tests {
         assert_eq!(store.get("pv-1").unwrap().spec.node, "a");
     }
 
-    /// Bytes the volumes take of pool `default` on `node`.
+    /// Returns the bytes that the volumes take in pool `default` on `node`.
     fn taken(store: &memory::MemoryStore, node: &str) -> u64 {
         let volumes: Vec<api::LocalPathVolume> = store.volumes.lock().unwrap().values().cloned().collect();
         allocated_in_pool(&volumes, node, "default")
@@ -1525,7 +1548,8 @@ mod tests {
         let mut other = transfer(api::TransferState::Copied, None, None);
         other.spec.sync.as_mut().unwrap().source_node = "c".into();
         assert_eq!(told(Some(other)).note, "waiting for the agent of node b to start copying from node a");
-        // Nor is one about a copy made before the volume was called back and sent here again.
+        // A report about a copy that was made before the move was cancelled and started again is
+        // not about this move either.
         let mut earlier = transfer(api::TransferState::Copied, None, None);
         earlier.spec.volume_generation = 2;
         assert_eq!(told(Some(earlier)).note, "waiting for the agent of node b to start copying from node a");
@@ -1541,7 +1565,8 @@ mod tests {
         assert_eq!(relocation::human(5000 * GIB), "4.9 TiB");
     }
 
-    /// The reconciler of a controller that leads, or does not, and what tells it which.
+    /// Starts the `relocate` loop of a controller that is the leader, or is not. Returns the task
+    /// of the loop and the sender that changes who leads.
     fn relocating(
         service: &Arc<ControllerService<memory::MemoryStore>>,
         leads: bool,
@@ -1550,8 +1575,8 @@ mod tests {
         (tokio::spawn(service.clone().relocate(leading)), leader)
     }
 
-    /// The controller was restarted while a volume was on its way, or the attacher waits between
-    /// two attempts: nobody has called, and the volume must not wait for a call.
+    /// The controller was restarted while a volume was moving, or the attacher waits between two
+    /// attempts. No call is waiting, and the move must not depend on a call.
     #[tokio::test(start_paused = true)]
     async fn volume_is_handed_over_with_no_call_waiting_for_it() {
         let (service, store) = floating_at_rest(GIB).await;
@@ -1571,7 +1596,7 @@ mod tests {
         let (service, store) = floating_at_rest(GIB).await;
         store.set_target(&store.get("pv-1").unwrap(), "b").await.unwrap();
         store.report_transfer("pv-1", api::TransferState::Copying, None);
-        // The pod is gone, and so is the call that had sent the volume.
+        // The pod is deleted, and the call that started the move no longer exists.
         store.unwanted.lock().unwrap().insert(("pv-1".into(), "b".into()));
         let _reconciler = relocating(&service, true);
         until(&store, "the volume stays on node a", |v| v.spec.node == "a").await;
@@ -1608,9 +1633,9 @@ mod tests {
         assert_eq!((status.moves, status.attached_node.as_deref()), (1, Some("b")));
     }
 
-    /// The volume was handed over, and the call that waited for it is gone with the controller
-    /// it was made to. The next call finds the data on the node already - and the agent of that
-    /// node still has to make the copy the volume.
+    /// The volume was handed over, and the call that waited for it was lost together with its
+    /// controller. The next call finds the data already on the node, but the agent of that node
+    /// still has to turn the copy into the volume.
     #[tokio::test(start_paused = true)]
     async fn volume_that_was_handed_over_is_published_when_its_node_has_made_it_the_volume() {
         let (service, store) = floating_at_rest(GIB).await;
@@ -1622,7 +1647,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!call.is_finished(), "node b has not made the copy the volume yet");
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().attached_node, None);
-        // The agent of the former node writes its last report late: it must not count.
+        // The agent of the previous node writes its last report late: the report must not count.
         store.report_ready("pv-1", "a");
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!call.is_finished());
@@ -1632,8 +1657,8 @@ mod tests {
         assert_eq!(store.get("pv-1").unwrap().status.unwrap().attached_node.as_deref(), Some("b"));
     }
 
-    /// A server that is told to stop waits for the calls it is answering, and a call that waits
-    /// for a volume to arrive may take hours.
+    /// A server that is told to stop waits for its open calls, and a call that waits for a volume
+    /// to arrive may take hours.
     #[tokio::test(start_paused = true)]
     async fn call_that_waits_for_a_move_is_answered_when_the_controller_stops() {
         let store = Arc::new(memory::MemoryStore::default());
@@ -1658,7 +1683,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn call_that_waits_for_an_agent_is_answered_when_the_controller_stops() {
-        // No agent: the directory of a new volume is never made.
+        // There is no agent, so the directory of a new volume is never created.
         let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
         let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -1674,8 +1699,8 @@ mod tests {
         assert_eq!(refusal.unwrap().unwrap_err().code(), Code::Unavailable);
     }
 
-    /// A volume of 10 GiB whose agent has made it so, on a store without an agent: the test
-    /// writes what the agent would.
+    /// Returns a service with a 10 GiB volume that its agent has reported as ready. The store has
+    /// no agent: the test writes what the agent would write.
     async fn reported_ready() -> (ControllerService<memory::MemoryStore>, Arc<memory::MemoryStore>) {
         let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
@@ -1687,8 +1712,8 @@ mod tests {
         (service, store)
     }
 
-    /// What an agent has said of a volume holds for the spec the volume had then. That the size
-    /// it has applied is large enough says so of the size alone.
+    /// A report of an agent is valid for the spec that the volume had at that time. An applied size
+    /// that is large enough proves only that the size is applied.
     #[tokio::test]
     async fn volume_is_ready_when_its_agent_says_so_of_the_spec_it_has_now() {
         let (_, store) = reported_ready().await;
@@ -1716,7 +1741,7 @@ mod tests {
         let lost = provision::ready(store.get("pv-1").as_ref()).unwrap_err();
         assert_eq!((lost.code(), lost.message()), (Code::DataLoss, "DirectoryLost in words"));
 
-        // Brought back and waiting for its approval: in place, as before.
+        // Restored and waiting for approval: the volume counts as ready, as before.
         store.report_condition("pv-1", "False", "AwaitingApproval", 0);
         assert!(provision::ready(store.get("pv-1").as_ref()).unwrap());
         store.report_condition("pv-1", "False", "AwaitingApproval", 1);
@@ -1727,7 +1752,8 @@ mod tests {
     async fn expansion_waits_for_the_agent_to_say_that_it_has_applied_the_new_size() {
         let (service, store) = reported_ready().await;
         store.report_condition("pv-1", "True", "Provisioned", 0);
-        // Nobody plays the agent: the size is written, and what the agent had said is of the old one.
+        // Nobody acts as the agent: the new size is written, and the condition of the agent is
+        // still about the old size.
         let refusal = service.controller_expand_volume(expand("pv-1", 20 * GIB)).await.unwrap_err();
         assert_eq!(refusal.code(), Code::Aborted, "{}", refusal.message());
         assert_eq!(store.get("pv-1").unwrap().spec.size_bytes, 20 * GIB);
@@ -1754,10 +1780,11 @@ mod tests {
             let message = "leases is forbidden".to_string();
             Status::from(store::StoreError::Refused { code, reason: "Reason".into(), message })
         };
-        // Another writer was first, the object is there already, or it is gone: repeat and read anew.
+        // Another writer was first, the object already exists, or it is deleted: repeat and read
+        // again.
         assert_eq!(refused(StatusCode::CONFLICT).code(), Code::Aborted);
         assert_eq!(refused(StatusCode::NOT_FOUND).code(), Code::Aborted);
-        // The rights of the service account: no repeat helps.
+        // The permissions of the service account: a retry does not help.
         assert_eq!(refused(StatusCode::FORBIDDEN).code(), Code::PermissionDenied);
         assert_eq!(refused(StatusCode::UNAUTHORIZED).code(), Code::PermissionDenied);
         // What the driver wrote is not valid.
@@ -1784,8 +1811,8 @@ mod tests {
     #[tokio::test]
     async fn volume_that_is_there_already_is_answered_with_a_call_to_repeat() {
         let (_, store) = reported_ready().await;
-        // What a second replica gets when the first has created the volume and its watch has
-        // not shown that yet.
+        // This is what a second replica gets when the first replica has created the volume and the
+        // watch of the second replica has not shown it yet.
         let spec = store.get("pv-1").unwrap().spec;
         let refusal: Status = store.create_volume("pv-1", spec).await.unwrap_err().into();
         assert_eq!(refusal.code(), Code::Aborted, "{}", refusal.message());
@@ -1824,7 +1851,8 @@ mod tests {
         let generation = store.get("pv-1").unwrap().metadata.generation.unwrap_or(0);
         let copy = testing::operation("pv-1-copy", api::OperationType::Copy, "b", "m-1", "pv-1", generation, "a");
         store.operations.lock().unwrap().insert("pv-1-copy".into(), copy);
-        // Node b keeps the size of the volume for its copy, not what the copy holds.
+        // Node b reserves the full size of the volume for its copy, not the bytes that the copy
+        // holds.
         assert_eq!((free(&service, "a").await, free(&service, "b").await), (90 * GIB, 5 * GIB));
         let error = service.controller_expand_volume(expand("pv-1", 20 * GIB)).await.unwrap_err();
         assert_eq!(error.code(), Code::OutOfRange, "{}", error.message());
@@ -1838,9 +1866,9 @@ mod tests {
         assert_eq!(free(&service, "b").await, 15 * GIB);
     }
 
-    /// A migration has sent the volume to node b and its last pass is copied. A pod that asks for
-    /// the volume on a third node does not send it on: the volume stays the migration's, as it
-    /// was sent, and once it is handed over it follows the pod as any floating volume does.
+    /// A migration has set `spec.node` to node b, and its last pass is copied. A pod that asks for
+    /// the volume on a third node does not change the target: the volume still belongs to the
+    /// migration. After the hand over the volume follows the pod as any floating volume does.
     #[tokio::test(start_paused = true)]
     async fn volume_a_migration_has_sent_away_is_not_sent_on_to_a_third_node() {
         use crate::api;
@@ -1864,7 +1892,8 @@ mod tests {
             .unwrap()
             .insert("pv-1-sync".into(), testing::reported(sync, api::TransferState::Copied, Some(0)));
 
-        // A call that is not refused waits for the volume to arrive, and would wait for good.
+        // If the call were not refused, it would wait for the volume to arrive, and would wait
+        // forever.
         let answer = tokio::time::timeout(Duration::from_secs(60), service.publish("pv-1", "c")).await;
         let error = answer.expect("the call is answered, not left to wait").unwrap_err();
         assert_eq!(error.code(), Code::FailedPrecondition, "{}", error.message());
@@ -1874,7 +1903,8 @@ mod tests {
         assert_eq!(volume.metadata.generation.unwrap_or(0), sent, "and is the volume the last pass has copied");
         assert!(volume.migration(store.operations.lock().unwrap().values()).is_some(), "the migration has it still");
 
-        // The migration hands the volume over: the pod on node c is one any floating volume follows.
+        // The migration hands the volume over. After that the volume follows the pod on node c as
+        // any floating volume does.
         assert!(store.commit_move(&volume, "b").await.unwrap());
         store.report_ready("pv-1", "b");
         let _publishing = publishing(&service, "c");
@@ -1882,9 +1912,10 @@ mod tests {
         assert_eq!(store.get("pv-1").unwrap().data_node(), "b");
     }
 
-    /// A migration has sent the volume to node b after its warm copy. The move is the migration's:
-    /// no pod calls it back, nothing else copies the volume or hands it over, and the volume is
-    /// not deleted under it. Once the migration is cancelled, the move is an ordinary one again.
+    /// A migration has set `spec.node` to node b after its warm copy. The migration controls the
+    /// move: no pod cancels it, nothing else copies the volume or hands it over, and the volume
+    /// cannot be deleted meanwhile. After the migration is cancelled, the move is an ordinary one
+    /// again.
     #[tokio::test(start_paused = true)]
     async fn volume_a_migration_sends_away_goes_whatever_its_pods_do() {
         use crate::api;
@@ -1935,10 +1966,10 @@ mod tests {
         assert_eq!(store.get("pv-1").unwrap().data_node(), "a");
     }
 
-    /// A migration has sent the volume to node b, its last pass is copied, and the volume is not
-    /// handed over yet. A new size would be a new generation of the volume: the pass would be
-    /// one of an earlier generation, the migration taken for one that is over, and the pass the
-    /// pod on node b then asks for would take the name of the one the migration waits for.
+    /// A migration has set `spec.node` to node b, its last pass is copied, and the volume is not
+    /// handed over yet. A new size would be a new generation of the volume. The pass would then be
+    /// a copy of an older generation, and the migration would look finished. The `Sync` that the
+    /// pod on node b then asks for would get the name of the `Sync` that the migration waits for.
     #[tokio::test(start_paused = true)]
     async fn volume_a_migration_has_sent_away_does_not_grow_until_it_is_handed_over() {
         use crate::api;
@@ -1960,11 +1991,12 @@ mod tests {
             .lock()
             .unwrap()
             .insert(name.clone(), testing::reported(sync, api::TransferState::Copied, Some(0)));
-        // A pod waits for the volume on node b all along.
+        // A pod waits for the volume on node b the whole time.
         let _reconciler = relocating(&service, true);
 
         let error = service.controller_expand_volume(expand("pv-1", 2 * GIB)).await.unwrap_err();
-        // Not FAILED_PRECONDITION, which tells the resizer to stop asking while a pod has the volume.
+        // Not FAILED_PRECONDITION: that code tells the resizer to stop retrying while a pod uses
+        // the volume.
         assert_eq!(error.code(), Code::Unavailable, "{}", error.message());
         assert!(error.message().contains("being migrated to node b"), "{}", error.message());
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1975,7 +2007,7 @@ mod tests {
         let names: Vec<String> = store.operations.lock().unwrap().keys().cloned().collect();
         assert_eq!(names.len(), 2, "no pass is asked for the volume itself: {names:?}");
 
-        // Handed over, the volume grows as any other.
+        // After the hand over the volume grows as any other volume.
         assert!(store.commit_move(&volume, "b").await.unwrap());
         let growing = {
             let service = service.clone();
@@ -1996,7 +2028,7 @@ mod tests {
             assert!(error.message().contains("cannot be a part of a node label"), "{}", error.message());
         }
         assert!(store.volumes.lock().unwrap().is_empty());
-        // The longest name a label takes.
+        // The longest name that a label accepts.
         let longest = format!("p{}", "v".repeat(62));
         service.create_volume(create(&longest, "a", GIB, &[])).await.unwrap();
     }
@@ -2008,18 +2040,18 @@ mod tests {
         service.create_volume(create("pv-p", "a", GIB, &[])).await.unwrap();
         let nodes = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
 
-        // The node is closed for scheduling: the volume that follows its pods may leave.
+        // The node is closed for scheduling: the `Floating` volume may leave it.
         store.cordoned.lock().unwrap().insert("a".into());
         service.place_once().await.unwrap();
         assert_eq!(store.labelled("pv-f"), nodes(&["a", "b"]));
         assert_eq!(store.labelled("pv-p"), nodes(&["a"]));
 
-        // And opened again before any pod left.
+        // The node is opened again before any pod left.
         store.cordoned.lock().unwrap().clear();
         service.place_once().await.unwrap();
         assert_eq!(store.labelled("pv-f"), nodes(&["a"]));
 
-        // A label somebody took off is put back, one of a volume that is gone is taken off.
+        // A label that somebody removed is added again, and a label of a deleted volume is removed.
         store.labels.lock().unwrap().clear();
         store.labels.lock().unwrap().entry("b".into()).or_default().insert("pv-gone".into());
         service.place_once().await.unwrap();

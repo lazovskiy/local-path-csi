@@ -1,17 +1,17 @@
-//! The lists a tree of files is copied in parts by.
+//! The lists of file names that are used to copy a tree of files in parts.
 //!
-//! The node with the data walks the tree of a volume once per pass and writes one list of names
-//! per part. Each part is one run of rsync, whose sender reads its list instead of walking the
-//! tree. What is on which list:
+//! The node that has the data walks the tree of a volume once per pass and writes one list of names
+//! per part. Each part is one run of rsync. The sender of that rsync reads its list and does not
+//! walk the tree. The names are put on the lists like this:
 //!
-//! - regular files are dealt out by size, each to the part that has the least so far;
-//! - a file with more than one link goes where the first of its links went: rsync keeps links
-//!   only among the files of one run;
-//! - everything else - directories, symbolic links, devices, sockets - is on the first list.
+//! - A regular file goes to the part that has the smallest total size so far.
+//! - A file with more than one hard link goes to the part where the first of its links went. rsync
+//!   keeps hard links only between the files of one run.
+//! - Everything else (directories, symbolic links, devices, sockets) goes to the first list.
 //!
-//! The walk follows no symbolic link, also not one that is put where a directory was while
-//! the walk goes on. The lists know no backend: they are kept where they are
-//! told to, and are removed when the [`Lists`] are dropped.
+//! The walk never follows a symbolic link. This is also true when a directory is replaced with a
+//! symbolic link during the walk. The lists do not depend on a backend: the caller names the
+//! directory where they are stored, and they are removed when the [`Lists`] value is dropped.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -26,11 +26,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
 use rustix::io::Errno;
 
-/// What a file costs a part besides its bytes: a part with a million empty files is not a
-/// part with nothing to do.
+/// What one file adds to the load of a part, in addition to its size in bytes. Without it, a part
+/// with a million empty files would count as a part with nothing to do.
 const ENTRY: u64 = 4 << 10;
 
-/// The lists of one pass, in a directory of their own.
+/// The lists of one pass. They are stored in a directory of their own.
 #[derive(Debug)]
 pub struct Lists {
     directory: PathBuf,
@@ -38,12 +38,14 @@ pub struct Lists {
 }
 
 impl Lists {
-    /// How many parts have something to bring: not more than were asked for.
+    /// Returns how many parts have something to copy. This is never more than the number of parts
+    /// that was asked for.
     pub fn parts(&self) -> u32 {
         self.parts
     }
 
-    /// The list of `part`, counted from 1, when the pass has such a part.
+    /// Returns the path of the list of `part`. Parts are numbered from 1. Returns `None` when the
+    /// pass has no such part.
     pub fn list(&self, part: u32) -> Option<PathBuf> {
         (1..=self.parts).contains(&part).then(|| self.directory.join(part.to_string()))
     }
@@ -59,32 +61,34 @@ fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "the walk of the tree was stopped")
 }
 
-/// A directory the walk is in: open, with the directories in it that are still to be walked.
+/// A directory that the walk is in. It is held open. `inside` are the names of its subdirectories
+/// that are not walked yet.
 struct Open {
     directory: OwnedFd,
     relative: PathBuf,
     inside: Vec<OsString>,
 }
 
-/// What the walk passes over, because a tree in use changed under it: an entry that is gone,
-/// or a directory that is one no more - a symbolic link put in its place is not followed.
+/// Returns true for the errors that the walk skips. They happen because the tree is in use and
+/// changes during the walk: an entry was deleted, or a directory is not a directory any more. A
+/// symbolic link that was put in the place of a directory is not followed.
 fn changed(error: Errno) -> bool {
     matches!(error, Errno::NOENT | Errno::NOTDIR | Errno::LOOP)
 }
 
-/// Walks the tree at `root` and writes its names, relative to `root` and each ended by a zero
-/// byte, into at most `parts` lists in the new directory `into/name`. Returns early with an
-/// error when `stop` becomes true.
+/// Walks the tree at `root` and writes its names into at most `parts` lists in the new directory
+/// `into/name`. The names are relative to `root`, and each name ends with a zero byte. Fails with
+/// `Interrupted` when `stop` becomes true during the walk.
 ///
-/// Every directory is opened by its name in the directory above it, which is held open, and
-/// never through a symbolic link: the walk stays in the tree whatever is done to the tree
-/// meanwhile. A directory that goes away under the walk is passed over.
+/// The walk opens every directory by its name in its parent directory, which is held open, and
+/// never through a symbolic link. So the walk stays inside the tree, whatever happens to the tree
+/// during the walk. A directory that is deleted during the walk is skipped.
 pub fn walk(root: &Path, into: &Path, name: &str, parts: u32, stop: &AtomicBool) -> io::Result<Lists> {
     let parts = parts.max(1);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(into)?;
     let directory = into.join(name);
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
-    // From here on what was written is removed whatever happens.
+    // From here on, dropping `lists` removes everything that was written, also when the walk fails.
     let mut lists = Lists { directory, parts };
     let mut files = Vec::with_capacity(parts as usize);
     for part in 1..=parts {
@@ -94,7 +98,7 @@ pub fn walk(root: &Path, into: &Path, name: &str, parts: u32, stop: &AtomicBool)
     let mut load = vec![0u64; parts as usize];
     let mut linked: HashMap<(u64, u64), usize> = HashMap::new();
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    // The names of one directory go to the lists, and the directories in it are returned.
+    // Writes the names of one directory to the lists and returns the names of its subdirectories.
     let mut list = |directory: &OwnedFd, relative: &Path| -> io::Result<Vec<OsString>> {
         let mut inside = Vec::new();
         for entry in Dir::read_from(directory)? {
@@ -106,7 +110,7 @@ pub fn walk(root: &Path, into: &Path, name: &str, parts: u32, stop: &AtomicBool)
             if matches!(entry.to_bytes(), b"." | b"..") {
                 continue;
             }
-            // Of the entry itself: a symbolic link is not followed.
+            // The status of the entry itself: a symbolic link is not followed.
             let status = match statat(directory, entry, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(status) => status,
                 Err(gone) if changed(gone) => continue,
@@ -135,7 +139,7 @@ pub fn walk(root: &Path, into: &Path, name: &str, parts: u32, stop: &AtomicBool)
     };
     let top = open(root, flags, Mode::empty())?;
     let inside = list(&top, Path::new(""))?;
-    // As many directories are open at a time as the tree is deep.
+    // The number of directories that are open at the same time is at most the depth of the tree.
     let mut walking = vec![Open { directory: top, relative: PathBuf::new(), inside }];
     while let Some(at) = walking.last_mut() {
         let Some(next) = at.inside.pop() else {
@@ -155,13 +159,15 @@ pub fn walk(root: &Path, into: &Path, name: &str, parts: u32, stop: &AtomicBool)
     for file in &mut files {
         file.flush()?;
     }
-    // Files go to the part with the least, and the first of equals: the parts that got one are
-    // the first ones.
+    // A file goes to the part with the smallest load, and to the first such part when several are
+    // equal. So the parts that got a file are the first ones, and their count is the number of
+    // parts.
     lists.parts = (load.iter().filter(|load| **load > 0).count() as u32).max(1);
     Ok(lists)
 }
 
-/// Removes the lists a process that is gone left in `directory`.
+/// Removes `directory` with the lists that a process that no longer runs left in it. A directory
+/// that does not exist is not an error.
 pub fn sweep(directory: &Path) -> io::Result<()> {
     match fs::remove_dir_all(directory) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -205,7 +211,7 @@ mod tests {
         }
     }
 
-    /// The names on the list of `part`.
+    /// Returns the names on the list of `part`.
     fn names(lists: &Lists, part: u32) -> BTreeSet<Vec<u8>> {
         let text = fs::read(lists.list(part).unwrap()).unwrap();
         assert!(text.is_empty() || text.ends_with(&[0]), "every name is ended");
@@ -240,7 +246,8 @@ mod tests {
         let everything =
             ["a", "a/b", "a/link", "c", "empty", "empty/deeper", "a/one", "a/b/two", "three", "c/four", "five"];
         assert_eq!(seen, set(&everything));
-        // What is no regular file is on the first list, and a link is a name, not what it leads to.
+        // Everything that is not a regular file is on the first list. A symbolic link is listed as
+        // a name, and its target is not listed.
         for name in ["a", "a/b", "a/link", "c", "empty", "empty/deeper"] {
             assert!(all[0].contains(name.as_bytes()), "{name} is not on the first list");
         }
@@ -264,8 +271,8 @@ mod tests {
         };
         let (first, second) = (bytes(1), bytes(2));
         assert_eq!(first + second, 20 << 20);
-        // Each file went to the part with the least so far: the parts are never further apart
-        // than the largest file, wherever in the walk it came.
+        // Each file went to the part with the smallest load so far. So the parts never differ by
+        // more than the largest file, at whatever point of the walk that file came.
         let slack = 11 * ENTRY;
         assert!(first.abs_diff(second) <= (10 << 20) + slack, "{first} and {second} are far apart");
         assert!(first.min(second) >= 5 << 20, "the small files were not shared: {first} and {second}");
@@ -345,7 +352,8 @@ mod tests {
         fs::create_dir_all(outside.join("inner")).unwrap();
         fs::write(outside.join("inner/secret"), "of the node").unwrap();
         scratch.file("d/own", 10);
-        // A link to a directory, and one in the middle of a path that is otherwise of the tree.
+        // Two symbolic links to directories outside the tree: one inside a directory of the tree,
+        // and one in its root.
         std::os::unix::fs::symlink(&outside, scratch.root().join("d/away")).unwrap();
         std::os::unix::fs::symlink(outside.join("inner"), scratch.root().join("straight")).unwrap();
         let lists = walked(&scratch, 2);

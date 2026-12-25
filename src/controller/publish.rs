@@ -1,5 +1,5 @@
-//! Publishing a volume to a node, which for a volume that follows its pod means moving it there
-//! first, and taking the publication back.
+//! Publishing a volume to a node and unpublishing it. A `Floating` volume is first moved to the
+//! node of its pod.
 
 use tokio::time::Instant;
 use tonic::Status;
@@ -9,27 +9,29 @@ use super::provision;
 use super::relocation;
 use crate::{api, events, store};
 
-/// Whether the agent of `node`, which the volume was handed over to, has made its copy the volume.
+/// Returns `true` when the agent of `node`, the node that the volume was handed over to, has turned
+/// its copy into the volume and reports it as ready.
 fn settled(volume: &api::LocalPathVolume, node: &str) -> Result<bool, Status> {
-    // What the agent of the former node wrote last does not count.
+    // A status that the agent of the previous node wrote last does not count.
     if volume.status.as_ref().and_then(|status| status.reported_by.as_deref()) != Some(node) {
         return Ok(false);
     }
     provision::ready(Some(volume))
 }
 
-/// Whether the volume was handed over to `node` and the agent there has not said yet that it has
-/// made its copy the volume: what the agent of the former node wrote is taken back with the
-/// handover, and nothing has been written since.
+/// Returns `true` when the volume was handed over to `node` and the agent of `node` has not
+/// reported about it yet. The hand over clears what the agent of the previous node wrote, and
+/// nothing was written after that.
 fn arriving(volume: &api::LocalPathVolume, node: &str) -> bool {
     let reported_by = volume.status.as_ref().and_then(|status| status.reported_by.as_deref());
     volume.data_node() == node && volume.destination().is_none() && volume.moves() > 0 && reported_by != Some(node)
 }
 
 impl<S: store::Store> ControllerService<S> {
-    /// Publishes a volume to the node its data is on.
+    /// Publishes a volume to the node that holds its data.
     async fn publish_in_place(&self, name: &str, node: &str) -> Result<(), Status> {
-        // Each step is taken only if nobody has changed the volume meanwhile.
+        // Each write succeeds only if nobody changed the volume after it was read. Otherwise the
+        // loop reads the volume again.
         for _ in 0..10 {
             let volume = self.store.volume(name).await?;
             let volume = volume.ok_or_else(|| Status::not_found(format!("volume {name} does not exist")))?;
@@ -44,19 +46,22 @@ impl<S: store::Store> ControllerService<S> {
                 return Err(Status::aborted(format!("volume {name} was handed over to node {}", volume.data_node())));
             }
             if volume.changing().is_some() {
-                // Its migration hands it over or calls it back: the pod waits until then.
+                // Its migration hands the volume over or cancels the change. The pod waits until
+                // then.
                 return Err(Status::failed_precondition(format!(
                     "volume {name} is being made a volume of another StorageClass"
                 )));
             }
             if let Some(other) = volume.destination() {
-                // A migration is called back by itself only: the pod waits until it is over.
+                // Only the migration itself cancels its move. The pod waits until the migration is
+                // over.
                 if self.migration_of(&volume).await?.is_some() {
                     return Err(Status::failed_precondition(format!(
                         "volume {name} is being migrated to node {other}"
                     )));
                 }
-                // The volume was sent to another node and the pod came back before it left.
+                // The volume was moving to another node, and the pod returned to this node before
+                // the hand over. Cancel the move.
                 tracing::info!(volume = %name, %node, abandoned = %other, "the volume stays where it is");
                 self.store.set_target(&volume, node).await?;
                 continue;
@@ -69,18 +74,20 @@ impl<S: store::Store> ControllerService<S> {
         Err(Status::aborted(format!("volume {name} keeps changing")))
     }
 
-    /// The volume with the node that holds its data on record, before it is sent to another.
+    /// Returns the volume with `status.node` set. It is called before the volume is moved to
+    /// another node.
     ///
-    /// With no node on record the data counts as being where `spec.node` says, and that is what
-    /// sending the volume changes: the node it is sent to would be taken for the one that holds
-    /// its data, and the volume given to a pod there with nothing copied. Every volume gets the
-    /// record when it is created or approved; one that an earlier version of the driver brought
-    /// back from a directory has none.
+    /// Without `status.node` the data is assumed to be on `spec.node`. A move changes `spec.node`,
+    /// so the target node would be treated as the node that holds the data, and a pod there would
+    /// get the volume with nothing copied. Every volume gets `status.node` when it is created or
+    /// approved. Only a volume that an older version of the driver restored from a directory has
+    /// none.
     async fn with_data_node(&self, volume: api::LocalPathVolume) -> Result<api::LocalPathVolume, Status> {
         let on_record =
             |volume: &api::LocalPathVolume| volume.status.as_ref().is_some_and(|status| status.node.is_some());
-        // The agent of its node says that the directory is gone: where the data is nobody knows,
-        // and nothing is put on record. A node that has the directory still makes it the volume.
+        // The agent of the node reports that the directory is lost. Nobody knows where the data is,
+        // so nothing is recorded. If a node still has the directory, its agent turns it into the
+        // volume.
         if on_record(&volume) || volume.phase() == Some(api::Phase::Lost) {
             return Ok(volume);
         }
@@ -94,31 +101,32 @@ impl<S: store::Store> ControllerService<S> {
     }
 
     /// Moves a volume to `node` and publishes it there. Returns when the data is on the node,
-    /// however long that takes: an error would make Kubernetes wait ever longer between its
-    /// attempts, and a pod would start long after its volume has arrived.
+    /// however long that takes. It does not return an error to make Kubernetes retry later:
+    /// Kubernetes waits longer and longer between its attempts, and a pod would start long after
+    /// its volume has arrived.
     ///
-    /// The move does not hang on this call. What it takes - handing the volume over, calling the
-    /// move off - the controller that leads does as well, for every volume on its way
-    /// (`relocate`): the call may be gone, with the controller it was made to or with an
-    /// attacher that waits between two attempts. Both write on condition that nobody has
-    /// changed the volume, so the one that comes second only looks again.
+    /// The move does not depend on this call. The leader controller does the same steps for every
+    /// moving volume (`relocate`): it hands the volume over, and it cancels the move. This is
+    /// needed because the call can be lost: the controller that received it stops, or the attacher
+    /// waits between two attempts. Both the call and the leader write only if nobody has changed
+    /// the volume, so the one that comes second just reads the volume again.
     async fn publish_after_move(&self, volume: api::LocalPathVolume, node: &str) -> Result<(), Status> {
         let name = volume.metadata.name.clone().unwrap_or_default();
         let source = volume.data_node().to_string();
         let started = Instant::now();
         let unwanted = || Status::aborted(format!("volume {name}: no pod waits for it on node {node} any more"));
         if volume.spec.node != node {
-            // Kubernetes repeats the call for a pod that is gone until its own attach has timed
-            // out: the volume must not set out again each time.
+            // Kubernetes repeats the call for a deleted pod until its own attach times out. The
+            // move must not start again on every such call.
             if !self.store.attachment_wanted(&name, node).await? {
                 return Err(unwanted());
             }
             let volume = self.with_data_node(volume).await?;
-            // A migration has sent the volume to its target, and a pod asks for it on a third
-            // node: the volume is the migration's until it is handed over or called back. Sent on
-            // from here it would be a new generation of the volume, and the last pass the
-            // migration has copied one of an earlier generation - the mark of a migration that is
-            // over.
+            // A migration has set `spec.node` to its target node, and a pod asks for the volume on
+            // a third node. The volume belongs to the migration until it is handed over or the
+            // migration is cancelled. A new target would make a new generation of the volume. The
+            // last pass of the migration would then be a copy of an older generation, and that is
+            // how a finished migration is recognized.
             if let Some(migration) = self.migration_of(&volume).await? {
                 return Err(Status::failed_precondition(format!(
                     "volume {name} is being migrated to node {}",
@@ -162,7 +170,8 @@ impl<S: store::Store> ControllerService<S> {
                 return Err(Status::aborted(format!("volume {name} was sent to node {} meanwhile", volume.spec.node)));
             }
             if volume.data_node() == node {
-                // Handed over; the agent of the node makes the copy the volume.
+                // The volume is handed over. Wait until the agent of the node turns the copy into
+                // the volume.
                 if settled(&volume, node)? && self.store.attach(&volume, node).await? {
                     let seconds = started.elapsed().as_secs();
                     tracing::info!(volume = %name, from = %source, to = %node, seconds, "moved and published");
@@ -171,7 +180,7 @@ impl<S: store::Store> ControllerService<S> {
                     return Ok(());
                 }
             } else if let Some(migration) = self.migration_of(&volume).await? {
-                // The migration hands the volume over; the pod waits for it.
+                // The migration hands the volume over. The pod waits for that.
                 if Instant::now() >= next_note {
                     let client = &migration.spec.client_ref;
                     let namespace = client.namespace.as_deref().map(|ns| format!("{ns}/")).unwrap_or_default();
@@ -185,7 +194,8 @@ impl<S: store::Store> ControllerService<S> {
             } else {
                 let sync = self.request_sync(&volume).await?;
                 if relocation::copied(sync.as_ref(), &volume) {
-                    // A lost race with another change only means another look at the volume.
+                    // If another writer changed the volume first, the loop just reads the volume
+                    // again.
                     self.hand_over(&volume, node).await?;
                     continue;
                 }
@@ -202,7 +212,8 @@ impl<S: store::Store> ControllerService<S> {
             }
             if Instant::now() >= next_check {
                 next_check = Instant::now() + self.attachment_check;
-                // The pod is gone or was placed elsewhere: nothing waits for the volume here.
+                // The pod was deleted or scheduled to another node: nothing waits for the volume
+                // here.
                 if !self.still_wanted(&volume, node).await? {
                     return Err(unwanted());
                 }
@@ -211,13 +222,13 @@ impl<S: store::Store> ControllerService<S> {
         }
     }
 
-    /// Publishes a volume to `node`: at once when its data is there, after a move when the volume
-    /// follows its pod.
+    /// Publishes a volume to `node`: immediately when its data is there, and after a move when the
+    /// volume is `Floating`.
     pub(super) async fn publish(&self, volume_id: &str, node_id: &str) -> Result<(), Status> {
         let volume = self.store.volume(volume_id).await?;
         let volume = volume.ok_or_else(|| Status::not_found(format!("volume {volume_id} does not exist")))?;
-        // By its mark, not by its phase: the controller takes the mark off when the volume is
-        // approved, and the agent writes the phase after that.
+        // Check the restore label, not the phase: the controller removes the label when the volume
+        // is approved, and the agent writes the phase only after that.
         if volume.brought_back() {
             return Err(Status::failed_precondition(format!(
                 "volume {volume_id} was brought back from a directory on node {}: that it is the volume of this name is the word of that node alone, and it is given to pods once an administrator has annotated the LocalPathVolume {}=true",
@@ -232,14 +243,16 @@ impl<S: store::Store> ControllerService<S> {
             )));
         }
         if volume.changing().is_some() && volume.data_node() != node_id {
-            // It stays on its node until it is handed over or called back, and is sent nowhere.
+            // The volume stays on its node until the change is completed or cancelled. It is not
+            // moved.
             return Err(Status::failed_precondition(format!(
                 "volume {volume_id} is being made a volume of another StorageClass on node {}",
                 volume.data_node()
             )));
         }
         if arriving(&volume, node_id) {
-            // The call that had moved the volume is gone, with the controller it was made to.
+            // The volume is already handed over to this node, but the call that moved it was lost
+            // together with its controller. Wait here for the agent of the node.
             self.publish_after_move(volume, node_id).await?;
         } else if volume.data_node() == node_id {
             self.publish_in_place(volume_id, node_id).await?;
@@ -256,12 +269,12 @@ impl<S: store::Store> ControllerService<S> {
         Ok(())
     }
 
-    /// Takes back the publication of a volume to `node`, or its way there.
+    /// Unpublishes a volume from `node`, or cancels its move to `node`.
     pub(super) async fn unpublish(&self, volume_id: &str, node_id: &str) -> Result<(), Status> {
-        // Each step is taken only if nobody has changed the volume since it was read. A call that
-        // comes late - Kubernetes repeats them - finds a volume another call has unpublished
-        // and published elsewhere meanwhile: what it read says "published to this node", and
-        // written without a condition its answer would take the newer attachment away.
+        // Each write succeeds only if nobody changed the volume after it was read. This matters for
+        // a late call (Kubernetes repeats calls). Meanwhile another call may have unpublished the
+        // volume and published it to another node, but the late call has read "published to this
+        // node". An unconditional write would remove the newer attachment.
         for _ in 0..10 {
             let Some(volume) = self.store.volume(volume_id).await? else {
                 return Ok(());
@@ -273,11 +286,12 @@ impl<S: store::Store> ControllerService<S> {
                     return Ok(());
                 }
             } else if volume.destination() == Some(node_id) {
-                // A migration goes on without the pod, and so does a change of StorageClass.
+                // A migration continues without the pod, and so does a change of StorageClass.
                 if self.migration_of(&volume).await?.is_some() || volume.changing().is_some() {
                     return Ok(());
                 }
-                // The volume was on its way to a node that needs it no more: it stays where it is.
+                // The volume was moving to a node that no longer needs it. Cancel the move: the
+                // volume stays on its node.
                 let source = volume.data_node().to_string();
                 if self.store.set_target(&volume, &source).await? {
                     tracing::info!(volume = %volume_id, node = %node_id, "the move to the node is cancelled");
@@ -286,7 +300,8 @@ impl<S: store::Store> ControllerService<S> {
                     return Ok(());
                 }
             } else {
-                // Published elsewhere or nowhere: nothing of this node is left to take away.
+                // The volume is published to another node or to no node: there is nothing to remove
+                // for this node.
                 return Ok(());
             }
         }

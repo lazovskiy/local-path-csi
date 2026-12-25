@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Checks the alerts of the chart with promtool: the rule file is valid, and the alerts fire when
-# they should (e2e/alerts_test.yaml).
+# Checks the alerts of the chart with promtool. First it checks that the rule file is valid.
+# Then it runs the tests of e2e/alerts_test.yaml, which check that the alerts fire when they
+# should.
 #
 # Env: PROMETHEUS_IMAGE.
 set -Eeuo pipefail

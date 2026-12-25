@@ -45,17 +45,17 @@
         "name": "v1alpha1",
         "schema": {
           "openAPIV3Schema": {
-            "description": "Storage of one node, reported by its agent. Named after the node.",
+            "description": "The storage of one node, as its agent reports it. It has the name of the node.",
             "properties": {
               "spec": {
-                "description": "Storage of one node, reported by its agent. Named after the node.",
+                "description": "The storage of one node. The agent of the node reports it in the status. The object has the\nname of the node.",
                 "type": "object"
               },
               "status": {
                 "nullable": true,
                 "properties": {
                   "capabilities": {
-                    "description": "What the agent can do: see the `CAPABILITY_` constants. A controller asks nothing of an\nagent that has not said it can.",
+                    "description": "What the agent can do, for example `[\"operations\", \"parts\", \"classes\"]`. The controller\ndoes not ask an agent for something that the agent has not declared here.",
                     "items": {
                       "type": "string"
                     },
@@ -63,22 +63,23 @@
                   },
                   "pools": {
                     "default": [],
+                    "description": "The pools of the node.",
                     "items": {
                       "properties": {
                         "allocatableBytes": {
-                          "description": "What volume sizes may add up to: the size of the filesystem times the overcommit ratio.\nZero for a thin pool of LVM that is full: it takes no more volumes.",
+                          "description": "The maximum sum of the sizes of the volumes in the pool, in bytes: the size of the\nfilesystem multiplied by the overcommit ratio. `0` for a thin pool of LVM that is full:\nsuch a pool accepts no new volumes.",
                           "format": "uint64",
                           "minimum": 0.0,
                           "type": "integer"
                         },
                         "availableBytes": {
-                          "description": "Free space of the filesystem right now.",
+                          "description": "Free space of the filesystem at the time of the report, in bytes.",
                           "format": "uint64",
                           "minimum": 0.0,
                           "type": "integer"
                         },
                         "backend": {
-                          "description": "How the pool keeps its volumes; not written for a pool of directories.",
+                          "description": "How the pool stores its volumes: `Directory` or `ThinLvm`. The field is omitted for a\ndirectory pool.",
                           "enum": [
                             "Directory",
                             "ThinLvm",
@@ -87,7 +88,7 @@
                           "type": "string"
                         },
                         "capacityBytes": {
-                          "description": "Size of the filesystem.",
+                          "description": "Size of the filesystem of the pool, in bytes.",
                           "format": "uint64",
                           "minimum": 0.0,
                           "type": "integer"
@@ -97,7 +98,7 @@
                           "type": "string"
                         },
                         "message": {
-                          "description": "Why the pool is not `Ready`, when the state does not say it all, or why a pool that is\n`Ready` takes no more volumes.",
+                          "description": "Why the pool is not `Ready`, when `state` alone does not explain it. Also why a `Ready`\npool accepts no new volumes.",
                           "nullable": true,
                           "type": "string"
                         },
@@ -108,7 +109,7 @@
                           "type": "string"
                         },
                         "quota": {
-                          "description": "Volumes of the pool are limited by project quota.",
+                          "description": "Whether project quota limits the volumes of the pool.",
                           "type": "boolean"
                         },
                         "state": {
@@ -137,18 +138,18 @@
                     "type": "array"
                   },
                   "reportedAt": {
-                    "description": "When the agent wrote this report, RFC 3339. The controller places nothing on a node whose\nreport is old: its agent is not running.",
+                    "description": "When the agent wrote this report, RFC 3339. The controller does not place volumes on a\nnode whose report is old, because the agent of that node is not running.",
                     "format": "date-time",
                     "nullable": true,
                     "type": "string"
                   },
                   "transferAddress": {
-                    "description": "Where the agent serves volumes to the agents of other nodes, `host:port`.",
+                    "description": "Address where the agent serves volumes to the agents of other nodes, as `host:port`.",
                     "nullable": true,
                     "type": "string"
                   },
                   "transferCertificate": {
-                    "description": "Certificate of the agent, PEM: the agents of two nodes recognise each other by what\ntheir LocalPathNodes say.",
+                    "description": "Certificate of the agent in PEM format. The agents of two nodes authenticate each other\nwith the certificates in their `LocalPathNode` objects.",
                     "nullable": true,
                     "type": "string"
                   }

@@ -1,12 +1,16 @@
-//! What Kubernetes says of a volume, kept in line with its record.
+//! Keeps the Kubernetes objects of a volume, its claim and its PersistentVolume, consistent with
+//! its `LocalPathVolume`.
 //!
 //! A claim cannot change its `storageClassName`, and a PersistentVolume cannot change its
-//! `volumeAttributes`: after a change of StorageClass both name the one of before. Labels on both
-//! say what the volume is of, see [`labels`]. And for a cluster whose objects have to name it,
-//! the PersistentVolume of a volume that has none is made on request, see [`recreate`]: the
-//! claim and the PersistentVolume are removed, and made again around the data.
+//! `volumeAttributes`. So after a change of StorageClass both objects still name the old
+//! StorageClass. The controller puts labels on both objects that say which StorageClass and pool
+//! the volume has now, see [`labels`].
 //!
-//! Everything the driver decides goes by the record of the volume, never by the labels.
+//! Some clusters need objects that name the new StorageClass. For them the controller creates the
+//! PersistentVolume of a volume that has none, when it is asked to, see [`recreate`]: the claim and
+//! the PersistentVolume are deleted, and then created again around the same data.
+//!
+//! The driver makes every decision from the `LocalPathVolume`, never from these labels.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -22,16 +26,21 @@ use tokio::sync::{Notify, watch};
 
 use crate::{api, controller, events, restore, store};
 
-/// How long after a look the next one waits: many changes at once are one look.
+/// How long the loop waits after a pass before it starts the next one. Many changes that arrive
+/// together are handled in one pass.
 const PAUSE: Duration = Duration::from_secs(1);
-/// How long a look that could not do everything waits to be made again.
+/// How long the loop waits before it repeats a pass that could not do everything.
 const RETRY: Duration = Duration::from_secs(10);
 
-/// The labels an object that names StorageClass `named` has to have for `volume`: the
-/// StorageClass and the pool of the volume, when the volume is of another StorageClass than the
-/// object says; none when the two agree, or the record names no StorageClass.
+/// Returns the labels that an object must have for `volume`. `named` is the StorageClass that the
+/// object names.
 ///
-/// `None` while the volume is sent somewhere: its labels stay as they are until it is there.
+/// - `Some(Some((class, pool)))`: the volume has another StorageClass than the object names. The
+///   object must have the labels with the StorageClass and the pool of the volume.
+/// - `Some(None)`: the two agree, or `spec.storageClass` of the volume is not set. The object must
+///   have no labels.
+/// - `None`: the volume is being moved to another node or is changing its StorageClass. Its labels
+///   stay as they are until that is finished.
 pub fn labels(volume: &api::LocalPathVolume, named: Option<&str>) -> Option<Option<(String, String)>> {
     if volume.destination().is_some() {
         return None;
@@ -40,8 +49,9 @@ pub fn labels(volume: &api::LocalPathVolume, named: Option<&str>) -> Option<Opti
     Some(class.map(|class| (class.to_string(), volume.spec.pool.clone())))
 }
 
-/// The patch that brings the labels of an object, `current`, to `wanted`: the StorageClass and
-/// the pool, or neither. `None` when they are so already. No other label is touched.
+/// Returns the merge patch that changes the labels `current` of an object to `wanted`: the
+/// StorageClass and the pool, or neither of them. Returns `None` when the labels are already as
+/// wanted. The patch touches no other label.
 pub fn label_patch(
     current: Option<&BTreeMap<String, String>>,
     wanted: Option<&(String, String)>,
@@ -54,25 +64,26 @@ pub fn label_patch(
     Some(json!({"metadata": {"labels": {crate::class_label(): class, crate::pool_label(): pool}}}))
 }
 
-/// Whether the PersistentVolume of the volume is asked for: the annotation, with the value `true`.
+/// Returns whether the PersistentVolume of the volume is requested: the volume has the
+/// [`crate::recreate_request`] annotation with the value `true`.
 pub fn asked(volume: &api::LocalPathVolume) -> bool {
     let annotations = volume.metadata.annotations.as_ref();
     annotations.and_then(|all| all.get(crate::recreate_request())).is_some_and(|value| value == "true")
 }
 
-/// What is done about a volume whose PersistentVolume is asked for.
+/// What the controller does with a volume whose PersistentVolume is requested.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recreate {
-    /// It gets the PersistentVolume, and the request is taken off.
+    /// Create the PersistentVolume and remove the request.
     Make,
-    /// It has a PersistentVolume: nothing is made, and the request is taken off.
+    /// The volume has a PersistentVolume. Create nothing and remove the request.
     Has,
-    /// Not now, and why. The request stays.
+    /// Do nothing now. The string says why. The request stays.
     Wait(String),
 }
 
-/// What is done about `volume`, whose PersistentVolume is asked for. `migrated` is whether a
-/// migration that has not ended has the volume.
+/// Decides what to do with `volume`, whose PersistentVolume is requested. `migrated` says whether a
+/// migration that has not ended owns the volume.
 pub fn recreate(volume: &api::LocalPathVolume, has_persistent_volume: bool, migrated: bool) -> Recreate {
     if has_persistent_volume {
         return Recreate::Has;
@@ -91,29 +102,30 @@ pub fn recreate(volume: &api::LocalPathVolume, has_persistent_volume: bool, migr
         return wait("the volume is being migrated");
     }
     if volume.spec.claim.is_none() {
-        // Reserved for no claim, it would be bound by any claim that fits.
+        // A PersistentVolume that is reserved for no claim could be bound by any claim that fits.
         return wait("the volume has no claim on record: its PersistentVolume would be anybody's, make it by hand");
     }
     Recreate::Make
 }
 
-/// The claims that have the label of a StorageClass, as a watch of them shows: few, and a claim
-/// that loses the label is seen to leave.
+/// The claims that have the StorageClass label, kept up to date by a watch. There are few of them,
+/// and the watch reports a claim that loses the label as deleted.
 type Labelled = reflector::Store<PersistentVolumeClaim>;
 
-/// What a look at a claim that is not among the labelled ones has found for a PersistentVolume:
-/// no claim, or one that needs no labels. Kept by the name of the PersistentVolume with its
-/// version and the labels that were asked about, and not looked at again while both stand: a
-/// claim does not change the StorageClass it names.
+/// The PersistentVolumes whose claim the controller has already fetched, because the claim was not
+/// among the labelled ones, and found nothing to do: there is no bound claim, or the claim needs no
+/// labels. The key is the name of the PersistentVolume. The value is its resource version and the
+/// labels that were wanted for it. While both are the same, the controller does not fetch the claim
+/// again: a claim cannot change the StorageClass that it names.
 type Settled = HashMap<String, (Option<String>, (String, String))>;
 
-/// Runs until the process is stopped, in the replica that leads. Should two replicas run it for
-/// a moment, nothing is lost: a label that is there and a PersistentVolume that exists change
-/// nothing.
+/// Runs until the process stops, and works only in the leading replica. If two replicas run it for
+/// a moment, nothing breaks: setting a label that is already set, or creating a PersistentVolume
+/// that already exists, changes nothing.
 ///
-/// Nothing is asked of the API server to find what to do: the volumes, the PersistentVolumes and
-/// the migrations are the caches of the controller, the labelled claims a watch of its own, and
-/// a change of any of them is what starts a look.
+/// A pass sends no request to the API server to find out what to do. It reads the volumes, the
+/// PersistentVolumes and the migrations from the caches of the controller, and the labelled claims
+/// from a watch of its own. A change in any of them starts a pass.
 pub async fn run(
     client: kube::Client,
     watched: store::Watched,
@@ -122,7 +134,8 @@ pub async fn run(
 ) {
     let labelled = follow_labelled(client.clone(), watched.changed.clone());
     let _ = labelled.wait_until_ready().await;
-    // What was said last of each request that waits, by the uid of its volume: said once.
+    // The reason that was last reported for each request that waits, by the uid of its volume. A
+    // reason is reported once.
     let mut waiting: HashMap<String, String> = HashMap::new();
     let mut settled = Settled::new();
     loop {
@@ -130,7 +143,8 @@ pub async fn run(
             return;
         }
         if pass(&client, &watched, &labelled, &events, &mut waiting, &mut settled).await {
-            // The watches have told of everything that changes what there is to do.
+            // The pass did everything. The watches notify `changed` about every change that can
+            // create new work, so wait for that.
             watched.changed.notified().await;
             tokio::time::sleep(PAUSE).await;
         } else {
@@ -139,8 +153,8 @@ pub async fn run(
     }
 }
 
-/// Watches the claims of the cluster that have the label of a StorageClass, and tells `changed`
-/// of each that comes, changes or leaves.
+/// Watches the claims of the cluster that have the StorageClass label, and returns the cache of
+/// them. Notifies `changed` when such a claim appears, changes or disappears.
 fn follow_labelled(client: kube::Client, changed: Arc<Notify>) -> Labelled {
     let (labelled, feed) = reflector::store();
     let claims = Api::<PersistentVolumeClaim>::all(client);
@@ -158,8 +172,8 @@ fn follow_labelled(client: kube::Client, changed: Arc<Notify>) -> Labelled {
     labelled
 }
 
-/// One look at every volume. Whether all of it was done: what was not is done again later,
-/// with no change to wait for.
+/// Makes one pass over every volume. Returns `true` when everything was done. After `false` the
+/// caller repeats the pass later, without waiting for a change.
 async fn pass(
     client: &kube::Client,
     watched: &store::Watched,
@@ -195,7 +209,8 @@ async fn pass(
     done
 }
 
-/// Brings the labels of the PersistentVolume of `volume` and of the claim bound to it in line.
+/// Sets or removes the labels of the PersistentVolume of `volume` and of the claim that is bound to
+/// it, so that they match the volume.
 async fn mark(
     client: &kube::Client,
     labelled: &Labelled,
@@ -210,7 +225,8 @@ async fn mark(
         return Ok(());
     };
     let patch = label_patch(persistent_volume.metadata.labels.as_ref(), wanted.as_ref());
-    // The claim that is bound to this PersistentVolume, not one of its name that is not.
+    // Accept only the claim that is bound to this PersistentVolume, not another claim with the same
+    // name.
     let bound =
         |claim: &PersistentVolumeClaim| claim.spec.as_ref().and_then(|spec| spec.volume_name.as_deref()) == Some(name);
     let reference = spec.and_then(|spec| spec.claim_ref.as_ref());
@@ -218,7 +234,7 @@ async fn mark(
     let seen = reference
         .and_then(|(namespace, claim)| labelled.get(&ObjectRef::new(claim).within(namespace)))
         .filter(|claim| bound(claim));
-    // Nothing has, and nothing is to have, the labels.
+    // No object has the labels, and no object needs them.
     if wanted.is_none() && patch.is_none() && seen.is_none() {
         settled.remove(name);
         return Ok(());
@@ -228,7 +244,7 @@ async fn mark(
         let patch = Patch::Merge(patch.clone());
         async move { persistent_volumes.patch(name, &PatchParams::default(), &patch).await.map(|_| ()) }
     };
-    // The PersistentVolume gets the labels first and loses them last.
+    // The PersistentVolume gets the labels before the claim and loses them after the claim.
     if let (Some(patch), Some(_)) = (&patch, &wanted) {
         put(patch).await?;
     }
@@ -238,7 +254,8 @@ async fn mark(
         let looked = wanted.clone().map(|wanted| (version, wanted));
         let claim = match seen {
             Some(claim) => Some(claim),
-            // Looked at before, and neither the PersistentVolume nor the volume has changed.
+            // The claim was fetched before, and neither the PersistentVolume nor the wanted labels
+            // have changed since.
             None if looked.is_some() && settled.get(name) == looked.as_ref() => None,
             None => claims.get_opt(claim_name).await?.filter(|claim| bound(claim)).map(Arc::new),
         };
@@ -269,7 +286,8 @@ async fn mark(
     Ok(())
 }
 
-/// Answers the request for the PersistentVolume of `volume`.
+/// Handles the request for the PersistentVolume of `volume`: creates the PersistentVolume and
+/// removes the request, or reports why the request waits.
 async fn answer(
     client: &kube::Client,
     events: &events::Events,
@@ -295,7 +313,8 @@ async fn answer(
             let persistent_volumes: Api<PersistentVolume> = Api::all(client.clone());
             match persistent_volumes.create(&PostParams::default(), &persistent_volume).await {
                 Ok(_) => true,
-                // One of the name is there after all: made meanwhile, or of another driver.
+                // A PersistentVolume with this name exists after all: it was created in the
+                // meantime, or it belongs to another driver.
                 Err(kube::Error::Api(status)) if status.is_already_exists() => false,
                 Err(e) => return Err(e),
             }
@@ -324,8 +343,8 @@ async fn answer(
 mod tests {
     use super::*;
 
-    /// A ready volume of StorageClass `class` in pool `default`, on node a with its data, with a
-    /// claim on record.
+    /// A ready volume with StorageClass `class` in the pool `default`. Its data is on node `a`, and
+    /// its spec names a claim.
     fn volume(class: Option<&str>) -> api::LocalPathVolume {
         let spec = json!({
             "pool": "default", "sizeBytes": 1 << 30, "node": "a", "dirMode": "0770", "storageClass": class,
@@ -346,9 +365,9 @@ mod tests {
 
     #[test]
     fn volume_that_is_of_the_storage_class_its_objects_name_has_no_labels() {
-        // A volume that never changed.
+        // A volume whose StorageClass never changed.
         assert_eq!(labels(&volume(Some("local")), Some("local")), Some(None));
-        // One whose claim was not known when it was made says nothing of a StorageClass.
+        // A volume that was created when its claim was not known has no StorageClass in its spec.
         assert_eq!(labels(&volume(None), Some("local")), Some(None));
         assert_eq!(labels(&volume(None), None), Some(None));
     }
@@ -358,9 +377,9 @@ mod tests {
         let mut changed = volume(Some("local-thin-pinned"));
         changed.spec.pool = "thin".into();
         assert_eq!(labels(&changed, Some("local-path-floating")), both("local-thin-pinned", "thin"));
-        // An object that names no StorageClass does not name this one.
+        // An object that names no StorageClass does not name the StorageClass of the volume.
         assert_eq!(labels(&changed, None), both("local-thin-pinned", "thin"));
-        // Made again for the volume, the objects name what it is of.
+        // Objects that were created again for the volume name the StorageClass it has.
         assert_eq!(labels(&changed, Some("local-thin-pinned")), Some(None));
     }
 
@@ -382,15 +401,17 @@ mod tests {
                 .into()
         };
         let put = json!({"metadata": {"labels": {class: "fast", pool: "ssd"}}});
-        // Put on an object that has none, and on one somebody took one off.
+        // Set on an object that has no labels, and on an object from which somebody removed one of
+        // them.
         assert_eq!(label_patch(None, Some(&wanted)), Some(put.clone()));
         let one: BTreeMap<String, String> = [(class.to_string(), "fast".to_string())].into();
         assert_eq!(label_patch(Some(&one), Some(&wanted)), Some(put.clone()));
-        // Brought to what the volume is of now.
+        // Changed to the StorageClass and the pool that the volume has now.
         assert_eq!(label_patch(Some(&labelled("slow", "hdd")), Some(&wanted)), Some(put));
-        // Kept.
+        // Left as they are.
         assert_eq!(label_patch(Some(&labelled("fast", "ssd")), Some(&wanted)), None);
-        // Removed when the names agree: the two keys, and nothing else.
+        // Removed when the object names the StorageClass of the volume: the two keys, and nothing
+        // else.
         let removed = json!({"metadata": {"labels": {class: null, pool: null}}});
         assert_eq!(label_patch(Some(&labelled("fast", "ssd")), None), Some(removed));
         let others: BTreeMap<String, String> = [("app".to_string(), "db".to_string())].into();
@@ -416,8 +437,9 @@ mod tests {
     fn ready_volume_with_a_claim_on_record_and_no_persistent_volume_gets_one() {
         let volume = volume(Some("local-thin-pinned"));
         assert_eq!(recreate(&volume, false, false), Recreate::Make);
-        // The one a volume brought back gets: of the StorageClass the volume is of, kept when
-        // released, reserved for the claim on record by its name.
+        // The same PersistentVolume that a restored volume gets: it has the StorageClass of the
+        // volume and the reclaim policy `Retain`, and it is reserved by name for the claim in the
+        // spec.
         let spec = restore::persistent_volume(&volume).unwrap().spec.unwrap();
         assert_eq!(spec.storage_class_name.as_deref(), Some("local-thin-pinned"));
         assert_eq!(spec.persistent_volume_reclaim_policy.as_deref(), Some("Retain"));
@@ -430,7 +452,7 @@ mod tests {
 
     #[test]
     fn volume_that_has_a_persistent_volume_gets_no_other() {
-        // Whatever else is true of it: the request is taken off.
+        // Whatever else is true for the volume, the request is removed.
         let mut lost = volume(Some("local"));
         lost.status.as_mut().unwrap().phase = Some(api::Phase::Lost);
         for volume in [volume(Some("local")), lost] {
@@ -462,7 +484,7 @@ mod tests {
         deleted.metadata.deletion_timestamp = Some(api::time(1));
         waits(&deleted, false, "being deleted");
 
-        // A migration has it, or it is on its way to a node.
+        // A migration owns the volume, or the volume is being moved to a node.
         waits(&volume(Some("local")), true, "being migrated");
         let mut sent = volume(Some("local"));
         sent.spec.node = "b".into();

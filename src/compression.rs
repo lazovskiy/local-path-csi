@@ -1,12 +1,13 @@
-//! Compression of a volume on its way between two agents.
+//! Compression of the data of a volume while one agent sends it to another.
 //!
-//! rsync sends files as they are, and TLS compresses nothing. The agent that holds the data
-//! therefore packs what its rsync writes (zstd, one frame for a pass over the volume), and the
-//! receiving agent unpacks it for its own rsync. Only that direction is packed: the other one
-//! carries a few bytes of requests.
+//! rsync sends files as they are, and TLS does not compress. So the agent that has the data
+//! compresses the output of its rsync with zstd, as one frame per pass over the volume. The
+//! receiving agent decompresses it and gives it to its own rsync. Only this direction is
+//! compressed. The other direction carries only a few bytes of requests.
 //!
-//! The stream of rsync is a dialogue, so nothing may wait inside the packer for more input:
-//! whatever was read is on the wire before the next read blocks.
+//! The stream of rsync is a dialogue: each side waits for answers. So the compressor must never
+//! keep bytes while it waits for more input. Everything that was read is sent to the network before
+//! the next read blocks.
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,13 +17,14 @@ use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zstd::stream::raw::{Decoder, Encoder, InBuffer, Operation, OutBuffer};
 
-/// The name of zstd in the conversation of two agents.
+/// The name of zstd in the protocol between two agents.
 pub const ZSTD: &str = "zstd";
 
-/// Levels below zero trade ratio for speed; the ones above 19 take memory no agent should.
+/// The zstd levels that are allowed. Levels below zero are faster and compress less. Levels above
+/// 19 need more memory than an agent should use.
 pub const ZSTD_LEVELS: std::ops::RangeInclusive<i32> = -7..=19;
 
-/// How the node that holds the data packs what it sends.
+/// How the node that has the data compresses what it sends.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Compression {
@@ -31,12 +33,13 @@ pub enum Compression {
     Zstd,
 }
 
-/// What came through for a volume, counted on the receiving node.
+/// Counters of the data that arrived for a volume. The receiving node counts them.
 #[derive(Default, Debug)]
 pub struct Traffic {
-    /// Bytes of the stream of rsync: what the copy would have taken of the network as it is.
+    /// Bytes of the stream of rsync. Without compression, the copy would have used this many bytes
+    /// of the network.
     pub uncompressed: AtomicU64,
-    /// Bytes that crossed the network.
+    /// Bytes that were sent over the network.
     pub compressed: AtomicU64,
 }
 
@@ -46,31 +49,33 @@ impl Traffic {
         self.compressed.fetch_add(compressed as u64, Ordering::Relaxed);
     }
 
-    /// Uncompressed and compressed bytes so far.
+    /// Returns the uncompressed and the compressed bytes so far.
     pub fn totals(&self) -> (u64, u64) {
         (self.uncompressed.load(Ordering::Relaxed), self.compressed.load(Ordering::Relaxed))
     }
 }
 
-/// Bytes handled in one step: large enough for the packer to see repetitions across writes of
-/// rsync, small enough to be nothing next to the memory of an agent.
+/// How many bytes are handled in one step. This is large enough for the compressor to find
+/// repetitions across several writes of rsync, and very small next to the memory of an agent.
 const CHUNK: usize = 256 << 10;
 
-/// Waits for bytes, then takes the ones that are there already as well. Zero is the end.
+/// Waits until some bytes arrive, then also takes the bytes that are already there, without
+/// waiting. Returns how many bytes are in `buffer`. Zero means the end of the stream.
 async fn gather<R: AsyncRead + Unpin>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
     let mut filled = reader.read(buffer).await?;
     while filled > 0 && filled < buffer.len() {
         match reader.read(&mut buffer[filled..]).now_or_never() {
             Some(Ok(more)) if more > 0 => filled += more,
             Some(Err(e)) => return Err(e),
-            // Nothing more for now, or the end: the next call reports it.
+            // No more bytes for now, or the end of the stream. The next call reports the end.
             _ => break,
         }
     }
     Ok(filled)
 }
 
-/// Sends `reader` to `writer` packed with zstd at `level`, to the end of `reader`.
+/// Reads `reader` to its end, compresses it with zstd at `level`, and writes the result to
+/// `writer`.
 pub async fn pack<R, W>(reader: &mut R, writer: &mut W, level: i32, traffic: &Traffic) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -84,10 +89,11 @@ where
         let mut source = InBuffer::around(&input[..filled]);
         loop {
             let mut target = OutBuffer::around(&mut output[..]);
-            // What the encoder still holds back after this step.
+            // How much the encoder still holds after this step. Zero ends the loop.
             let held = if source.pos < filled {
                 encoder.run(&mut source, &mut target)?;
-                // Fed: what it kept is asked for by the flush that follows.
+                // The encoder took input. Go round again: the flush of the next round gets what it
+                // kept.
                 1
             } else if filled == 0 {
                 encoder.finish(&mut target, true)?
@@ -109,8 +115,9 @@ where
     }
 }
 
-/// Sends what [`pack`] wrote into `reader` to `writer` as it was, to the end of `reader`. A
-/// stream that ends before the packer has finished it is an error.
+/// Reads from `reader` what [`pack`] wrote, to the end of `reader`, decompresses it, and writes the
+/// original bytes to `writer`. Fails with `UnexpectedEof` when the stream ends before the
+/// compressor has finished it.
 pub async fn unpack<R, W>(reader: &mut R, writer: &mut W, traffic: &Traffic) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -119,7 +126,7 @@ where
     let mut decoder = Decoder::new()?;
     let mut input = vec![0u8; CHUNK];
     let mut output = vec![0u8; CHUNK];
-    // Whether the stream may end here: nothing has come yet, or its frame is complete.
+    // True when the stream may end here: no bytes have arrived yet, or the frame is complete.
     let mut whole = true;
     loop {
         let filled = gather(reader, &mut input).await?;
@@ -133,14 +140,16 @@ where
             let consumed = source.pos;
             let expects = decoder.run(&mut source, &mut target)?;
             let unpacked = target.pos();
-            // A step that had nothing to do says how much the next frame would need, not
-            // whether this one is complete.
+            // When a step had nothing to do, the decoder returns how much the next frame would
+            // need, not whether this frame is complete. So `whole` changes only after a step that
+            // read or wrote something.
             if source.pos > consumed || unpacked > 0 {
                 whole = expects == 0;
             }
             writer.write_all(&output[..unpacked]).await?;
             traffic.add(unpacked, 0);
-            // A buffer filled to the brim may have left more inside the decoder.
+            // When the output buffer is completely full, the decoder may have more output. Run it
+            // again.
             if source.pos == filled && unpacked < output.len() {
                 break;
             }
@@ -150,7 +159,7 @@ where
     if whole { Ok(()) } else { Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the packed stream was cut short")) }
 }
 
-/// Sends `reader` to `writer` as it is, to the end of `reader`.
+/// Reads `reader` to its end and writes it to `writer` without compression.
 pub async fn relay<R, W>(reader: &mut R, writer: &mut W, traffic: &Traffic) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -175,7 +184,7 @@ mod tests {
 
     use super::*;
 
-    /// Bytes no packer makes shorter.
+    /// Returns bytes that no compressor can make shorter.
     fn noise(length: usize) -> Vec<u8> {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         (0..length)
@@ -188,8 +197,8 @@ mod tests {
             .collect()
     }
 
-    /// Packs `data` on one side of a connection and unpacks it on the other. Returns what came
-    /// out, and what each side counted.
+    /// Compresses `data` on one side of a connection and decompresses it on the other side. Returns
+    /// the data that arrived, and the counters of each side.
     async fn through(data: Vec<u8>, level: i32) -> (Vec<u8>, (u64, u64), (u64, u64)) {
         let (mut wire_in, mut wire_out) = tokio::io::duplex(64 << 10);
         let (sent, received) = (Traffic::default(), Traffic::default());
@@ -205,7 +214,8 @@ mod tests {
 
     #[tokio::test]
     async fn what_is_packed_comes_out_as_it_went_in() {
-        // Text that repeats, then noise, then a long run of one byte: larger than one step.
+        // Text that repeats, then noise, then a long run of one byte. Together they are larger than
+        // one step.
         let mut data = b"the quick brown fox jumps over the lazy dog\n".repeat(20_000);
         data.extend(noise(700_000));
         data.extend(vec![0u8; 1 << 20]);
@@ -237,7 +247,7 @@ mod tests {
         assert_eq!((sent.0, received.0), (0, 0));
     }
 
-    /// rsync waits for the answer to what it has just said: bytes must not sit in the packer.
+    /// rsync waits for the answer to what it has just sent, so no bytes may stay in the compressor.
     #[tokio::test]
     async fn every_message_arrives_while_the_stream_stays_open() {
         let (mut plain_in, mut plain_out) = tokio::io::duplex(1024);
@@ -265,8 +275,8 @@ mod tests {
         unpacking.abort();
     }
 
-    /// The end of a stream is told from a cut by asking the decoder; it must be asked the right
-    /// moment also when the last bytes fill a step to the brim.
+    /// `unpack` asks the decoder whether a stream has ended or was cut short. It must ask at the
+    /// right moment also when the last bytes fill a step exactly.
     #[tokio::test]
     async fn stream_whose_end_falls_on_the_edge_of_a_step_ends_well() {
         for length in [CHUNK / 2, CHUNK, 2 * CHUNK, 3 * CHUNK] {
@@ -290,7 +300,7 @@ mod tests {
         let cut = &packed[..packed.len() / 2];
         let error = unpack(&mut &cut[..], &mut Vec::new(), &Traffic::default()).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-        // What is not a packed stream at all.
+        // Data that is not a compressed stream at all.
         assert!(unpack(&mut &b"rsync speaks here"[..], &mut Vec::new(), &Traffic::default()).await.is_err());
     }
 

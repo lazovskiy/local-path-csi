@@ -1,4 +1,4 @@
-//! CSI Node service: makes a volume appear at the path the kubelet hands to the pod.
+//! CSI Node service. It mounts a volume at the path that the kubelet gives to the pod.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -16,8 +16,9 @@ use crate::{api, backend, config, controller, csi, mount, pool};
 pub struct NodeService {
     node_name: String,
     pools: backend::Pools,
-    /// Where the volumes are read from before one is published; `None` publishes whatever
-    /// volume the pool has, without asking where it belongs.
+    /// The API client that reads the `LocalPathVolume` of a volume before the volume is published.
+    /// With `None` the service publishes any volume that the pool has, and does not check which
+    /// node the volume belongs to.
     records: Option<kube::Api<api::LocalPathVolume>>,
 }
 
@@ -26,19 +27,24 @@ impl NodeService {
         Self { node_name, pools: backend::Pools::new(&config), records: None }
     }
 
-    /// Publishes a volume only where the cluster says it is and has to be: see [`fence`].
+    /// Makes the service check the `LocalPathVolume` of a volume before it publishes the volume.
+    /// See [`fence`].
     pub fn fenced(self, records: kube::Api<api::LocalPathVolume>) -> Self {
         Self { records: Some(records), ..self }
     }
 }
 
-/// The pool of the volume `name` when this node, `node`, may give it to a pod: the data of the
-/// volume is here, and the volume is not sent to another node. `record` is the volume as the API
-/// server has it now.
+/// Checks that this node, `node`, may give the volume `name` to a pod, and returns the pool of the
+/// volume. `record` is the `LocalPathVolume` as the API server has it now.
 ///
-/// The cache of the agent is not asked: a volume that has just been sent elsewhere must not be
-/// mounted here while its last copy is read, or the copy would miss what the pod writes. A pod
-/// that comes back to a node the volume has left does not start, whatever placed it there.
+/// The node may publish the volume when the data of the volume is on this node, the volume is not
+/// being moved to another node, and the volume is not changing its StorageClass. The function fails
+/// with `NotFound` when there is no record, and with `FailedPrecondition` in the other cases.
+///
+/// The caller reads the record from the API server and not from the cache of the agent. When a
+/// volume has just started to move to another node, it must not be mounted here while the other
+/// node reads its last copy. Otherwise the copy would miss what the pod writes. A pod that returns
+/// to a node that the volume has left does not start, whatever scheduled it there.
 pub fn fence<'a>(record: Option<&'a api::LocalPathVolume>, name: &str, node: &str) -> Result<&'a str, Status> {
     let Some(volume) = record else {
         return Err(Status::not_found(format!("volume {name} does not exist")));
@@ -58,9 +64,10 @@ pub fn fence<'a>(record: Option<&'a api::LocalPathVolume>, name: &str, node: &st
     Ok(&volume.spec.pool)
 }
 
-/// Makes `capability`, what a request asks of the mount of a volume, ask for the mount options
-/// of `record`, when the volume has a filesystem of the driver. A pool of directories mounts
-/// nothing of its own, and a block volume has no mount.
+/// Replaces the mount options in `capability` with `spec.mountOptions` of `record`. `capability` is
+/// the volume capability of a publish request. The function does this only when the driver made the
+/// filesystem of the volume (`spec.fsType` is set). It changes nothing for a directory pool, which
+/// mounts no filesystem of its own, and for a block volume, which has no mount.
 fn as_recorded(record: Option<&api::LocalPathVolume>, capability: Option<&mut csi::VolumeCapability>) {
     let kept = record.filter(|volume| volume.spec.fs_type.is_some());
     let asked = capability.and_then(|capability| capability.access_type.as_mut());
@@ -73,19 +80,20 @@ fn internal(what: &str, path: &str, error: std::io::Error) -> Status {
     Status::internal(format!("{what} {path}: {error}"))
 }
 
-/// What it takes for `target` to show a volume.
+/// What `publish` must do so that `target` shows the volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Publish {
-    /// Nothing is mounted there: the volume is to be mounted, as a bind mount of its directory
-    /// or as a mount of its device.
+    /// Nothing is mounted at `target`. The volume must be mounted: as a bind mount of its
+    /// directory, or as a mount of its device.
     Bind,
-    /// The volume is mounted there as asked.
+    /// The volume is already mounted at `target` as requested.
     Nothing,
-    /// The volume is mounted there, writable when it has to be read-only or the other way round.
+    /// The volume is mounted at `target`, but it is writable when it must be read-only, or the
+    /// reverse. The value is the read-only state to set.
     SetReadOnly(bool),
 }
 
-/// Something else is mounted where a volume has to appear.
+/// Something other than the volume is mounted at the path where the volume must appear.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{} is mounted and does not show {}", .target.display(), .volume.display())]
 struct Occupied {
@@ -94,11 +102,13 @@ struct Occupied {
     volume: PathBuf,
 }
 
-/// Decides what to do about `target`, where the volume that a pod is given as `source` has to
-/// appear; `shown_at` is where the volume is mounted now. The kubelet repeats its call after a
-/// restart of the agent, and a mount made by an earlier call is still there; but a path that is
-/// mounted is not yet a path that shows the volume, the way it was asked for. `Err` when
-/// something else is mounted there: that is not touched.
+/// Decides what to do with `target`, the path where the pod must see the volume `source`.
+/// `shown_at` lists the paths where the volume is mounted now.
+///
+/// The kubelet repeats its call after the agent restarts, and the mount of the earlier call still
+/// exists. But a mounted path does not prove that it shows this volume, or that it has the
+/// requested read-only state, so the function checks both. It returns `Err` when something else is
+/// mounted at `target`. The caller does not touch that mount.
 fn plan_for(
     mountinfo: &str,
     shown_at: &[PathBuf],
@@ -113,15 +123,16 @@ fn plan_for(
     Ok(if mount.read_only == read_only { Publish::Nothing } else { Publish::SetReadOnly(read_only) })
 }
 
-/// [`plan_for`] a volume that is the directory `source`: it is mounted where its directory is
-/// bound, which is what a pool of directories answers for its volumes.
+/// Calls [`plan_for`] for a volume that is the directory `source`. Such a volume is mounted at the
+/// paths where its directory is bind-mounted. A directory pool reports the same paths for its
+/// volumes.
 #[cfg(test)]
 fn publish_plan(mountinfo: &str, source: &Path, target: &Path, read_only: bool) -> Result<Publish, Occupied> {
     plan_for(mountinfo, &pool::binds_of(mountinfo, source), source, target, read_only)
 }
 
-/// Whether `path` shows volume `volume` of this node: the volume of one of the pools is mounted
-/// there.
+/// Returns whether `path` shows the volume `volume` of this node: one of the pools has this volume
+/// mounted at `path`.
 fn published_at(pools: impl Into<backend::Pools>, mountinfo: &str, volume: &str, path: &Path) -> bool {
     let shows = |pool: &std::sync::Arc<dyn crate::backend::Backend>| {
         pool.valid_name(volume) && pool.mounted_at(mountinfo, volume).iter().any(|at| at == path)
@@ -129,10 +140,11 @@ fn published_at(pools: impl Into<backend::Pools>, mountinfo: &str, volume: &str,
     pools.into().iter().any(shows)
 }
 
-/// The statistics of the filesystem at the path of `request`, which is the volume as its pod
-/// sees it. A path the volume is not mounted at - it was unpublished, or never was there - is a
-/// plain directory, and its statistics would be the ones of the disk of the node, given out
-/// for the volume.
+/// Returns the statistics of the filesystem at the path of `request`. This path is the volume as
+/// its pod sees it. The function fails with `NotFound` when the path does not exist or the volume
+/// is not mounted at it. A path where the volume is not mounted (it was unpublished, or was never
+/// published there) is a plain directory. Its statistics would be those of the disk of the node,
+/// reported as the statistics of the volume.
 fn statistics(pools: &backend::Pools, request: &csi::NodeGetVolumeStatsRequest) -> Result<pool::Stats, Status> {
     let missing = |what: &'static str| {
         move |e: std::io::Error| match e.kind() {
@@ -140,7 +152,7 @@ fn statistics(pools: &backend::Pools, request: &csi::NodeGetVolumeStatsRequest) 
             _ => internal(what, &request.volume_path, e),
         }
     };
-    // The path as the kernel names it: mountinfo has no symbolic links in it.
+    // Resolve symbolic links first: the paths in mountinfo contain none.
     let path = std::fs::canonicalize(&request.volume_path).map_err(missing("resolve"))?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| internal("read", "mountinfo", e))?;
     if !published_at(pools.clone(), &mountinfo, &request.volume_id, &path) {
@@ -152,8 +164,8 @@ fn statistics(pools: &backend::Pools, request: &csi::NodeGetVolumeStatsRequest) 
     pool::stats(&path).map_err(missing("statfs"))
 }
 
-/// The size of the device at `path`, when `path` is a block device: a volume that is given to
-/// its pod as one has no filesystem to ask.
+/// Returns the size of the block device at `path`, or `None` when `path` is not a block device. A
+/// volume that its pod gets as a block device has no filesystem to ask for statistics.
 fn device_size(path: &Path) -> std::io::Result<Option<u64>> {
     use std::io::Seek;
     use std::os::unix::fs::FileTypeExt;
@@ -163,16 +175,21 @@ fn device_size(path: &Path) -> std::io::Result<Option<u64>> {
     std::fs::File::open(path)?.seek(std::io::SeekFrom::End(0)).map(Some)
 }
 
-/// Makes the volume of `request` appear at its target path. Everything here waits for a disk.
-/// Whether what a pool has as a volume is not the volume any more: its record has been handed
-/// over since (`moves` are those of the record), and the complete copy that is the volume now
-/// lies next to it (`arrived`), where the agent has not put it in its place yet. That happens
-/// only to a volume that changes its StorageClass inside one pool. A pod given the data of
-/// before would write what the volume is never to have, and keep the agent from the exchange.
+/// Returns whether the data that a pool has under the name of a volume is outdated and must not be
+/// published. This is so when two things hold. First, the record was handed over after this data
+/// was written: `moves` is the number of hand overs in the record, and the passport of the data has
+/// fewer. Second, the complete copy that is the volume now lies next to the data (`arrived`),
+/// because the agent has not put it in its place yet.
+///
+/// This happens only to a volume that changes its StorageClass inside one pool. A pod that got the
+/// old data would write data that the volume must never have. It would also prevent the agent from
+/// replacing the old data with the copy.
 fn superseded(arrived: bool, passport: Option<&api::Passport>, moves: u64) -> bool {
     arrived && crate::agent::age(passport, moves) == crate::agent::Standing::Older
 }
 
+/// Makes the volume of `request` appear at its target path. Every step here waits for a disk, so
+/// the caller runs this function on a blocking thread.
 fn publish(
     pools: &backend::Pools,
     node_name: &str,
@@ -181,8 +198,8 @@ fn publish(
     moves: Option<u64>,
 ) -> Result<(), Status> {
     let volume = &request.volume_id;
-    // Before anything is looked for on the disk: only a pool of devices has a volume to give
-    // as one.
+    // Check this before anything is read from the disk: only a pool whose volumes are devices can
+    // give a volume to a pod as a block device.
     let block = request.volume_capability.as_ref().is_some_and(controller::is_block);
     if block && !pools.get(pool_name).is_some_and(|pool| pool.blocks().is_some()) {
         return Err(Status::invalid_argument(format!(
@@ -197,15 +214,16 @@ fn publish(
         let passport = || pool.passport(volume).ok().and_then(|json| api::Passport::parse(&json));
         let arrived = pool.arrived(volume).map_err(|e| internal("look for the copy of", volume, e))?;
         if superseded(arrived, passport().as_ref(), moves) {
-            // The kubelet asks again, and by then the agent has made the copy the volume.
+            // The kubelet retries the call. By then the agent has put the copy in the place of the
+            // volume.
             return Err(Status::failed_precondition(format!(
                 "volume {volume} in pool {pool_name:?} on node {node_name} is the data of before its last hand over: its copy is not put in its place yet"
             )));
         }
     }
-    // What is asked of the mount: for a filesystem of the driver the options of the record,
-    // put into the request above, otherwise those of the PersistentVolume. A pool of directories
-    // mounts nothing of its own, and does not look at it.
+    // The mount options. For a filesystem that the driver made, they are the options of the record:
+    // `node_publish_volume` has already put them into the request. Otherwise they are the options
+    // of the PersistentVolume. A directory pool mounts no filesystem of its own and ignores them.
     let options: &[String] = match request.volume_capability.as_ref().and_then(|c| c.access_type.as_ref()) {
         Some(csi::volume_capability::AccessType::Mount(mount)) => &mount.mount_flags,
         _ => &[],
@@ -241,8 +259,8 @@ fn publish(
     Ok(())
 }
 
-/// Makes the file a device is bound at, when it is not there: the kubelet makes the directory
-/// above it at most.
+/// Creates the file that a device is bound at, when the file does not exist. The kubelet creates at
+/// most the directory above it.
 fn device_place(target: &Path) -> std::io::Result<()> {
     if let Some(above) = target.parent() {
         std::fs::create_dir_all(above)?;
@@ -250,19 +268,19 @@ fn device_place(target: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new().create(true).append(true).open(target).map(drop)
 }
 
-/// Removes what a volume was shown at, once nothing is mounted there: a directory, or the file
-/// a device was bound at. The kernel removes neither while something is still mounted at it.
+/// Removes the path where a volume was shown, after it is unmounted: a directory, or the file that
+/// a device was bound at. The kernel removes neither of them while something is mounted there.
 fn remove_place(target: &Path) -> std::io::Result<()> {
     let is_file = std::fs::symlink_metadata(target).is_ok_and(|found| found.file_type().is_file());
-    // remove_dir, not remove_dir_all: if the unmount silently left the volume in place, its
-    // data must survive.
+    // Use remove_dir, not remove_dir_all: if the unmount silently left the volume mounted, its data
+    // must survive.
     match if is_file { std::fs::remove_file(target) } else { std::fs::remove_dir(target) } {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-/// Takes the volume away from the target path of `request`, and the path with it.
+/// Unmounts the volume from the target path of `request` and removes the path.
 fn unpublish(request: &csi::NodeUnpublishVolumeRequest) -> Result<(), Status> {
     let target = Path::new(&request.target_path);
     mount::unmount(target).map_err(|e| internal("unmount", &request.target_path, e))?;
@@ -296,8 +314,9 @@ impl node_server::Node for NodeService {
         let capability = |kind: rpc::Type| csi::NodeServiceCapability {
             r#type: Some(node_service_capability::Type::Rpc(node_service_capability::Rpc { r#type: kind.into() })),
         };
-        // The second one is what the controller declares too: the kubelet asks the node how to
-        // name the access mode of a ReadWriteOncePod claim.
+        // The controller declares `SingleNodeMultiWriter` too. The node must declare it as well,
+        // because the kubelet asks the node how to name the access mode of a ReadWriteOncePod
+        // claim.
         let capabilities = vec![capability(rpc::Type::GetVolumeStats), capability(rpc::Type::SingleNodeMultiWriter)];
         Ok(Response::new(csi::NodeGetCapabilitiesResponse { capabilities }))
     }
@@ -310,22 +329,27 @@ impl node_server::Node for NodeService {
         if request.volume_id.is_empty() || request.target_path.is_empty() {
             return Err(Status::invalid_argument("volume id and target path are required"));
         }
-        // The mount options of a PersistentVolume are not looked at here: a volume made before
-        // they were refused at its creation was published without them and still is.
+        // The mount options of the PersistentVolume are not checked here. Volume creation refuses
+        // them now, but a volume that was created before that check existed may have them. Such a
+        // volume was published without them, and it still is.
         let context = request.volume_context.get(controller::CONTEXT_POOL).cloned().unwrap_or_default();
-        // From before the volume is read until it is mounted: the node that is sent the volume
-        // reads its last copy under the same lock, and so either sees this mount or is seen here.
+        // Hold the lock of the volume from before the record is read until the volume is mounted.
+        // This agent takes the same lock when it lets the target node of a move read the last copy
+        // of the volume. So either that node sees this mount, or this call sees that the volume is
+        // being moved.
         let _giving_out_waits = crate::locks::volume(&request.volume_id).await;
         let (pool, moves) = match &self.records {
             None => (context, None),
             Some(records) => {
-                // An API server that cannot be asked gives no permission: the kubelet asks again.
+                // If the API server cannot be asked, the volume is not published. The kubelet
+                // retries the call.
                 let read = records.get_opt(&request.volume_id).await;
                 let record = read.map_err(|e| Status::unavailable(format!("Kubernetes API: {e}")))?;
                 let pool = fence(record.as_ref(), &request.volume_id, &self.node_name)?.to_string();
-                // A filesystem of the driver is mounted with the options of the record. Those of
-                // the request are of the PersistentVolume, which never changes, and the volume
-                // may be of another StorageClass than the one it was made for.
+                // A filesystem that the driver made is mounted with the mount options of the
+                // record. The options in the request come from the PersistentVolume, which never
+                // changes. The volume may now have another StorageClass than the one it was created
+                // with.
                 as_recorded(record.as_ref(), request.volume_capability.as_mut());
                 (pool, record.as_ref().map(api::LocalPathVolume::moves))
             }
@@ -363,14 +387,15 @@ impl node_server::Node for NodeService {
             used: used as i64,
         };
         let measured = crate::blocking(move || {
-            // After the path is known to show the volume: what the filesystem of `/dev` has
-            // is not what a device has.
+            // Call `statistics` first: it checks that the path shows the volume. For a block device
+            // its numbers are not used, because they describe the filesystem that holds the device
+            // file (`/dev`), not the device.
             let stats = statistics(&pools, &request)?;
             let size = device_size(Path::new(&request.volume_path));
             Ok::<_, Status>((stats, size.map_err(|e| internal("measure", &request.volume_path, e))?))
         });
         let usage = match measured.await? {
-            // A device says how large it is, and nothing of what is written on it.
+            // A block device reports only its size. How much of it is written is not known.
             (_, Some(size)) => vec![csi::VolumeUsage {
                 unit: volume_usage::Unit::Bytes.into(),
                 total: size as i64,
@@ -430,14 +455,16 @@ mod tests {
             Some(volume_capability::AccessType::Mount(mount)) => mount.mount_flags.clone(),
             _ => Vec::new(),
         };
-        // The PersistentVolume names the options of the StorageClass the volume was made for.
+        // The PersistentVolume has the mount options of the StorageClass that the volume was
+        // created with. The options of the record replace them.
         let mut asked = mount(&["noatime"]);
         as_recorded(Some(&volume(serde_json::json!({"fsType": "ext4", "mountOptions": ["nodev"]}))), Some(&mut asked));
         assert_eq!(flags(&asked), ["nodev"]);
         let mut asked = mount(&["noatime"]);
         as_recorded(Some(&volume(serde_json::json!({"fsType": "ext4"}))), Some(&mut asked));
         assert!(flags(&asked).is_empty());
-        // A directory is not mounted by the driver: what is asked is left to be refused or not.
+        // The driver mounts no filesystem for a directory volume. The requested options stay as
+        // they are, and the code that mounts the volume decides whether to refuse them.
         let mut asked = mount(&["noatime"]);
         as_recorded(Some(&volume(serde_json::json!({}))), Some(&mut asked));
         assert_eq!(flags(&asked), ["noatime"]);
@@ -474,14 +501,15 @@ mod tests {
         let plan = |target: &str, read_only| publish_plan(mountinfo, source, Path::new(target), read_only);
         assert_eq!(plan("/pods/uid-9/mount", false), Ok(Publish::Bind));
         assert_eq!(plan("/pods/uid-9/mount", true), Ok(Publish::Bind));
-        // The call is repeated: the mount of the first one is there.
+        // The kubelet repeats the call: the mount of the first call already exists.
         assert_eq!(plan("/pods/uid-1/mount", false), Ok(Publish::Nothing));
         assert_eq!(plan("/pods/uid-2/mount", true), Ok(Publish::Nothing));
-        // A mount that was to be read-only and was left writable: the agent died between the
-        // two calls a read-only bind takes.
+        // The mount had to be read-only and was left writable: the agent died between the two calls
+        // that a read-only bind mount takes.
         assert_eq!(plan("/pods/uid-1/mount", true), Ok(Publish::SetReadOnly(true)));
         assert_eq!(plan("/pods/uid-2/mount", false), Ok(Publish::SetReadOnly(false)));
-        // Another volume, and something that is no volume at all.
+        // Another volume is mounted at the first path, and something that is not a volume at the
+        // second.
         for target in ["/pods/uid-3/mount", "/pods/uid-4/mount"] {
             let refusal = plan(target, false).unwrap_err().to_string();
             assert!(refusal.contains("does not show /mnt/pool/volumes/pv-1/data"), "{refusal}");
@@ -490,8 +518,8 @@ mod tests {
 
     #[test]
     fn path_that_shows_a_device_is_checked_as_one_that_shows_a_directory() {
-        // A volume that is a device is mounted with its filesystem at every path, and where it
-        // is shown is told by the numbers of the device.
+        // A volume that is a device is mounted with its filesystem at every path. The paths where
+        // it is shown are found by the numbers of the device (major:minor).
         let mountinfo = "\
 22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/mapper/main-root rw
 950 22 252:4 / /pods/uid-1/mount rw,relatime - ext4 /dev/mapper/vg-vol.pv--1 rw,discard
@@ -504,12 +532,12 @@ mod tests {
         assert_eq!(plan("/pods/uid-1/mount", false), Ok(Publish::Nothing));
         assert_eq!(plan("/pods/uid-2/mount", true), Ok(Publish::Nothing));
         assert_eq!(plan("/pods/uid-1/mount", true), Ok(Publish::SetReadOnly(true)));
-        // The device of another volume is there.
+        // The device of another volume is mounted there.
         let refusal = plan("/pods/uid-3/mount", false).unwrap_err().to_string();
         assert!(refusal.contains("does not show /dev/mapper/vg-vol.pv--1"), "{refusal}");
     }
 
-    /// A path nothing is at, different for every test.
+    /// Returns a path where nothing exists. The path is different for every test.
     fn nowhere(test: &str) -> String {
         std::env::temp_dir()
             .join(format!("local-path-csi-node-{}-{test}/missing", std::process::id()))
@@ -525,15 +553,20 @@ mod tests {
             ))
         };
         assert!(passport(1).is_some(), "the passport of the test is one");
-        // Handed over, and the copy lies next to the data of before: the kubelet waits.
+        // The record was handed over, and the copy lies next to the old data: the kubelet must
+        // wait.
         assert!(superseded(true, passport(1).as_ref(), 2));
-        // The copy has been put in its place: the data says the moves of the record.
+        // The agent has put the copy in its place: the passport of the data has the `moves` of the
+        // record.
         assert!(!superseded(false, passport(2).as_ref(), 2));
-        // A copy of a change that was called back lies next to the volume, which is the volume.
+        // The change was cancelled, and its copy still lies next to the volume. The data is the
+        // volume.
         assert!(!superseded(true, passport(2).as_ref(), 2));
-        // No copy waits: data that says fewer moves is all there is, and it is given.
+        // No copy waits. The data has fewer `moves` than the record, but there is no other data, so
+        // it is given to the pod.
         assert!(!superseded(false, passport(1).as_ref(), 2));
-        // A passport that cannot be read puts nothing away, and keeps no pod waiting.
+        // A passport that cannot be read does not make the data outdated, and no pod waits because
+        // of it.
         assert!(!superseded(true, None, 2));
     }
 
@@ -587,8 +620,8 @@ mod tests {
         let published = |volume: &str, path: &str| published_at(&config, mountinfo, volume, Path::new(path));
         assert!(published("pv-1", "/pods/uid-1/mount"));
         assert!(published("pv-3", "/pods/uid-3/mount"), "a volume of another pool");
-        // A path where the volume was and is no more is a directory of the root filesystem:
-        // its statistics would be the ones of the disk of the node.
+        // A path where the volume was mounted and is not mounted any more is a directory of the
+        // root filesystem. Its statistics would be those of the disk of the node.
         assert!(!published("pv-1", "/pods/uid-9/mount"));
         assert!(!published("pv-1", "/pods/uid-2/mount"), "the path shows another volume");
         assert!(!published("pv-1", "/mnt/pool"), "the pool itself is no volume");
@@ -617,27 +650,28 @@ mod tests {
     fn place_of_a_device_is_a_file_and_goes_with_the_volume() {
         let scratch = std::env::temp_dir().join(format!("local-path-csi-device-place-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
-        // The kubelet makes the directories above the target path at most.
+        // The kubelet creates at most the directories above the target path.
         let target = scratch.join("publish/pv-1/uid-1");
         device_place(&target).unwrap();
         assert!(target.is_file());
-        // A second call finds it there, and leaves what is in it.
+        // A second call finds the file and keeps its content.
         std::fs::write(&target, "kept").unwrap();
         device_place(&target).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
-        // A file is no device, and has no size to give for one.
+        // A regular file is not a block device, so it has no device size.
         assert_eq!(device_size(&target).unwrap(), None);
 
         remove_place(&target).unwrap();
         assert!(!target.exists());
-        // And again, as the kubelet repeats its call; a directory goes the same way.
+        // Remove it again, as the kubelet repeats its call. A directory is removed the same way.
         remove_place(&target).unwrap();
         remove_place(&scratch.join("publish/pv-1")).unwrap();
         assert!(!scratch.join("publish/pv-1").exists());
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 
-    /// A volume of pool `fast` whose data is on `holder` and that has to be on `node`.
+    /// Returns a volume of the pool `fast` whose data is on `holder` (`status.node`) and that must
+    /// be on `node` (`spec.node`).
     fn record(holder: Option<&str>, node: &str) -> api::LocalPathVolume {
         serde_json::from_value(serde_json::json!({
             "apiVersion": "v1alpha1", "kind": "LocalPathVolume",
@@ -654,7 +688,8 @@ mod tests {
             fence(Some(record), "pv-1", "a").map(str::to_string).map_err(|e| e.to_string())
         };
         assert_eq!(allowed(&record(Some("a"), "a")), Ok("fast".to_string()), "the pool comes from the record");
-        // Created, and not handed over anywhere yet: the data is where the volume has to be.
+        // The volume is created and not handed over to any node yet: `status.node` is empty, and
+        // the data is on the node of `spec.node`.
         assert_eq!(allowed(&record(None, "a")), Ok("fast".to_string()));
 
         let refused = |record: Option<&api::LocalPathVolume>| fence(record, "pv-1", "a").unwrap_err();
@@ -664,15 +699,15 @@ mod tests {
         let gone = refused(Some(&record(Some("b"), "b")));
         assert_eq!(gone.code(), tonic::Code::FailedPrecondition);
         assert!(gone.message().contains("is on node b"), "{}", gone.message());
-        // On its way back here: the data is still on the other node.
+        // The volume is being moved back to this node, but the data is still on the other node.
         assert_eq!(refused(Some(&record(Some("b"), "a"))).code(), tonic::Code::FailedPrecondition);
         assert_eq!(refused(None).code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
     async fn node_tells_the_kubelet_that_it_tells_one_writer_from_many() {
-        // The kubelet asks the node, not the controller: without the capability it publishes a
-        // volume of a ReadWriteOncePod claim as SINGLE_NODE_WRITER.
+        // The kubelet asks the node, not the controller. Without the capability the kubelet
+        // publishes a volume of a ReadWriteOncePod claim as SINGLE_NODE_WRITER.
         let request = Request::new(csi::NodeGetCapabilitiesRequest {});
         let capabilities = service().node_get_capabilities(request).await.unwrap().into_inner().capabilities;
         let declared: Vec<rpc::Type> = capabilities

@@ -1,9 +1,10 @@
-//! Leader election against a mock API server that serves one Lease: a Lease that is not there,
-//! one another holder keeps, one that has expired, leadership that is lost and won back, a lost
-//! race for the Lease, and a leader that stops.
+//! Tests of leader election against a mock API server that serves one Lease. The cases: the Lease
+//! does not exist; another holder keeps renewing it; the Lease has expired; the leader loses
+//! leadership and gets it back; the candidate loses a race for the Lease; the leader stops.
 //!
-//! What is expected follows the `leaderelection` package of client-go; the timings are short
-//! copies of its defaults (lease duration 15 s, renew deadline 10 s, retry period 2 s).
+//! The expected behaviour is the behaviour of the `leaderelection` package of client-go. The
+//! timings are the defaults of that package, scaled down (the defaults: lease duration 15 s, renew
+//! deadline 10 s, retry period 2 s).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-/// The collection (POST) and the named Lease (GET, PUT).
+/// The path of the Lease collection (for POST) and the path of the named Lease (for GET and PUT).
 const LEASES_PATH: &str = "/apis/coordination.k8s.io/v1/namespaces/ns/leases";
 const LEASE_PATH: &str = "/apis/coordination.k8s.io/v1/namespaces/ns/leases/local-path-csi-controller";
 
@@ -37,22 +38,22 @@ fn lease_ref(identity: &str) -> leader::LeaseRef {
     leader::LeaseRef { name: "local-path-csi-controller".into(), namespace: "ns".into(), identity: identity.into() }
 }
 
-/// One Lease in memory, with the apiserver's semantics for GET, POST and PUT.
+/// One Lease that is kept in memory. GET, POST and PUT behave as they do in the API server.
 #[derive(Default)]
 struct MockLease {
     lease: Mutex<Option<Value>>,
     rv: AtomicU64,
-    /// `(method, status)` of every request.
+    /// The `(method, status)` of every request.
     log: Mutex<Vec<(Method, StatusCode)>>,
-    /// Every PUT fails with this status while set.
+    /// While this is set, every PUT fails with this status.
     fail_put: Mutex<Option<StatusCode>>,
-    /// The next PUT answers 409 Conflict regardless of the resourceVersion.
+    /// When true, the next PUT gets 409 Conflict, whatever its resourceVersion is.
     conflict_once: Mutex<bool>,
 }
 
 impl MockLease {
-    /// Writes the Lease as another process would (through the apiserver, so the
-    /// resourceVersion moves).
+    /// Writes the Lease as another process would write it through the API server, so the
+    /// resourceVersion increases.
     fn set(&self, holder: &str, renew_time: &str, lease_duration: i64, transitions: i64) {
         let rv = self.rv.fetch_add(1, Ordering::SeqCst) + 1;
         *self.lease.lock().unwrap() = Some(json!({
@@ -137,7 +138,7 @@ fn now_micro() -> String {
     k8s_openapi::jiff::fmt::strtime::format("%Y-%m-%dT%H:%M:%S%.6fZ", k8s_openapi::jiff::Timestamp::now()).unwrap()
 }
 
-/// Polls `cond` for up to `timeout`.
+/// Polls `cond` until it returns true or `timeout` passes. Returns the last result of `cond`.
 async fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -149,7 +150,7 @@ async fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     cond()
 }
 
-/// A candidate that is never told to stop.
+/// Starts a candidate that never gets the signal to stop.
 fn candidate(client: kube::Client, identity: &str, timings: leader::Timings, leading: watch::Sender<bool>) {
     tokio::spawn(leader::run(client, lease_ref(identity), timings, leading, std::future::pending()));
 }
@@ -161,8 +162,8 @@ async fn leads(leading: &mut watch::Receiver<bool>) {
         .unwrap();
 }
 
-// No Lease: the candidate creates it with itself as the holder, a fresh acquire time and zero
-// transitions, and becomes the leader right away.
+// The Lease does not exist. The candidate creates it with itself as the holder, with the current
+// time as acquireTime and with zero transitions, and becomes the leader immediately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn creates_missing_lease_and_leads() {
     let mock = Arc::new(MockLease::default());
@@ -177,7 +178,8 @@ async fn creates_missing_lease_and_leads() {
     assert_eq!(spec["leaseTransitions"], 0);
     assert_eq!(spec["acquireTime"], spec["renewTime"]);
     assert_eq!(mock.writes()[0], (Method::POST, StatusCode::CREATED));
-    // The leader keeps renewing: renewTime moves, acquireTime and the transitions do not.
+    // The leader keeps renewing the Lease: renewTime changes, acquireTime and leaseTransitions do
+    // not.
     let acquired = spec["acquireTime"].clone();
     let renew = spec["renewTime"].clone();
     assert!(wait_for(Duration::from_secs(2), || mock.spec()["renewTime"] != renew).await, "no renewal");
@@ -186,7 +188,7 @@ async fn creates_missing_lease_and_leads() {
     assert!(*rx.borrow());
 }
 
-// Another holder keeps renewing its Lease: the candidate stands by and never writes.
+// Another holder keeps renewing its Lease. The candidate waits and never writes the Lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_lease_of_another_holder_is_respected() {
     let mock = Arc::new(MockLease::default());
@@ -194,7 +196,7 @@ async fn live_lease_of_another_holder_is_respected() {
     let client = serve(mock.clone()).await;
     let (tx, rx) = watch::channel(false);
     candidate(client, "a", timings(), tx);
-    // The other holder renews every 300 ms, well within its 1 s lease.
+    // The other holder renews every 300 ms, well within its lease duration of 1 s.
     let renewer = mock.clone();
     tokio::spawn(async move {
         loop {
@@ -210,9 +212,9 @@ async fn live_lease_of_another_holder_is_respected() {
     assert!(mock.log.lock().unwrap().len() >= 10, "the candidate keeps polling");
 }
 
-// A Lease its holder has stopped renewing is taken over once a lease duration has passed by the
-// clock of the candidate since it first saw the record, however old renewTime is: acquireTime is
-// set, the transitions are counted up.
+// The holder has stopped renewing its Lease. The candidate takes the Lease over only after one
+// lease duration has passed on its own clock since it first saw the record, even when renewTime is
+// very old. The takeover sets acquireTime and increases leaseTransitions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_lease_is_taken_over_after_local_observation() {
     let mock = Arc::new(MockLease::default());
@@ -236,9 +238,10 @@ async fn expired_lease_is_taken_over_after_local_observation() {
     assert_eq!(mock.writes()[0], (Method::PUT, StatusCode::OK));
 }
 
-// The leader cannot renew (every PUT fails) for the renew deadline: it says that it leads no
-// more, not before the deadline and not much after it. The process goes on - it serves CSI calls
-// as well - and leads again when the Lease can be written.
+// Every PUT fails, so the leader cannot renew the Lease. When the renew deadline has passed, the
+// leader reports that it no longer leads: not before the deadline and not much after it. The
+// process keeps running, because it also serves CSI calls, and it becomes the leader again when the
+// Lease can be written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leadership_that_cannot_be_renewed_is_lost_and_won_back() {
     let mock = Arc::new(MockLease::default());
@@ -261,8 +264,8 @@ async fn leadership_that_cannot_be_renewed_is_lost_and_won_back() {
     assert_eq!(mock.spec()["holderIdentity"], "a");
 }
 
-// A lost race: the PUT of the takeover answers 409, so the candidate is not the leader on that
-// attempt and tries again on the next one.
+// The candidate loses a race: the PUT of the takeover gets 409. The candidate is not the leader
+// after that attempt, and it tries again on the next one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conflict_is_retried_on_the_next_attempt() {
     let mock = Arc::new(MockLease::default());
@@ -280,8 +283,9 @@ async fn conflict_is_retried_on_the_next_attempt() {
     assert_eq!(mock.spec()["leaseTransitions"], 1);
 }
 
-// A leader that is told to stop gives the Lease up, and the next candidate has it at once: it
-// does not wait for a lease duration to pass, as it would for a holder that just went silent.
+// A leader that gets the signal to stop releases the Lease. The next candidate gets the Lease
+// immediately. It does not wait for the lease duration, as it has to for a holder that stopped
+// renewing without a release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leader_that_stops_hands_the_lease_to_the_next_at_once() {
     let mock = Arc::new(MockLease::default());
@@ -308,7 +312,8 @@ async fn leader_that_stops_hands_the_lease_to_the_next_at_once() {
     assert_eq!(mock.spec()["leaseTransitions"], 1);
 }
 
-// A candidate that is told to stop before it leads leaves the Lease of the other holder alone.
+// A candidate that gets the signal to stop before it becomes the leader does not change the Lease
+// of the other holder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn candidate_that_stops_does_not_touch_the_lease_of_another() {
     let mock = Arc::new(MockLease::default());

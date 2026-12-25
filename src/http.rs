@@ -12,10 +12,11 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
-/// Produces the metrics page: called on every scrape, so the values are as fresh as the scrape.
+/// Produces the metrics page. It is called on every scrape, so the values are as fresh as the
+/// scrape.
 pub type Render = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
 
-/// A client that has not sent the headers of its request by then is disconnected.
+/// A client that has not sent the headers of its request within this time is disconnected.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn text(status: StatusCode, body: impl IntoResponse) -> Response {
@@ -38,7 +39,7 @@ async fn heap() -> Response {
     }
 }
 
-/// `/metrics` and `/healthz`; `GET` and `HEAD` only.
+/// Builds the router of `/metrics` and `/healthz`. It allows `GET` and `HEAD` only.
 pub fn router(render: Render) -> Router {
     let router =
         Router::new().route("/healthz", get(|| async { text(StatusCode::OK, "OK\n") })).route("/metrics", get(metrics));
@@ -47,8 +48,8 @@ pub fn router(render: Render) -> Router {
     router.fallback(not_found).with_state(render)
 }
 
-/// Serves `/metrics` and `/healthz` until the process is stopped: over HTTP/1, with a deadline
-/// for the headers.
+/// Serves `/metrics` and `/healthz` over HTTP/1 until the process is stopped, with a deadline for
+/// the headers of a request.
 pub async fn serve(address: SocketAddr, render: Render) -> std::io::Result<()> {
     tracing::info!(%address, "serving metrics");
     let mut server = axum_server::bind(address)

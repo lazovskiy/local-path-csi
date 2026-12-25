@@ -20,12 +20,13 @@ use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
 use tonic::transport::Server;
 
-/// jemalloc, not mallocng of musl: under mallocng the memory of the process grew all the time it
-/// ran, while what the program held stayed the same.
+/// The allocator is jemalloc, not mallocng of musl. With mallocng the memory of the process grew
+/// for as long as it ran, although the amount of memory that the program held stayed the same.
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// The Lease of the replica of the controller that leads, in the namespace of the release.
+/// The name of the Lease that the leading replica of the controller holds. The Lease is in the
+/// namespace of the release.
 const LEASE: &str = "local-path-csi-controller";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -39,29 +40,29 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Runs next to the CSI sidecars: places volumes on nodes and moves them.
+    /// Runs next to the CSI sidecars. Chooses nodes for volumes and moves volumes between nodes.
     Controller {
         #[command(flatten)]
         common: Common,
-        /// Namespace of the release: the Lease of the leading replica is there.
+        /// Namespace of the release. The leader election Lease is created there.
         #[arg(long, value_name = "NAMESPACE", env = "POD_NAMESPACE", value_parser = NonEmptyStringValueParser::new())]
         namespace: String,
-        /// A node whose agent has not reported for this long takes no new volumes and no resizes.
+        /// If the agent of a node has not reported for this long, no volume is created or resized there.
         #[arg(long, value_name = "SECONDS", default_value_t = controller::DEFAULT_AGENT_TIMEOUT.as_secs())]
         agent_timeout: u64,
     },
-    /// Runs on every storage node: keeps the volumes of the node.
+    /// Runs on every storage node and manages the volumes of that node.
     Agent {
         #[command(flatten)]
         common: Common,
         /// Name of the node the agent runs on.
         #[arg(long, value_name = "NAME", env = "NODE_NAME")]
         node_name: Option<String>,
-        /// Pools of the storage nodes, JSON.
+        /// JSON file with the pools of the storage nodes.
         #[arg(long, value_name = "FILE", default_value = "/etc/local-path-csi/config.json")]
         config: PathBuf,
-        /// Address the agents of other nodes reach this one at; without it the node neither gives
-        /// out nor receives volumes.
+        /// Address at which the agents of other nodes reach this agent. Without it the node does
+        /// not send or receive volumes.
         #[arg(long, value_name = "ADDRESS", env = "POD_IP")]
         pod_ip: Option<String>,
         /// The rsync binary.
@@ -79,7 +80,7 @@ enum Command {
     },
 }
 
-/// The options of both the controller and the agent.
+/// The options that the controller and the agent share.
 #[derive(Args)]
 struct Common {
     /// CSI socket to listen on.
@@ -91,17 +92,19 @@ struct Common {
     /// API group of LocalPathVolume and LocalPathNode.
     #[arg(long, value_name = "GROUP", default_value = app::DEFAULT_API_GROUP)]
     api_group: String,
-    /// Name reported to the kubelet and written into every PersistentVolume.
+    /// Driver name. It is reported to the kubelet and written into every PersistentVolume.
     #[arg(long, value_name = "NAME", default_value = app::DEFAULT_DRIVER_NAME)]
     driver_name: String,
 }
 
-/// An environment variable that is set but empty is taken for one that is not set.
+/// Returns `None` for a value that is not set or is empty: an environment variable that is set but
+/// empty is treated as not set.
 fn given(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-/// A metrics endpoint that cannot start is reported and does not stop the driver.
+/// Serves /metrics and /healthz. If the endpoint cannot start, the error is logged and the driver
+/// keeps running.
 async fn serve_metrics(address: SocketAddr, render: http::Render) {
     #[cfg(feature = "heap-profiling")]
     let render: http::Render = Arc::new(move || {
@@ -114,16 +117,20 @@ async fn serve_metrics(address: SocketAddr, render: http::Render) {
 }
 
 fn main() -> Result<(), Error> {
-    // The remote shell of rsync: its arguments are a command for the far side, not options.
+    // rsync runs this binary as its remote shell: `local-path-csi rsh <host> <command...>`. The
+    // arguments after `rsh` are a command for the remote side, not options of this program, so they
+    // are handled before the options are parsed.
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|command| command == "rsh") {
         std::process::exit(transfer::rsh(&arguments[1..]));
     }
     let cli = Cli::parse();
     if matches!(cli.command, Command::Agent { .. }) {
-        // The agent starts processes, and some of them outlive the one that started them: the
-        // process that was started stays behind to collect those, and the agent goes on in
-        // another. Before the runtime: the process that stays behind has one of its own.
+        // The agent starts child processes, and some of them outlive the process that started them.
+        // So `init::supervise` makes two processes: the process that was started stays behind and
+        // collects those orphaned processes, and the agent continues in a second process. This is
+        // done before the runtime is created, because the process that stays behind creates its own
+        // runtime.
         init::supervise().map_err(|e| format!("agent: cannot start the process that collects its children: {e}"))?;
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(cli.command))
@@ -136,8 +143,8 @@ async fn run(command: Command) -> Result<(), Error> {
             let agent_timeout = Duration::from_secs(agent_timeout);
             app::configure(&common.api_group, &common.driver_name)?;
             let client = kube::Client::try_default().await?;
-            // The name of the pod: it tells the replicas apart in the Lease and in the events. Two replicas
-            // under one name would both take the Lease for their own.
+            // The name of the pod. It identifies the replica in the Lease and in the events. Two
+            // replicas with the same name would both think that the Lease is theirs.
             let instance = std::env::var("HOSTNAME")
                 .ok()
                 .filter(|name| !name.is_empty())
@@ -145,7 +152,8 @@ async fn run(command: Command) -> Result<(), Error> {
             let events =
                 Arc::new(events::Events::new(client.clone(), "local-path-csi-controller", Some(instance.clone())));
             let stopping = server::stopping();
-            // What decides about volumes on its own, with no call to answer, runs in one replica.
+            // The loops that decide about volumes on their own, not in answer to a CSI call, work
+            // only in one replica: the leader.
             let (leads, leading) = tokio::sync::watch::channel(false);
             let lease = leader::LeaseRef { name: LEASE.into(), namespace, identity: instance };
             let stopped = {
@@ -178,8 +186,8 @@ async fn run(command: Command) -> Result<(), Error> {
                 .add_service(csi::identity_server::IdentityServer::new(identity::IdentityService))
                 .add_service(csi::controller_server::ControllerServer::from_arc(service));
             let served = server::serve(router, &common.endpoint).await;
-            // The leader gives the Lease up before the process ends: the other replica has it at
-            // once then, and not a lease duration later.
+            // Wait for the leader to release the Lease before the process ends. Then the other
+            // replica gets the Lease immediately, and not one lease duration later.
             let _ = tokio::time::timeout(Duration::from_secs(5), election).await;
             Ok(served?)
         }
@@ -191,8 +199,8 @@ async fn run(command: Command) -> Result<(), Error> {
             let config = Arc::new(config.on_node(&node_name));
             let counters = Arc::new(metrics::AgentCounters::default());
             let client = kube::Client::try_default().await?;
-            // A key of its own every time the agent starts: the other agents learn the
-            // certificate from the LocalPathNode of this node.
+            // The agent generates a new key every time it starts. The other agents read its
+            // certificate from the `LocalPathNode` of this node.
             let identity = Arc::new(tls::Identity::generate().map_err(|e| format!("cannot make a key: {e}"))?);
             let address = match &given(pod_ip) {
                 Some(ip) => {
@@ -224,7 +232,8 @@ async fn run(command: Command) -> Result<(), Error> {
                 move || {
                     let (node_name, config, counters) = (node_name.clone(), config.clone(), counters.clone());
                     Box::pin(async move {
-                        // The values are read from the disk and the quota when the page is asked for.
+                        // The values are read from the disk and the quota each time the page is
+                        // requested.
                         let read = tokio::task::spawn_blocking(move || {
                             let (pools, volumes, trash) = agent::samples(&config);
                             let page = metrics::agent(&node_name, &pools, &volumes, &trash, &counters);

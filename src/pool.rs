@@ -1,8 +1,8 @@
-//! A pool: a directory on a node that holds volume directories.
+//! A pool: a directory on a node that holds the directories of volumes.
 //!
-//! Formatting and mounting are the user's job. The agent only inspects what it was given: whether
-//! the path is the root of a mounted filesystem (so that volumes never land on the root
-//! filesystem when a disk failed to mount) and whether project quota is on.
+//! The user formats and mounts the filesystem of a pool. The agent only checks what it was given:
+//! whether the path is the root of a mounted filesystem, and whether project quota is on. The first
+//! check makes sure that volumes never land on the root filesystem when a disk failed to mount.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,14 +10,16 @@ use std::path::{Path, PathBuf};
 /// What `/proc/self/mountinfo` says about the mount at a pool path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
-    /// Block device of the filesystem, the handle quota calls take.
+    /// The block device of the filesystem, as mountinfo names it.
     pub device: PathBuf,
     pub fs_type: String,
-    /// The mount shows the root of its filesystem, not a subdirectory of some other mount.
+    /// Whether the mount shows the root of its filesystem, and not a subdirectory of some other
+    /// mount.
     pub is_filesystem_root: bool,
-    /// Project quota accounting and enforcement are on.
+    /// Whether project quota accounting and enforcement are on.
     pub project_quota: bool,
-    /// Nothing is written through this mount, whatever the filesystem allows.
+    /// Whether the mount is read-only. Nothing is written through such a mount, even when the
+    /// filesystem itself is writable.
     pub read_only: bool,
 }
 
@@ -30,14 +32,15 @@ pub enum Unusable {
     NoQuota,
 }
 
-/// Per-pool checks the user may switch off.
+/// The checks of a pool that the user may switch off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Requirements {
     pub mountpoint: bool,
     pub quota: bool,
 }
 
-/// mountinfo escapes space, tab, newline and backslash in paths as `\ooo`.
+/// Decodes a path of mountinfo. mountinfo escapes space, tab, newline and backslash in paths as
+/// `\ooo`, three octal digits.
 fn unescape(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -59,11 +62,13 @@ fn unescape(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Finds the mount whose mount point is exactly `path`. Of several mounts stacked on one path
-/// the last one is the visible one.
+/// Finds the mount whose mount point is exactly `path`. When several mounts are stacked on one
+/// path, the last one is the visible one, and the function returns it.
 pub fn find_mount(mountinfo: &str, path: &Path) -> Option<Mount> {
     mountinfo.lines().rev().find_map(|line| {
-        // <id> <parent> <major:minor> <root> <mount point> <options> [optional...] - <type> <source> <super options>
+        // The fields of a line of mountinfo:
+        // <id> <parent> <major:minor> <root> <mount point> <options> [optional...] -
+        // <type> <source> <super options>
         let (before, after) = line.split_once(" - ")?;
         let mut before = before.split(' ');
         let root = before.nth(3)?;
@@ -86,8 +91,9 @@ pub fn find_mount(mountinfo: &str, path: &Path) -> Option<Mount> {
     })
 }
 
-/// Where `directory` is mounted besides the place it lives in: the mount points of the bind
-/// mounts that show it or something below it. A volume that is mounted somewhere is in use.
+/// Returns the mount points of the bind mounts that show `directory` or something below it. The
+/// mount through which `directory` itself is reached is not one of them. A volume that is mounted
+/// somewhere is in use.
 pub fn binds_of(mountinfo: &str, directory: &Path) -> Vec<PathBuf> {
     struct Entry {
         device: String,
@@ -104,14 +110,16 @@ pub fn binds_of(mountinfo: &str, directory: &Path) -> Vec<PathBuf> {
             Some(Entry { device, root, mount_point })
         })
         .collect();
-    // The mount the directory is seen through: the deepest one above it, the last of equals.
+    // The mount through which the directory is reached: the one with the deepest mount point above
+    // it. Of several equal mounts the last one is taken.
     let through = entries
         .iter()
         .filter(|e| directory.starts_with(&e.mount_point))
         .max_by_key(|e| e.mount_point.components().count());
     let Some(through) = through else { return Vec::new() };
     let below = directory.strip_prefix(&through.mount_point).unwrap_or(Path::new(""));
-    // What the directory is called inside its filesystem: a bind mount shows it as its root.
+    // The path of the directory inside its filesystem. A bind mount of the directory has this path
+    // as its root.
     let inside = if below.as_os_str().is_empty() { through.root.clone() } else { through.root.join(below) };
     entries
         .iter()
@@ -121,9 +129,9 @@ pub fn binds_of(mountinfo: &str, directory: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Where the block device with these numbers is mounted: every mount point that shows its
-/// filesystem, or a part of it. The device is told by its numbers and not by its name: the name
-/// in `mountinfo` is the one the device had when it was mounted.
+/// Returns every mount point that shows the filesystem of the block device with these numbers
+/// (major, minor), or a part of that filesystem. The device is found by its numbers and not by its
+/// name, because the name in `mountinfo` is the one that the device had when it was mounted.
 pub fn mounts_of_device(mountinfo: &str, (major, minor): (u32, u32)) -> Vec<PathBuf> {
     let numbers = format!("{major}:{minor}");
     let mount_point = |line: &str| {
@@ -134,7 +142,8 @@ pub fn mounts_of_device(mountinfo: &str, (major, minor): (u32, u32)) -> Vec<Path
     mountinfo.lines().filter_map(mount_point).collect()
 }
 
-/// Decides whether the pool at `path` may hold volumes.
+/// Decides whether the pool at `path` may hold volumes. Returns the mount at `path`, when there is
+/// one, or the reason why the pool is not usable.
 pub fn check(mountinfo: &str, path: &Path, requirements: Requirements) -> Result<Option<Mount>, Unusable> {
     let mount = find_mount(mountinfo, path);
     if requirements.mountpoint && !mount.as_ref().is_some_and(|m| m.is_filesystem_root) {
@@ -190,7 +199,7 @@ mod tests {
 
     #[test]
     fn device_is_found_where_it_is_mounted_by_its_numbers() {
-        // The logical volume was renamed after it was mounted: the name is the old one.
+        // The logical volume was renamed after it was mounted: mountinfo still has the old name.
         let mountinfo = "\
 22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/mapper/main-root rw
 950 22 252:4 / /pods/uid-1/mount rw,relatime shared:7 - ext4 /dev/mapper/vg-new.pv--1 rw,discard
@@ -202,7 +211,7 @@ mod tests {
         let paths = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
         assert_eq!(at((252, 4)), paths(&["/pods/uid-1/mount", "/pods/uid 2/mount", "/pods/uid-3/mount"]));
         assert_eq!(at((252, 5)), paths(&["/pods/uid-4/mount"]));
-        // Numbers are compared whole: 252:4 is not the start of 252:40.
+        // The numbers are compared as a whole: 252:4 does not match 252:40.
         assert_eq!(at((252, 40)), paths(&["/pods/uid-5/mount"]));
         assert_eq!(at((252, 6)), paths(&[]));
     }
@@ -223,7 +232,8 @@ mod tests {
 
     #[test]
     fn directory_of_another_filesystem_is_not_a_mountpoint() {
-        // A bind mount of a subdirectory of the root filesystem, and a path that is no mount at all.
+        // A bind mount of a subdirectory of the root filesystem, and a path that is not a mount at
+        // all.
         assert_eq!(check(MOUNTINFO, Path::new("/mnt/on-root"), ALL), Err(Unusable::NotMountpoint));
         assert_eq!(check(MOUNTINFO, Path::new("/mnt/missing"), ALL), Err(Unusable::NotMountpoint));
     }
@@ -259,7 +269,7 @@ mod tests {
                 Path::new("/var/lib/kubelet/pods/uid-1/volume-subpaths/pv-1/app/0"),
             ]
         );
-        // A pool that is a plain directory of the root filesystem, seen through its own mount.
+        // A pool that is a plain directory of the root filesystem and is bind-mounted onto itself.
         assert_eq!(
             binds("/var/lib/plain/volumes/pv-2/data"),
             [Path::new("/var/lib/kubelet/pods/uid-3/volumes/kubernetes.io~csi/pv-2/mount")]

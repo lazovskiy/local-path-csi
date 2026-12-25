@@ -1,8 +1,9 @@
-//! The process the agent runs under: it collects the processes the agent leaves behind, passes
-//! on the signals that stop the agent, and ends as the agent ended.
+//! Tests of `init::supervise`, the supervisor process that the agent runs under. The supervisor
+//! collects the orphaned processes that the agent leaves behind, forwards the signals that stop the
+//! agent, and exits with the exit code of the agent.
 //!
-//! No test harness: the harness runs tests on threads, and what is tested here forks. The
-//! binary starts itself over, and the copy plays the agent.
+//! This file does not use the test harness: the harness runs tests on threads, and the code under
+//! test forks. Instead, the test binary starts itself again, and the started copy plays the agent.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -14,7 +15,7 @@ use local_path_csi as app;
 
 use app::init;
 
-/// Tells the copy what the agent it plays does.
+/// The environment variable that tells the started copy of the binary which agent to play.
 const ROLE: &str = "LOCAL_PATH_CSI_TEST_AGENT";
 
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -23,12 +24,13 @@ extern "C" fn stop(_signal: libc::c_int) {
     STOPPED.store(true, Ordering::Relaxed);
 }
 
-/// What the copy of the binary does: an agent, started the way `local-path-csi agent` starts.
+/// Runs in the started copy of the binary. It calls `init::supervise` as `local-path-csi agent`
+/// does, and then behaves as `role` says.
 fn agent(role: &str) -> ! {
     init::supervise().expect("supervise");
     match role {
         "leaves-a-process-behind" => {
-            // SAFETY: the process has one thread; the calls are plain system calls.
+            // SAFETY: the process has one thread, and the calls are plain system calls.
             unsafe {
                 let child = libc::fork();
                 assert!(child >= 0, "fork");
@@ -37,21 +39,23 @@ fn agent(role: &str) -> ! {
                     let orphan = libc::fork();
                     assert!(orphan >= 0, "fork");
                     if orphan > 0 {
-                        // The parent of the orphan goes at once, as a killed rsync does.
+                        // The parent of the orphan exits immediately, as an rsync that was killed
+                        // does.
                         libc::_exit(0);
                     }
                     while libc::getppid() == parent {
                         libc::usleep(1000);
                     }
                     println!("{} {}", libc::getpid(), libc::getppid());
-                    // Lives until the test says so.
+                    // The orphan lives until the test writes a byte to its stdin.
                     let mut word = [0u8; 1];
                     let _ = std::io::stdin().read(&mut word);
                     libc::_exit(0);
                 }
                 let mut status = 0;
                 libc::waitpid(child, &mut status, 0);
-                // The agent lives on: it is not the end of the agent that collects the orphan.
+                // The agent keeps running. So the supervisor collects the orphan while the agent
+                // runs, and not because the agent has ended.
                 loop {
                     libc::pause();
                 }
@@ -59,12 +63,12 @@ fn agent(role: &str) -> ! {
         }
         "ends-with-a-code" => std::process::exit(7),
         "is-killed" => {
-            // SAFETY: a signal to the process itself.
+            // SAFETY: the process sends the signal to itself.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
             unreachable!("killed");
         }
         "stops-when-told" => {
-            // SAFETY: the handler only stores into an atomic.
+            // SAFETY: the handler only stores a value into an atomic.
             unsafe { libc::signal(libc::SIGTERM, stop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
             println!("ready");
             while !STOPPED.load(Ordering::Relaxed) {
@@ -77,7 +81,8 @@ fn agent(role: &str) -> ! {
     }
 }
 
-/// The copy that plays the agent. A test that fails leaves none of it behind.
+/// The started copy of the binary that plays the agent. `Drop` kills it and waits for it, so a test
+/// that fails leaves no process behind.
 struct Started(Child);
 
 impl Drop for Started {
@@ -87,8 +92,9 @@ impl Drop for Started {
     }
 }
 
-/// Starts the copy that plays the agent. What is started is the process `local-path-csi agent` is:
-/// the one the kubelet signals and whose end is the end of the container.
+/// Starts a copy of the test binary that plays the agent `role`. The started process is the same
+/// kind of process as `local-path-csi agent`: the kubelet sends signals to it, and the container
+/// ends when it exits.
 fn start(role: &str) -> Started {
     let copy = Command::new(std::env::current_exe().unwrap())
         .env(ROLE, role)
@@ -99,7 +105,8 @@ fn start(role: &str) -> Started {
     Started(copy)
 }
 
-/// A line of what the agent and its processes print. A test that hears nothing fails.
+/// Reads one line that the agent or one of its processes printed. Panics when the output ended
+/// without a line.
 fn line(output: &mut impl BufRead) -> String {
     let mut line = String::new();
     output.read_line(&mut line).unwrap();
@@ -128,7 +135,8 @@ fn process_an_agent_leaves_behind_is_collected() {
     assert!(orphan.exists(), "the orphan lives until it is told to go");
 
     started.0.stdin.take().unwrap().write_all(b"x").unwrap();
-    // Dead and not collected, it would stay in /proc for as long as its parent lives.
+    // A process that has exited and is not collected (a zombie) stays in /proc as long as its
+    // parent lives.
     assert!(eventually(20, || !orphan.exists()), "the orphan is collected when it ends");
     assert!(started.0.try_wait().unwrap().is_none(), "and that is not for the agent having ended");
 }
@@ -147,7 +155,7 @@ fn signal_to_stop_reaches_the_agent() {
     let mut started = start("stops-when-told");
     let mut output = BufReader::new(started.0.stdout.take().unwrap());
     assert_eq!(line(&mut output), "ready");
-    // SAFETY: a signal to a process this test has started and not yet waited for.
+    // SAFETY: the test sends the signal to a process that it started and has not waited for yet.
     unsafe { libc::kill(started.0.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(line(&mut output), "stopped", "the agent stops in its own way");
     assert_eq!(started.0.wait().unwrap().code(), Some(0));

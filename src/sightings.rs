@@ -1,6 +1,6 @@
-//! When this process saw the agents report. An agent writes the time of its report by the clock
-//! of its node, and the age of a report is how long ago this process saw it change, by a clock
-//! that only moves forward: the clocks of two machines are not compared.
+//! Records when this process saw the agents report. An agent writes the time of its report by the
+//! clock of its node, and this process does not compare the clocks of two machines. The age of a
+//! report is the time since this process saw the report change, by a monotonic clock.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -11,9 +11,10 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use crate::api;
 
 struct Sighting {
-    /// The time the agent wrote, as it wrote it.
+    /// The time that the agent wrote, unchanged.
     reported_at: Option<Time>,
-    /// When the report is taken to have been written; `None` while the node has reported nothing.
+    /// The moment when the report is assumed to have been written. `None` while the node has
+    /// reported nothing.
     since: Option<Instant>,
 }
 
@@ -23,13 +24,13 @@ pub struct Sightings {
 }
 
 impl Sightings {
-    /// Takes note of the report `node` carries at `now`.
+    /// Records the report that `node` has at `now`.
     ///
-    /// A report that is the one seen before changes nothing. One that differs was written just
-    /// now. A node seen for the first time - this process has started, or the node is new - is
-    /// the one case in which the written time is believed, read at `unix_now`: without it every
-    /// node would look alive for a whole timeout after each start of the controller, the ones
-    /// whose agents are long gone among them.
+    /// A report that equals the one seen before changes nothing. A report that differs is taken as
+    /// written just now. A node that is seen for the first time (this process has just started, or
+    /// the node is new) is the only case where the written time is trusted: the age of the report
+    /// is computed from `unix_now`. Without it every node would look alive for a whole timeout
+    /// after each start of the controller, including the nodes whose agents stopped long ago.
     pub fn observe(&self, node: &api::LocalPathNode, now: Instant, unix_now: u64) {
         let Some(name) = node.metadata.name.as_deref() else { return };
         let status = node.status.as_ref();
@@ -46,12 +47,13 @@ impl Sightings {
         nodes.insert(name.to_string(), Sighting { reported_at: reported_at.cloned(), since });
     }
 
-    /// The node is gone from the cluster.
+    /// Forgets the node, because it was removed from the cluster.
     pub fn forget(&self, name: &str) {
         self.nodes.lock().unwrap().remove(name);
     }
 
-    /// Seconds since the agent of the node was seen to report; `None` when it never was.
+    /// Returns the seconds since the agent of the node was seen to report, or `None` when it never
+    /// was.
     pub fn age(&self, name: &str, now: Instant) -> Option<u64> {
         let since = self.nodes.lock().unwrap().get(name)?.since?;
         Some(now.saturating_duration_since(since).as_secs())
@@ -62,12 +64,12 @@ impl Sightings {
 mod tests {
     use super::*;
 
-    /// The time of the controller when a test starts, by the calendar.
+    /// The wall-clock time of the controller when a test starts, in Unix seconds.
     const NOW: u64 = 1_795_000_000;
     const TIMEOUT: u64 = 120;
 
-    /// The node as its agent leaves it with a report written at `reported_at`, Unix seconds by
-    /// the clock of the node.
+    /// Returns the node as its agent leaves it after a report written at `reported_at`, in Unix
+    /// seconds by the clock of the node.
     fn node(reported_at: Option<u64>) -> api::LocalPathNode {
         let mut node = api::LocalPathNode::new("a", Default::default());
         node.status = Some(api::LocalPathNodeStatus { reported_at: reported_at.map(api::time), ..Default::default() });
@@ -81,7 +83,8 @@ mod tests {
     #[test]
     fn node_whose_clock_is_behind_is_alive_while_its_agent_reports() {
         let (sightings, start) = (Sightings::default(), Instant::now());
-        // Ten minutes behind: by the time it writes, every report is ten minutes old.
+        // The clock is ten minutes behind, so every report looks ten minutes old when it is
+        // written.
         let behind = NOW - 600;
         sightings.observe(&node(Some(behind)), start, NOW);
         assert_eq!(sightings.age("a", start), Some(600), "seen for the first time, the written time is all there is");
@@ -96,11 +99,11 @@ mod tests {
     #[test]
     fn node_whose_clock_is_ahead_is_dead_once_its_agent_has_stopped() {
         let (sightings, start) = (Sightings::default(), Instant::now());
-        // Ten minutes ahead: by the time it writes, the last report is from the future for long.
+        // The clock is ten minutes ahead, so the last report stays in the future for a long time.
         let ahead = NOW + 600;
         sightings.observe(&node(Some(ahead)), start, NOW);
         sightings.observe(&node(Some(ahead + 30)), later(start, 30), NOW + 30);
-        // And then nothing. The node is seen again and again, with the same report.
+        // Then the agent stops. The node is observed again and again with the same report.
         for seconds in [60, 120, 150] {
             sightings.observe(&node(Some(ahead + 30)), later(start, seconds), NOW + seconds);
         }
@@ -115,7 +118,7 @@ mod tests {
     #[test]
     fn node_seen_for_the_first_time_is_as_old_as_its_report_says() {
         let (sightings, start) = (Sightings::default(), Instant::now());
-        // The controller has just started, and the agent of this node went away an hour ago.
+        // The controller has just started, and the agent of this node stopped an hour ago.
         sightings.observe(&node(Some(NOW - 3600)), start, NOW);
         assert_eq!(sightings.age("a", start), Some(3600));
         assert_eq!(sightings.age("a", later(start, 10)), Some(3610));

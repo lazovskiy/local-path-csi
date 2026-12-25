@@ -1,11 +1,15 @@
-//! Migrations: the volumes of a `LocalVolumeMigration` are copied to its target while their pods
-//! run, then the pods are evicted, the last pass runs and the volumes are handed over together.
+//! Migrations to another node. The target node copies the volumes of a `LocalVolumeMigration` while
+//! their pods are running. Then the controller evicts the pods, the last pass of the copy runs, and
+//! all volumes are handed over to the target node together.
 //!
-//! The controller that leads drives every migration one step at a time. A step reads what there
-//! is, decides, writes the decision into the status of the migration and then carries it out; a
-//! step lost to another writer is taken again on the next pass. What a migration has done on the
-//! nodes is in its operations, so a migration deleted half way is called back - or completed,
-//! once one of its volumes is handed over - from them alone.
+//! Only the controller that is the leader runs migrations. It moves every migration one step at a
+//! time. A step reads the current state, decides what to do, writes the decision to the status of
+//! the migration, and then does it. If another writer changes the migration first, the write fails
+//! and the next pass repeats the step.
+//!
+//! The operations of a migration record what the migration did on the nodes. So when a migration is
+//! deleted half way, the controller finishes the work from the operations alone: it cancels the
+//! move, or, if one of the volumes is already handed over, it completes the move.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -22,17 +26,18 @@ use super::ControllerService;
 use crate::store::pod_claims;
 use crate::{api, events, store};
 
-/// How long the pods may take to let the volumes go when the migration does not say.
+/// How long the pods may take to stop and release the volumes when the migration sets no
+/// `cutoverTimeout`.
 pub const DEFAULT_CUTOVER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// How much longer than the cutover may take a warm copy is kept: the migration may wait a while
-/// for the target before it starts the cutover.
+/// How much longer than `cutoverTimeout` the agent keeps a finished warm copy. The margin is needed
+/// because the migration can wait for the target node before it starts the cutover.
 pub(super) const RETAIN_MARGIN: Duration = Duration::from_secs(15 * 60);
-/// How many times pods of the volumes that start on another node than the target are evicted
-/// after the handover.
+/// How many times the controller evicts the pods of the volumes that start on a node other than the
+/// target node after the hand over.
 const STRAY_EVICTIONS: u32 = 5;
 
-/// How long the pods of `migration` may take to let the volumes go, in seconds; `None` when the
-/// spec gives no duration.
+/// Returns the `cutoverTimeout` of `migration` in seconds, or the default when the spec sets none.
+/// Returns `None` when the value in the spec is not a positive duration.
 pub(super) fn cutover_timeout(migration: &api::LocalVolumeMigration) -> Option<u64> {
     match migration.spec.cutover_timeout.as_deref() {
         None => Some(DEFAULT_CUTOVER_TIMEOUT.as_secs()),
@@ -40,12 +45,13 @@ pub(super) fn cutover_timeout(migration: &api::LocalVolumeMigration) -> Option<u
     }
 }
 
-/// The start of a uid: enough to tell the operations of two migrations of one volume apart.
+/// Returns the first 8 characters of a uid. This is enough to tell apart the operations of two
+/// migrations of one volume.
 fn short(uid: &str) -> &str {
     uid.get(..8).unwrap_or(uid)
 }
 
-/// What the operations of a migration name as their client.
+/// Builds the `clientRef` that the operations of `migration` carry.
 pub(super) fn client_ref(migration: &api::LocalVolumeMigration) -> api::ClientRef {
     api::ClientRef {
         api_version: api::LocalVolumeMigration::api_version(&()).into_owned(),
@@ -56,8 +62,9 @@ pub(super) fn client_ref(migration: &api::LocalVolumeMigration) -> api::ClientRe
     }
 }
 
-/// The name of the operation of `kind` a migration asks for `volume`. The `Sync` bears the name
-/// the agent reports a copy to: one per volume and generation.
+/// Returns the name of the operation of `kind` that a migration creates for `volume`. A `Sync` gets
+/// its name from `sync_name`, which depends only on the volume and its generation: there is one
+/// `Sync` per volume and generation, and the agent reports the copy in it.
 pub(super) fn operation_name(
     kind: api::OperationType,
     volume: &api::LocalPathVolume,
@@ -73,8 +80,8 @@ pub(super) fn operation_name(
     }
 }
 
-/// The operation of `kind` that `client` asks the agent of `node` for, about `volume` as it is
-/// now. A copy is kept for `retain` seconds after it completes.
+/// Builds the operation of `kind` that `client` asks the agent of `node` to run for `volume` in its
+/// current state. `retain` is how many seconds the agent keeps a `Copy` after it completes.
 pub(super) fn operation(
     client: &api::ClientRef,
     kind: api::OperationType,
@@ -108,8 +115,8 @@ pub(super) fn operation(
         [(crate::volume_label().to_string(), name.clone()), (crate::client_label().to_string(), client.uid.clone())]
             .into(),
     );
-    // The record of what was done goes with the volume: a cluster-scoped object cannot be owned
-    // by the namespaced migration.
+    // The volume owns the operation, so the operation is deleted together with the volume. The
+    // migration cannot be the owner: a namespaced object cannot own a cluster-scoped one.
     if let Some(uid) = volume.metadata.uid.clone() {
         operation.metadata.owner_references = Some(vec![OwnerReference {
             api_version: api::LocalPathVolume::api_version(&()).into_owned(),
@@ -123,15 +130,16 @@ pub(super) fn operation(
     operation
 }
 
-/// `operation` with the number of parts at a time that `parallelism` says: what a migration was
-/// asked with, or what the operation before it in its chain carries.
+/// Sets how many parts of the volume the operation copies at the same time. `parallelism` is the
+/// value from the spec of the migration, or the value of the previous operation in the same chain.
 fn in_parts(mut operation: api::LocalCSIAgentOperation, parallelism: Option<u32>) -> api::LocalCSIAgentOperation {
     operation.spec.parallelism = parallelism;
     operation
 }
 
-/// The `Copy` that `client` asks the agent of the node of `volume` for, of a volume that is to be
-/// as `description` says: made on that node, in the pool of the description.
+/// Builds the `Copy` that `client` asks the agent of the node of `volume` to run for a change of
+/// StorageClass. The agent makes the copy on the same node, in the pool of `description`, as a
+/// volume that `description` describes.
 pub(super) fn copy_in_place(
     client: &api::ClientRef,
     volume: &api::LocalPathVolume,
@@ -145,7 +153,7 @@ pub(super) fn copy_in_place(
     copy
 }
 
-/// The last pass of `volume` to `node` that `client` asks for.
+/// Builds the `Sync` (the last pass of the copy) of `volume` to `node` for `client`.
 pub(super) fn last_pass(
     client: &api::ClientRef,
     volume: &api::LocalPathVolume,
@@ -154,10 +162,10 @@ pub(super) fn last_pass(
     operation(client, api::OperationType::Sync, volume, node, 0)
 }
 
-/// Whether the pod has not finished: it runs, or is to.
-/// The migration, other than the one of `uid`, that has the volume of `volume_uid`: it has
-/// admitted the volume and has not ended. A migration that changes a StorageClass has no
-/// operation to be told by, so the list of a migration is what says the volume is taken.
+/// Returns the migration, other than the one with `uid`, that holds the volume with `volume_uid`:
+/// it lists the volume in `status.volumes` and has not ended. A migration that changes a
+/// StorageClass without a copy creates no operation, so `status.volumes` is the only place that
+/// shows that the volume is taken.
 pub(crate) fn holder<'a>(
     migrations: &'a [api::LocalVolumeMigration],
     uid: &str,
@@ -171,12 +179,13 @@ pub(crate) fn holder<'a>(
     })
 }
 
-/// Why a volume `other` has is not taken by another migration.
+/// Builds the reason why another migration cannot take a volume that migration `other` holds.
 pub(super) fn held_by(other: &api::LocalVolumeMigration) -> String {
     let of = other.metadata.namespace.as_deref().map(|ns| format!("{ns}/")).unwrap_or_default();
     format!("is being migrated by LocalVolumeMigration {of}{}", other.metadata.name.as_deref().unwrap_or_default())
 }
 
+/// Returns `true` when the pod has not finished: it is running or is going to run.
 pub(super) fn alive(pod: &Pod) -> bool {
     let phase = pod.status.as_ref().and_then(|status| status.phase.as_deref());
     !matches!(phase, Some("Succeeded" | "Failed"))
@@ -190,7 +199,7 @@ pub(super) fn pod_name(pod: &Pod) -> &str {
     pod.metadata.name.as_deref().unwrap_or_default()
 }
 
-/// The node the pod is bound to.
+/// Returns the node that the pod is bound to, if any.
 fn node_of(pod: &Pod) -> Option<&str> {
     pod.spec.as_ref()?.node_name.as_deref().filter(|node| !node.is_empty())
 }
@@ -203,7 +212,8 @@ pub(super) fn seconds(time: Option<&k8s_openapi::apimachinery::pkg::apis::meta::
     u64::try_from(time?.0.as_second()).ok()
 }
 
-/// Why the pod cannot be moved by evicting it; `None` when it can.
+/// Says why the pod cannot be moved by an eviction. Returns `None` when it can: the pod has a
+/// controller that starts it again, and the controller is not a Job or a DaemonSet.
 pub(super) fn unmovable(pod: &Pod) -> Option<String> {
     let name = pod_name(pod);
     let owners = pod.metadata.owner_references.iter().flatten();
@@ -221,7 +231,7 @@ pub(super) fn unmovable(pod: &Pod) -> Option<String> {
     }
 }
 
-/// A list for people: `a, b and c`.
+/// Formats a list for a message: `a, b and c`.
 pub(super) fn listed<T: AsRef<str>>(items: &[T]) -> String {
     match items {
         [] => String::new(),
@@ -232,12 +242,13 @@ pub(super) fn listed<T: AsRef<str>>(items: &[T]) -> String {
     }
 }
 
-/// The volumes of a migration as they are now: each as listed at admission and as read.
+/// The volumes of a migration: each entry of `status.volumes`, written at admission, with the
+/// `LocalPathVolume` as it is now.
 pub(super) type Current = Vec<(api::MigratedVolume, api::LocalPathVolume)>;
 
 impl<S: store::Store + store::Migrations> ControllerService<S> {
-    /// Takes every migration one step further, again and again, while this controller leads and
-    /// until the process is told to stop.
+    /// Runs one step of every migration, in a loop. The loop works only while this controller is
+    /// the leader, and ends when the process is told to stop.
     pub async fn migrate(self: Arc<Self>, mut leading: watch::Receiver<bool>) {
         loop {
             if leading.wait_for(|leads| *leads).await.is_err() {
@@ -250,7 +261,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         }
     }
 
-    /// One step of every migration, and of what deleted migrations left behind, at `now`.
+    /// Runs one step of every migration at time `now`, then cleans up what deleted migrations left
+    /// on the nodes.
     pub(super) async fn migrate_once(&self, now: u64) {
         let migrations = match self.store.migrations().await {
             Ok(migrations) => migrations,
@@ -287,8 +299,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         }
     }
 
-    /// Writes the status; `false` when the migration changed meanwhile, and the step is taken
-    /// anew on the next pass.
+    /// Writes the status of the migration. Returns `false` when the migration changed in the
+    /// meantime; the next pass repeats the step.
     pub(super) async fn write(
         &self,
         migration: &api::LocalVolumeMigration,
@@ -297,8 +309,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(self.store.set_migration_status(migration, &status).await?)
     }
 
-    /// Writes the phase and the message, and tells about it in an event when the write went
-    /// through.
+    /// Writes the phase and the message to the status; `change` can set other fields of the status.
+    /// When the write succeeds, it also logs the message and sends the event `notice`. Returns
+    /// `false` when the migration changed in the meantime.
     pub(super) async fn enter(
         &self,
         migration: &api::LocalVolumeMigration,
@@ -331,7 +344,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         }
     }
 
-    /// Says in the message what the migration waits for, when it says something else now.
+    /// Writes `message` to `status.message`, to say what the migration waits for. Does nothing when
+    /// the status already has this message.
     pub(super) async fn note(&self, migration: &api::LocalVolumeMigration, message: String) -> Result<(), Status> {
         let mut status = migration.status.clone().unwrap_or_default();
         if status.message.as_deref() != Some(message.as_str()) {
@@ -341,25 +355,26 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(())
     }
 
-    /// Calls the move back, for `reason`.
+    /// Cancels the move for `reason`: moves the migration to `RollingBack`.
     async fn give_up(&self, migration: &api::LocalVolumeMigration, reason: String) -> Result<(), Status> {
         let notice = events::Notice::warning("MigrationRollingBack", format!("the move is called back: {reason}"));
         self.enter(migration, api::MigrationPhase::RollingBack, notice, |_| {}).await.map(|_| ())
     }
 
-    /// The pods of the namespace that are alive and mount one of `claims`.
+    /// Returns the pods in `namespace` that have not finished and use one of `claims`.
     pub(super) async fn users(&self, namespace: &str, claims: &[String]) -> Result<Vec<Pod>, Status> {
         let pods = self.store.pods(namespace).await?;
         Ok(pods.into_iter().filter(|pod| alive(pod) && pod_claims(pod).iter().any(|c| claims.contains(c))).collect())
     }
 
-    /// The LocalPathVolume a claim is bound to, when it is one of this driver.
+    /// Returns the `LocalPathVolume` that the claim is bound to, or `None` when the claim is not
+    /// bound to a volume of this driver.
     async fn volume_of_claim(&self, namespace: &str, claim: &str) -> Result<Option<api::LocalPathVolume>, Status> {
         let Some(name) = self.store.claim_volume(namespace, claim).await? else { return Ok(None) };
         Ok(self.store.volume(&name).await?)
     }
 
-    /// Why the agent of `node` cannot take part in a migration; `None` when it can.
+    /// Says why the agent of `node` cannot take part in a migration. Returns `None` when it can.
     async fn unable(&self, node: &str) -> Result<Option<String>, Status> {
         let local_node = self.store.node(node).await?;
         let status = local_node.as_ref().and_then(|node| node.status.as_ref());
@@ -372,7 +387,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         self.silent(node).await
     }
 
-    /// Why the agent of `node` is taken for gone: it has not reported for too long.
+    /// Says for how long the agent of `node` has not reported, when this is longer than the agent
+    /// timeout: the controller then treats the agent as down. Returns `None` when the agent reports
+    /// in time.
     pub(super) async fn silent(&self, node: &str) -> Result<Option<String>, Status> {
         let local_node = self.store.node(node).await?;
         let age =
@@ -384,8 +401,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         })
     }
 
-    /// The claims a migration names, by themselves or by their pods, each with its volume; or
-    /// why the migration cannot be done. `pods` are the pods of its namespace that are alive.
+    /// Returns the claims of the migration with their volumes: the claims in `spec.claims`, or the
+    /// claims of this driver used by the pods that match `spec.podSelector`. The inner `Err` says
+    /// why the migration cannot be done. `pods` are the pods of the namespace that have not
+    /// finished.
     pub(super) async fn chosen(
         &self,
         migration: &api::LocalVolumeMigration,
@@ -443,7 +462,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(Ok(found))
     }
 
-    /// What the migration is to move, or why it cannot be done.
+    /// Returns the volumes that the migration must move to `targetNode`; the volumes that are
+    /// already there are left out. The inner `Err` says why the migration cannot be done.
     async fn resolve(
         &self,
         migration: &api::LocalVolumeMigration,
@@ -524,8 +544,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             if let Some(other) = holder(&migrations, uid, volume.metadata.uid.as_deref().unwrap_or_default()) {
                 return refuse(&held_by(other));
             }
-            // The pods are taken to the target by the label of the volume, and a PersistentVolume
-            // of an earlier version does not ask for it.
+            // The scheduler puts the pods on the target node because of the node label of the
+            // volume. A PersistentVolume created by an earlier version does not require this label,
+            // so its pods would not follow the volume.
             let persistent_volume = self.store.persistent_volume(&name).await?;
             if persistent_volume.is_some_and(|pv| !super::placement::follows_label(&pv)) {
                 return refuse(&format!(
@@ -594,7 +615,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(())
     }
 
-    /// The volumes of the migration as they are now, or why the migration cannot go on with them.
+    /// Returns the volumes of the migration as they are now. The inner `Err` says why the migration
+    /// cannot continue: a volume or a claim was deleted.
     pub(super) async fn current(
         &self,
         migration: &api::LocalVolumeMigration,
@@ -616,8 +638,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(Ok(current))
     }
 
-    /// The pods that mount the volumes of the migration, alive, on another node than the target
-    /// or on none yet.
+    /// Returns the pods that use the volumes of the migration, have not finished, and are bound to
+    /// a node other than the target node or to no node yet.
     async fn away(&self, migration: &api::LocalVolumeMigration, current: &Current) -> Result<Vec<Pod>, Status> {
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         let claims: Vec<String> = current.iter().map(|(entry, _)| entry.claim.clone()).collect();
@@ -625,8 +647,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(self.users(namespace, &claims).await?.into_iter().filter(|pod| node_of(pod) != Some(target)).collect())
     }
 
-    /// Copies the volumes to the target while the pods run, then checks that the cutover can
-    /// start and starts it.
+    /// Copies the volumes to the target node while the pods are running. When all copies are done,
+    /// it checks that the cutover can start and starts it.
     async fn precopy(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let current = match self.current(migration).await? {
             Ok(current) => current,
@@ -645,7 +667,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         };
         let missing: Vec<&api::LocalPathVolume> = current.iter().map(|(_, v)| v).filter(|v| has(v).is_none()).collect();
         if !missing.is_empty() {
-            // The room is looked at and taken under the lock of every placement.
+            // Hold the placement lock while the free space is checked and the operations are
+            // created, so that no other placement takes the same space in between.
             let _placing = self.placing.lock().await;
             let mut pools: BTreeMap<&str, u64> = BTreeMap::new();
             for volume in &missing {
@@ -678,7 +701,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return self.note(migration, note).await;
         }
 
-        // Before the volumes are fenced: whatever stops the cutover now leaves the pods running.
+        // Run these checks before the fence: if something blocks the cutover now, the pods keep
+        // running.
         let travelling = current.iter().find_map(|(entry, v)| Some((&entry.claim, v.destination()?)));
         if let Some((claim, node)) = travelling {
             let note = format!("the volume of claim {claim} is on its way to node {node}, after a pod: waiting");
@@ -705,8 +729,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         .map(|_| ())
     }
 
-    /// Sends the volumes to the target, evicts their pods, runs the last pass and hands the
-    /// volumes over, all of them at once.
+    /// Sets `spec.node` of the volumes to the target node, evicts their pods, runs the last pass,
+    /// and then hands over all volumes at once.
     async fn cut_over(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let current = match self.current(migration).await? {
             Ok(current) => current,
@@ -727,7 +751,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return self.give_up(migration, why).await;
         }
 
-        // The fence: the node with the data mounts the volumes no more.
+        // The fence: set `spec.node` to the target node. After that the node that holds the data
+        // does not mount the volumes any more.
         let mut fenced = true;
         for (entry, volume) in &current {
             if volume.spec.node == target {
@@ -744,12 +769,13 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         if !fenced {
             return Ok(());
         }
-        // Before any pod is stopped: the one created in its place goes where the label is.
+        // Move the node labels of the volumes to the target node before any pod is evicted: the
+        // scheduler puts the replacement pod on the node that has the labels.
         let names: Vec<&str> = current.iter().map(|(entry, _)| entry.volume.as_str()).collect();
         self.settle(&names).await?;
 
-        // The pods that may have the volumes mounted: the ones created before the cutover. The
-        // ones created since cannot mount them.
+        // Only the pods created before the cutover started can have the volumes mounted. Pods
+        // created later cannot mount them, so they are not evicted.
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         let before: Vec<Pod> = self
             .away(migration, &current)
@@ -774,7 +800,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return self.note(migration, format!("waiting for pods {} to stop", listed(&names))).await;
         }
 
-        // The last pass of each volume, as soon as nothing has it mounted.
+        // No pod has the volumes mounted now. Create the last pass (`Sync`) for every volume and
+        // wait until all of them are copied.
         let client = client_ref(migration);
         let operations = self.store.operations().await?;
         let mut copied = 0;
@@ -795,7 +822,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return self.note(migration, note).await;
         }
 
-        // The point of no return: the decision is written first, the handover follows it.
+        // The point of no return. Write the `Finishing` phase first, then hand over the volumes. If
+        // the controller stops in between, `finish` completes the hand over.
         let note = format!("the volumes are handed over to node {target}");
         let downtime = now.saturating_sub(started);
         let notice = events::Notice::normal("VolumesHandedOver", note);
@@ -810,8 +838,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(())
     }
 
-    /// Hands over what is not yet, brings the pods to the target, and ends the migration once
-    /// the target has the volumes.
+    /// Hands over the volumes that are not handed over yet, and evicts the pods that started on
+    /// another node. Marks the migration `Succeeded` when the agent of the target node has reported
+    /// the volumes `Ready`.
     async fn finish(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let target = migration.spec.target_node.as_str();
         let client = client_ref(migration);
@@ -822,7 +851,7 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         for entry in &status.volumes {
             let volume = self.store.volume(&entry.volume).await?;
             let volume = volume.filter(|v| v.metadata.uid.as_deref().unwrap_or_default() == entry.volume_uid);
-            // A volume deleted meanwhile has nowhere to go.
+            // Skip a volume that was deleted in the meantime: there is nothing to move.
             let Some(volume) = volume.filter(|v| v.metadata.deletion_timestamp.is_none()) else { continue };
             if volume.data_node() != target {
                 over = false;
@@ -835,7 +864,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                             self.hand_over(&volume, target).await?
                         }
                         Some(_) => {}
-                        // The volume changed after the last pass: one more.
+                        // No `Sync` matches the volume: the volume changed after the last pass.
+                        // Create one more pass.
                         None => {
                             let pass = in_parts(last_pass(&client, &volume, target), migration.spec.parallelism);
                             self.store.create_operation(&pass).await?
@@ -849,7 +879,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             return self.note(migration, format!("handing the volumes over to node {target}")).await;
         }
 
-        // A pod that is not on a node yet goes where the labels of the volumes are.
+        // Evict only the pods that are bound to another node. A pod that is not bound to a node yet
+        // will be scheduled to the node that has the labels of the volumes.
         let namespace = migration.metadata.namespace.as_deref().unwrap_or_default();
         let strays: Vec<Pod> = self
             .away(migration, &current)
@@ -887,8 +918,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             .map(|_| ())
     }
 
-    /// Calls the move of every volume back and evicts the pods that went to the target for it;
-    /// then the migration has failed.
+    /// Cancels the move of every volume, and evicts the pods that were scheduled to the target node
+    /// to wait for the volumes. When nothing is left to undo, marks the migration `Failed`.
     async fn roll_back(&self, migration: &api::LocalVolumeMigration, now: u64) -> Result<(), Status> {
         let target = migration.spec.target_node.as_str();
         let client = client_ref(migration);
@@ -909,7 +940,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             self.enter(migration, api::MigrationPhase::Failed, notice, |s| s.completed_at = Some(api::time(now)))
                 .await?;
         } else if self.silent(target).await?.is_some() {
-            // The room on the target stays taken until its agent has removed the copies.
+            // The agent of the target node does not report. The space on the target node stays
+            // reserved until this agent removes the copies, so the message says what the migration
+            // waits for.
             let reason = status.message.clone().unwrap_or_default();
             let waiting = format!("the copies on node {target} are removed when its agent is back");
             if !reason.contains(&waiting) {
@@ -919,9 +952,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(())
     }
 
-    /// Takes one step to call back what `client` began with `volume` on `node`: a `Cancel` of
-    /// its chain there, and the volume sent back to where its data is. Returns whether nothing
-    /// is left to do.
+    /// Takes one step to undo what `client` started with `volume` on `node`: creates a `Cancel` for
+    /// the chain of operations on that node, and sets `spec.node` back to the node that holds the
+    /// data. Returns `true` when nothing is left to do.
     async fn call_back(
         &self,
         volume: &api::LocalPathVolume,
@@ -932,7 +965,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         if volume.metadata.deletion_timestamp.is_some() {
             return Ok(true);
         }
-        // On the node of its data a volume is sent nowhere but to another StorageClass.
+        // When `node` is the node that holds the data, the volume was not moving to another node:
+        // it was changing its StorageClass. Undo that change instead.
         if volume.data_node() == node {
             return self.call_back_in_place(volume, client, operations).await;
         }
@@ -956,10 +990,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(done)
     }
 
-    /// Evicts the pods of `claims` that went to `target` after the volumes of a migration that
-    /// is called back: the volumes do not come, and the pods would never start there. The
-    /// labels of the volumes are put back first, so that the pods created instead go to the
-    /// data. Returns whether no such pod is left.
+    /// Evicts the pods of `claims` that were scheduled to `target` to wait for the volumes of a
+    /// cancelled migration. The volumes will not arrive there, so these pods would never start.
+    /// First it moves the node labels of the volumes back, so that the replacement pods are
+    /// scheduled to the node that holds the data. Returns `true` when no such pod is left.
     async fn release_pods(
         &self,
         namespace: &str,
@@ -976,8 +1010,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
         Ok(there.is_empty())
     }
 
-    /// Settles what migrations that are gone left on the nodes. A group with a volume handed over
-    /// is completed - a group is never split between two nodes - and any other is called back.
+    /// Cleans up what deleted migrations left on the nodes. The operations of one deleted migration
+    /// form a group. If one volume of the group is already handed over, the controller completes
+    /// the group, because the volumes of a group must never be split between two nodes. Otherwise
+    /// it cancels the group.
     async fn tidy(&self, migrations: &[api::LocalVolumeMigration]) -> Result<(), Status> {
         let live: BTreeSet<&str> = migrations.iter().filter_map(|m| m.metadata.uid.as_deref()).collect();
         let operations = self.store.operations().await?;
@@ -991,8 +1027,10 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
             let named = |volume: &api::LocalPathVolume, op: &api::LocalCSIAgentOperation| {
                 volume.metadata.name.as_deref() == Some(op.spec.volume.as_str())
             };
-            // A volume that changes its StorageClass is on the node of its last pass all along:
-            // it is handed over when it is as the `Copy` of the group says it is to be.
+            // A volume that changes its StorageClass never leaves its node, so the node of its
+            // `Sync` does not show whether it is handed over. Such a volume is handed over when
+            // `status.from` is not set and its spec keeps the data where the description of the
+            // `Copy` keeps it.
             let changed = |volume: &api::LocalPathVolume, op: &api::LocalCSIAgentOperation| {
                 let copy = group.iter().find(|other| other.same_chain(op) && other.description().is_some());
                 let becomes = copy.and_then(|copy| copy.description());
@@ -1034,7 +1072,9 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                     self.call_back(volume, &node, &client, &operations).await?;
                     called_back = true;
                 }
-                // The pods of a volume that stays on its node are where they have to be.
+                // Evict the waiting pods only after a cancelled move to another node. The pods of a
+                // volume that stays on its node (a change of StorageClass) are already on the right
+                // node.
                 if let Some((namespace, claim)) = client.namespace.as_deref().zip(volume.spec.claim.as_ref())
                     && called_back
                     && !op.in_place()
@@ -1044,8 +1084,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
                 }
             }
         }
-        // A volume that is on record as kept the way it was, and that no migration has and no
-        // chain takes anywhere: a call back that was not finished. It is finished here.
+        // A volume still has `status.from`, but no migration holds it and no chain of operations
+        // works on it. This is a cancellation that was not finished: finish it here.
         for volume in &volumes {
             let uid = volume.metadata.uid.as_deref().unwrap_or_default();
             if volume.status.as_ref().is_none_or(|status| status.from.is_none())
@@ -1062,7 +1102,8 @@ impl<S: store::Store + store::Migrations> ControllerService<S> {
 }
 
 impl<S: store::Migrations> ControllerService<S> {
-    /// The part of the metrics page about migrations.
+    /// Returns the part of the metrics page about migrations, or an empty string when the
+    /// migrations cannot be read.
     pub async fn migration_metrics(&self) -> String {
         match self.store.migrations().await {
             Ok(migrations) => crate::metrics::migrations(&migrations),
@@ -1081,7 +1122,7 @@ mod tests {
     use crate::store::memory;
 
     const GIB: u64 = 1 << 30;
-    /// When the pods of the tests were created.
+    /// The creation time of the pods in the tests.
     const CREATED: u64 = 1_000;
     const NOW: u64 = 2_000;
 
@@ -1103,8 +1144,9 @@ mod tests {
         .unwrap()
     }
 
-    /// Nodes a and b with agents that can be asked for copies; Floating volumes of `claims` on
-    /// node a, ready; pod app-0 of a ReplicaSet uses them there.
+    /// Builds the test cluster: nodes a and b with agents that can run copy operations; a ready
+    /// `Floating` volume on node a for each of `claims`; pod app-0 of a ReplicaSet that uses them
+    /// on node a.
     async fn cluster(claims: &[&str]) -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
         let store = Arc::new(memory::MemoryStore::default());
         store.add_pool("a", "default", 100 * GIB);
@@ -1116,7 +1158,7 @@ mod tests {
         (Arc::new(ControllerService::new(store.clone())), store)
     }
 
-    /// A ready volume `pv-<claim>` on node a, bound to claim `claim` of namespace default.
+    /// Adds a ready volume `pv-<claim>` on node a, bound to claim `claim` in namespace default.
     async fn add_volume(store: &memory::MemoryStore, claim: &str, mobility: api::Mobility) {
         let name = format!("pv-{claim}");
         let spec = serde_json::json!({"pool": "default", "sizeBytes": GIB, "node": "a", "dirMode": "0770"});
@@ -1150,7 +1192,7 @@ mod tests {
         status(store).phase
     }
 
-    /// The agents do what they are asked at once.
+    /// Makes the agents complete every operation immediately.
     fn agents(store: &memory::MemoryStore) {
         for operation in store.operations.lock().unwrap().values_mut() {
             let state = match operation.spec.kind {
@@ -1165,8 +1207,9 @@ mod tests {
         store.operations.lock().unwrap().get(name).cloned()
     }
 
-    /// Passes of the loop at `now` until the migration is in `phase`, the agents doing their part
-    /// between them when `helped`.
+    /// Runs passes of the migration loop at `now` until the migration is in phase `expected`. When
+    /// `helped` is set, the agents complete their operations after each pass. Panics after 20
+    /// passes.
     async fn until_phase(
         service: &ControllerService<memory::MemoryStore>,
         store: &memory::MemoryStore,
@@ -1217,8 +1260,8 @@ mod tests {
         }
         service.migrate_once(NOW).await;
         assert_eq!(*store.evicted.lock().unwrap(), [("default".into(), "app-0".into())]);
-        // A pod the ReplicaSet makes meanwhile: the scheduler puts it on the target, the only node
-        // with the labels of the volumes.
+        // The ReplicaSet creates a new pod in the meantime. The scheduler puts it on the target
+        // node, the only node with the labels of the volumes.
         let mut replacement = pod("app-1", "b", &["data", "wal"], Some("ReplicaSet"));
         replacement.metadata.creation_timestamp = Some(api::time(NOW + 1));
         store.add_pod("default", replacement);
@@ -1339,7 +1382,7 @@ mod tests {
         service.migrate_once(NOW).await;
         service.migrate_once(NOW).await;
         agents(&store);
-        // The pod went to node c, and its volume follows it.
+        // The pod moved to node c, and its volume follows it.
         store.change("pv-data", |v| v.spec.node = "c".into());
         service.migrate_once(NOW).await;
         assert_eq!(phase(&store), Some(api::MigrationPhase::Precopying));
@@ -1359,7 +1402,8 @@ mod tests {
         }
         assert_eq!(store.get("pv-data").unwrap().spec.node, "b");
         assert!(status(&store).message.unwrap().contains("waiting for pods app-0 to stop"));
-        // A pod that went to the target after the label of the volume meanwhile.
+        // In the meantime a pod was scheduled to the target node, because the label of the volume
+        // is there.
         store.add_pod("default", pod("app-1", "b", &["data"], Some("ReplicaSet")));
 
         service.migrate_once(NOW + 600).await;
@@ -1390,7 +1434,7 @@ mod tests {
         assert_eq!(phase(&store), Some(api::MigrationPhase::Failed), "refused: the two do not fit together");
         assert!(status(&store).message.unwrap().contains("has 1610612736 bytes left, 2147483648 needed"));
 
-        // Room taken between the admission and the copies.
+        // The space is taken between the admission and the creation of the copies.
         let (service, store) = cluster(&["data"]).await;
         store.add_migration(migration(&["data"], None));
         service.migrate_once(NOW).await;
@@ -1443,7 +1487,7 @@ mod tests {
         let (service, store) = cluster(&["data", "wal"]).await;
         store.add_migration(migration(&["data", "wal"], None));
         until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
-        // The fence, the eviction, the last passes.
+        // Three passes: the fence, the eviction, the last passes.
         for _ in 0..3 {
             service.migrate_once(NOW).await;
             agents(&store);
@@ -1454,7 +1498,7 @@ mod tests {
             "both last passes are done: {:?}",
             status(&store)
         );
-        // The controller stopped after the first handover, and the migration was deleted.
+        // The controller stopped after the first hand over, and then the migration was deleted.
         service.hand_over(&store.get("pv-data").unwrap(), "b").await.unwrap();
         store.migrations.lock().unwrap().clear();
         service.migrate_once(NOW).await;
@@ -1462,8 +1506,9 @@ mod tests {
         assert!(operation_named(&store, "pv-wal-cancel-uid-of-m").is_none());
     }
 
-    /// Node a and b; a Pinned volume `pv-data` of claim data on node a with its PersistentVolume,
-    /// as csi-provisioner made it; pod app-0 of a ReplicaSet uses it there.
+    /// Builds nodes a and b; a `Pinned` volume `pv-data` of claim data on node a, with its
+    /// PersistentVolume as csi-provisioner created it; pod app-0 of a ReplicaSet that uses the
+    /// volume on node a.
     async fn pinned() -> (Arc<ControllerService<memory::MemoryStore>>, Arc<memory::MemoryStore>) {
         let (service, store) = cluster(&[]).await;
         add_volume(&store, "data", api::Mobility::Pinned).await;
@@ -1495,8 +1540,8 @@ mod tests {
         (service, store)
     }
 
-    /// Takes the migration of the pinned volume up to the handover, the pod on node a evicted and
-    /// one its ReplicaSet made meanwhile waiting for a node.
+    /// Runs the migration of the pinned volume up to the hand over. The pod on node a is evicted,
+    /// and the pod that its ReplicaSet created in the meantime is not bound to a node yet.
     async fn handed_over(service: &ControllerService<memory::MemoryStore>, store: &memory::MemoryStore) {
         store.add_migration(migration(&["data"], None));
         until_phase(service, store, NOW, true, api::MigrationPhase::CuttingOver).await;
@@ -1518,8 +1563,8 @@ mod tests {
         names.iter().map(|name| name.to_string()).collect()
     }
 
-    /// The PersistentVolume of `pv-data` as this version makes it: for a node with the label
-    /// of the volume.
+    /// Gives the PersistentVolume of `pv-data` the node affinity that this version sets: it
+    /// requires a node with the label of the volume.
     fn follow_label(store: &memory::MemoryStore) {
         let mut persistent_volume = store.persistent_volume_named("pv-data").expect("the PersistentVolume");
         persistent_volume.spec.as_mut().unwrap().node_affinity = Some(crate::controller::node_affinity("pv-data"));
@@ -1536,14 +1581,14 @@ mod tests {
         assert_eq!(store.labelled("pv-data"), nodes(&["a"]), "the pods run on a while the copy is warm");
         assert!(store.evicted.lock().unwrap().is_empty());
 
-        // The fence, then the eviction.
+        // Two passes: the fence, then the eviction.
         for _ in 0..2 {
             service.migrate_once(NOW).await;
         }
         assert_eq!(store.evicted.lock().unwrap().len(), 1, "the pod is told to stop");
         assert!(store.pod("default", "app-0").is_some(), "and has not stopped yet");
         assert_eq!(store.labelled("pv-data"), nodes(&["b"]), "a pod created in its place goes to the target");
-        // The loop of the labels leaves it there.
+        // The loop that places the labels (`place_once`) leaves the label on the target node.
         service.place_once().await.unwrap();
         assert_eq!(store.labelled("pv-data"), nodes(&["b"]));
     }
@@ -1559,7 +1604,8 @@ mod tests {
             service.migrate_once(NOW).await;
         }
         assert_eq!(store.labelled("pv-data"), nodes(&["b"]));
-        // Pods of the claim that went to the target after the label, and one of another claim.
+        // A pod of the claim was scheduled to the target node, because the label of the volume is
+        // there. A pod of another claim runs there too.
         store.add_pod("default", pod("app-1", "b", &["data"], Some("ReplicaSet")));
         store.add_pod("default", pod("other-0", "b", &["other"], Some("ReplicaSet")));
 
@@ -1587,8 +1633,8 @@ mod tests {
         assert!(store.pod("default", "app-1").is_some(), "the pod waiting for the volume is not evicted");
     }
 
-    /// Makes pool default of these nodes a thin pool, and the volume of claim data a thin
-    /// logical volume with ext4 in it.
+    /// Makes pool `default` on `nodes` a thin pool, and makes the volume of claim data a thin
+    /// logical volume with ext4.
     fn thin(store: &memory::MemoryStore, nodes: &[&str]) {
         for node in nodes {
             let mut reported = store.nodes.lock().unwrap();
@@ -1612,7 +1658,7 @@ mod tests {
 
     #[tokio::test]
     async fn volume_is_refused_a_target_whose_pool_is_of_another_kind() {
-        // A logical volume to a pool of directories.
+        // A thin logical volume does not move to a directory pool.
         let (service, store) = cluster(&["data"]).await;
         thin(&store, &["a"]);
         store.add_migration(migration(&["data"], None));
@@ -1626,7 +1672,7 @@ mod tests {
         assert!(store.operations.lock().unwrap().is_empty());
         assert_eq!(store.get("pv-data").unwrap().spec.node, "a");
 
-        // A directory to a thin pool.
+        // A directory volume does not move to a thin pool.
         let (service, store) = cluster(&["data"]).await;
         store.nodes.lock().unwrap().get_mut("b").unwrap().status.as_mut().unwrap().pools[0].backend =
             api::PoolBackend::ThinLvm;
@@ -1713,13 +1759,13 @@ mod tests {
         wide.spec.parallelism = Some(4);
         store.add_migration(wide);
         until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
-        // The fence, the eviction, the last passes.
+        // Three passes: the fence, the eviction, the last passes.
         for _ in 0..3 {
             service.migrate_once(NOW).await;
             agents(&store);
         }
-        // One volume is handed over, the last pass of the other is not there, and the migration
-        // was deleted: the group is completed without it.
+        // One volume is handed over, the last pass of the other volume is missing, and the
+        // migration was deleted. The controller completes the group without the migration.
         service.hand_over(&store.get("pv-data").unwrap(), "b").await.unwrap();
         let generation = store.get("pv-wal").unwrap().metadata.generation.unwrap();
         let last = format!("pv-wal-sync-{generation}");
@@ -1737,13 +1783,13 @@ mod tests {
         wide.spec.parallelism = Some(4);
         store.add_migration(wide);
         until_phase(&service, &store, NOW, true, api::MigrationPhase::CuttingOver).await;
-        // The fence, the eviction, the last passes.
+        // Three passes: the fence, the eviction, the last passes.
         for _ in 0..3 {
             service.migrate_once(NOW).await;
             agents(&store);
         }
-        // The controller stopped after it began to hand over: one volume is on the target, and
-        // the last pass of the other is not there any more.
+        // The controller stopped after it started the hand over: one volume is on the target node,
+        // and the last pass of the other volume does not exist any more.
         service.hand_over(&store.get("pv-data").unwrap(), "b").await.unwrap();
         for migration in store.migrations.lock().unwrap().values_mut() {
             migration.status.get_or_insert_with(Default::default).phase = Some(api::MigrationPhase::Finishing);

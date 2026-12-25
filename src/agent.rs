@@ -1,8 +1,10 @@
-//! The agent of a storage node: makes the directories of the pools match the LocalPathVolumes whose
-//! data belongs on this node, and reports the pools in the LocalPathNode of the node.
+//! The agent of a storage node. It makes the volume directories in the pools of this node match the
+//! `LocalPathVolume` objects whose data is on this node. It also reports the pools of the node in
+//! the `LocalPathNode` object.
 //!
-//! Data is never dropped on a doubt. A volume directory without a LocalPathVolume is brought back
-//! as a volume, and a volume whose directory vanished is marked lost instead of getting a new one.
+//! The agent never deletes data when it is in doubt. If a volume directory has no
+//! `LocalPathVolume`, the agent restores the volume from the directory. If the directory of a
+//! volume is missing, the agent marks the volume as lost and does not create a new empty directory.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,36 +23,38 @@ use tokio::sync::Notify;
 
 use crate::{api, backend, config, events, metrics, moving, pool, quota, tls, volumes};
 
-/// How often pools are re-examined and usage is refreshed when nothing changes.
+/// How often the agent makes a pass and reads the usage of the volumes again when nothing changes.
 const RESYNC: Duration = Duration::from_secs(30);
 
-/// How often the node is reported when nothing changes: the report is also the sign of life the
-/// controller goes by.
+/// How often the agent reports the node when nothing changes. The controller also uses this report
+/// as the heartbeat of the agent.
 const REPORT: Duration = Duration::from_secs(30);
 
-/// What the agent does about one volume.
+/// What the agent does with one volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Create the directory if needed and apply limits.
+    /// Create the volume directory if it is missing, and apply the limits.
     Ensure { limits: quota::Limits, mode: u32 },
-    /// Remove the directory and release the volume.
+    /// Remove the directory and release the volume (see `Agent::release`).
     Remove,
-    /// Move the directory to the trash for this many seconds and release the volume.
+    /// Move the directory to the trash for `grace_seconds` seconds and release the volume.
     Trash { grace_seconds: u64 },
-    /// The directory of a volume that was ready is gone: an empty one must not take its place.
+    /// The volume was ready, but its directory is missing. The agent marks the volume as lost. It
+    /// must not create an empty directory in its place.
     MarkLost,
-    /// Nothing can be done now; the reason goes into the status.
+    /// The agent can do nothing now. The reason is written to the status.
     Wait(String),
 }
 
-/// Decides what to do about `volume`, whose data belongs on this node. `pool` is the pool of
-/// the volume with its state, `exists` tells whether the volume directory is there.
+/// Decides what to do with `volume`, whose data is on this node. `pool` is the status of the pool
+/// of the volume, or `None` if this node has no such pool. `exists` says whether the volume
+/// directory exists.
 pub fn plan(volume: &api::LocalPathVolume, pool: Option<&api::PoolStatus>, exists: bool) -> Action {
     let Some(pool) = pool else {
         return Action::Wait(format!("this node has no pool {}", volume.spec.pool));
     };
     if pool.state != api::PoolState::Ready {
-        // A path that failed its checks is never written to, not even to delete.
+        // The agent never writes to a pool that failed its checks, not even to delete a volume.
         return Action::Wait(format!("pool {} at {} is {:?}", pool.name, pool.path, pool.state));
     }
     if volume.metadata.deletion_timestamp.is_some() {
@@ -59,7 +63,8 @@ pub fn plan(volume: &api::LocalPathVolume, pool: Option<&api::PoolStatus>, exist
             grace_seconds => Action::Trash { grace_seconds },
         };
     }
-    // A volume that has moved between nodes has data somewhere, whatever its phase says.
+    // A volume that was handed over at least once (`status.moves` > 0) has data somewhere, whatever
+    // its phase is.
     let had_data = matches!(volume.phase(), Some(api::Phase::Ready | api::Phase::Orphaned | api::Phase::Lost))
         || volume.moves() > 0;
     if !exists && had_data {
@@ -72,17 +77,19 @@ pub fn plan(volume: &api::LocalPathVolume, pool: Option<&api::PoolStatus>, exist
     Action::Ensure { limits, mode }
 }
 
-/// Whether `fresh`, just read from the API server, is the volume the agent has in its cache.
+/// Returns whether `fresh`, just read from the API server, is the same object as `cached`, the
+/// volume from the cache of the agent. They are the same when both have the same uid.
 ///
-/// The cache may be behind: a volume it shows as marked for deletion may have been released
-/// already (its node was taken for gone), or replaced by a new volume of the same name. Acting
-/// on such a view would remove data that is to be kept.
+/// The cache can be stale. A volume that the cache shows as marked for deletion may already be
+/// released (the controller decided that its node had left the cluster). A new volume with the same
+/// name may also have replaced it. If the agent acted on the stale object, it would remove data
+/// that must be kept.
 pub fn still_the_same(cached: &api::LocalPathVolume, fresh: Option<&api::LocalPathVolume>) -> bool {
     fresh.is_some_and(|fresh| fresh.metadata.uid.is_some() && fresh.metadata.uid == cached.metadata.uid)
 }
 
-/// Bytes the volumes may still write within their sizes. Usage that is not known (a volume not
-/// measured yet) counts as none.
+/// Returns how many bytes the volumes can still write within their sizes. A volume whose usage is
+/// not known yet (it was not measured) counts as empty.
 pub fn unclaimed_bytes<'a>(volumes: impl IntoIterator<Item = &'a api::LocalPathVolume>) -> u64 {
     volumes
         .into_iter()
@@ -90,19 +97,25 @@ pub fn unclaimed_bytes<'a>(volumes: impl IntoIterator<Item = &'a api::LocalPathV
         .sum()
 }
 
-/// Bytes the trash of `pool` has to leave free for the volumes of the pool: what they may still
-/// write. A pool without quota accounts nothing, neither what a volume has written nor what an
-/// entry of the trash holds: every volume would count as empty, and with less free space than
-/// the sizes add up to the whole trash would go, entry after entry, each freeing nothing that
-/// is known. Nothing there says that the trash is in the way: it is kept until it expires.
+/// Returns how many bytes the trash of `pool` must leave free for the volumes of the pool: what the
+/// volumes can still write.
+///
+/// For a pool without quota the result is 0. Such a pool does not measure what a volume has written
+/// or what a trash entry holds, so every volume would count as empty. If the filesystem had less
+/// free space than the sum of the volume sizes, the agent would remove the whole trash, entry by
+/// entry, without knowing whether that frees anything. Nothing shows that the trash takes space
+/// that the volumes need, so the trash is kept until it expires.
 pub fn room_owed<'a>(pool: &config::Pool, volumes: impl IntoIterator<Item = &'a api::LocalPathVolume>) -> u64 {
     if pool.quota { unclaimed_bytes(volumes) } else { 0 }
 }
 
-/// Bytes the trash of a pool has to leave free: `owed`, what its volumes may still write, and
-/// for a pool that says how full it is (see [`backend::Fill`]) what keeps it from being short of
-/// data by `limits`. With the metadata short the whole trash goes: nothing says what an entry
-/// holds of it.
+/// Returns how many bytes the trash of a pool must leave free.
+///
+/// `owed` is what the volumes of the pool can still write. If the pool reports how full it is (see
+/// [`backend::Fill`]), the result is also at least the part of `capacity_bytes` above
+/// `limits.short_of_data`, so that the pool does not become short of data. If the pool is short of
+/// metadata, the result is `u64::MAX` and the whole trash is removed: nothing says how much
+/// metadata a trash entry holds.
 pub fn room_kept_by(limits: &config::FillLimits, fill: Option<&backend::Fill>, capacity_bytes: u64, owed: u64) -> u64 {
     let Some(fill) = fill else { return owed };
     if fill.short_by(limits) == Some(backend::Lack::Metadata) {
@@ -112,21 +125,24 @@ pub fn room_kept_by(limits: &config::FillLimits, fill: Option<&backend::Fill>, c
     owed.max((capacity_bytes as f64 * reserve).ceil() as u64)
 }
 
-/// [`room_kept_by`] the limits of a pool that is told none.
+/// [`room_kept_by`] with the default limits, for a pool whose configuration sets none.
 pub fn room_kept(fill: Option<&backend::Fill>, capacity_bytes: u64, owed: u64) -> u64 {
     room_kept_by(&config::FillLimits::default(), fill, capacity_bytes, owed)
 }
 
-/// Whether the snapshots of a volume stay in its pool: while a copy is made of them (see
-/// [`copied_from`]), unless the pool is full and the volume in use. A snapshot of such a volume
-/// takes a block of the pool for every block the volume writes over; one of a volume that
-/// nothing has mounted takes no more than it has.
+/// Returns whether the agent keeps the snapshots of a volume in its pool.
+///
+/// The snapshots stay while a copy is made from them (`copied`, see [`copied_from`]). There is one
+/// exception: the pool is full and the volume is in use. A snapshot of a volume in use takes one
+/// more block of the pool for every block that the volume overwrites. A snapshot of a volume that
+/// is not mounted does not grow.
 pub fn snapshots_stay(copied: bool, pool_is_full: bool, in_use: bool) -> bool {
     copied && !(pool_is_full && in_use)
 }
 
-/// Whether a `Copy` keeps a copy of `volume` on `node`: one of the volume as it is now, not
-/// called off, and either not complete or completed less than its `retainForSeconds` ago.
+/// Returns whether a `Copy` operation keeps a copy of `volume` on `node`. The operation must copy
+/// the volume as it is now and must not be cancelled. Its copy must be either incomplete or
+/// completed less than `retainForSeconds` ago.
 pub fn kept_copy(
     volume: &api::LocalPathVolume,
     node: &str,
@@ -142,21 +158,24 @@ pub fn kept_copy(
     })
 }
 
-/// How what a pool has as a volume stands to the record of the volume, by the moves each has
-/// seen: a volume is handed over with one move more, and what it was is left with one less.
+/// How the data that a pool holds under the name of a volume relates to the `LocalPathVolume`
+/// object. The agent compares `moves` in the passport of the data with `status.moves` of the
+/// object. Every hand over adds one to `status.moves`, so the data from before the hand over has a
+/// smaller number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
-    /// The data is of before the last hand over: it is put away, and a complete copy that lies
-    /// next to it in its pool is the volume.
+    /// The data is from before the last hand over. The agent moves it to the trash, and a complete
+    /// copy next to it in the same pool becomes the volume.
     Older,
-    /// The data is the volume: a copy next to it in its pool is of a change that was called
-    /// back, and goes.
+    /// The data is the volume. A copy next to it in the same pool was made for a change that was
+    /// cancelled, and the agent removes the copy.
     NotOlder,
-    /// The passport cannot be read: nothing is put away, and nothing is removed.
+    /// The passport cannot be read. The agent moves nothing to the trash and removes nothing.
     Unknown,
 }
 
-/// See [`Standing`]: `passport` is the one of the data, `moves` the ones of the record.
+/// Compares `passport`, the passport of the data, with `moves`, the `status.moves` of the
+/// `LocalPathVolume`. See [`Standing`].
 pub fn age(passport: Option<&api::Passport>, moves: u64) -> Standing {
     match passport {
         Some(passport) if passport.moves < moves => Standing::Older,
@@ -165,8 +184,9 @@ pub fn age(passport: Option<&api::Passport>, moves: u64) -> Standing {
     }
 }
 
-/// Whether a `Copy` keeps a copy of `volume` in `pool` of `node` for a volume that is to change
-/// its StorageClass: the copy is made in the pool the volume is to be in, not in the one it has.
+/// Returns whether a `Copy` operation keeps a copy of `volume` in `pool` on `node` for a change of
+/// StorageClass. Such a copy is made in the pool that the volume will have, not in the pool that it
+/// has now.
 pub fn copied_into(
     volume: &api::LocalPathVolume,
     node: &str,
@@ -184,11 +204,15 @@ pub fn copied_into(
     })
 }
 
-/// Whether a copy of `volume` on another node is still made of what this node, `node`, has of
-/// it: `operations`, the ones of the volume, have a `Sync` that takes the volume from here and
-/// is not done, or a `Copy` from here whose chain is neither closed nor called off, and whose
-/// copy is kept or about to be completed by the `Sync` the volume is sent away for. The
-/// snapshots a pool keeps for such copies are of use for that long.
+/// Returns whether a copy of `volume` on another node is still being made from the data on this
+/// node, `node`. A pool keeps snapshots for such copies, and it needs them for that long.
+///
+/// `operations` are the operations of the volume. The result is `true` when one of them is:
+///
+/// - a `Sync` that takes the volume from this node and has not copied it yet;
+/// - a `Copy` from this node whose chain is open and not cancelled, if its copy is still retained
+///   or the volume is already being moved to the node of the copy (the `Sync` of that move
+///   completes the copy).
 pub fn copied_from(
     volume: Option<&api::LocalPathVolume>,
     node: &str,
@@ -210,9 +234,10 @@ pub fn copied_from(
     })
 }
 
-/// The phase of a volume whose directory is in place with its limits, and what is said with
-/// it. A volume an agent brought back from a directory is `Orphaned` for as long as it carries
-/// the mark of that: until an administrator has approved it.
+/// Returns the phase of a volume whose directory exists and has its limits, and the status message
+/// for that phase. A volume that an agent restored from a directory has the restore label. It is
+/// `Orphaned` while it has the label, that is until an administrator approves it. Any other volume
+/// is `Ready`.
 pub fn standing(volume: &api::LocalPathVolume) -> (api::Phase, Option<String>) {
     if !volume.brought_back() {
         return (api::Phase::Ready, None);
@@ -228,13 +253,14 @@ pub fn standing(volume: &api::LocalPathVolume) -> (api::Phase, Option<String>) {
     (api::Phase::Orphaned, Some(message))
 }
 
-/// The condition `Ready` an agent writes with the phase of a volume: the same in the form the
-/// tools of Kubernetes read, with the reason as a word and with the generation of the volume it
-/// is about.
+/// Builds the `Ready` condition that the agent writes together with the phase of a volume. The
+/// condition says the same as the phase, in the form that Kubernetes tools read: with a one-word
+/// `reason` and with the generation of the volume that the condition describes.
 ///
-/// `waiting` says that the agent could do nothing about the volume this time, and `message` why.
-/// The phase is then the one the volume had: of a volume that was ready the agent cannot say
-/// whether it still is, and the condition is `Unknown`.
+/// `waiting` means that the agent could not act on the volume this time, and `message` says why.
+/// The phase is then the phase that the volume had before. If that phase is `Ready`, `Orphaned` or
+/// `Lost`, the agent cannot tell whether it still holds, so the status of the condition is
+/// `Unknown`.
 pub fn readiness(
     volume: &api::LocalPathVolume,
     pool: Option<&api::PoolStatus>,
@@ -247,7 +273,7 @@ pub fn readiness(
         (false, api::Phase::Ready) => api::REASON_PROVISIONED,
         (false, api::Phase::Orphaned) => api::REASON_AWAITING_APPROVAL,
         (false, api::Phase::Lost) => api::REASON_DIRECTORY_LOST,
-        // The agent waits: a volume is `Pending` in no other case.
+        // In all remaining cases the agent waits: a volume is `Pending` only while the agent waits.
         _ if pool.is_none_or(|pool| pool.state != api::PoolState::Ready) => api::REASON_POOL_NOT_READY,
         _ if volume.spec.mode().is_none() => api::REASON_INVALID_DIR_MODE,
         _ => api::REASON_COPY_INCOMPLETE,
@@ -257,7 +283,8 @@ pub fn readiness(
         (true, api::Phase::Ready | api::Phase::Orphaned | api::Phase::Lost) => "Unknown",
         _ => "False",
     };
-    // The time of the last change of the status, not of the last report.
+    // `lastTransitionTime` is the time when the status last changed, not the time of the last
+    // report. Keep the old time while the status stays the same.
     let since = volume.condition(api::READY).filter(|before| before.status == status);
     Condition {
         type_: api::READY.to_string(),
@@ -269,16 +296,17 @@ pub fn readiness(
     }
 }
 
-/// What of a volume the agents act on: where it has to be and where it is, and whether it is
-/// being deleted. What an agent reports of its own volumes - the phase, the applied size, the
-/// usage - is not among it, and neither is a copy: that is reported in its operation.
+/// The part of a volume that the agents act on: where the volume must be, where it is, and whether
+/// it is being deleted. It does not include what an agent reports about its own volumes: the phase,
+/// the applied size, the usage. It does not include a copy either: the agent reports a copy in the
+/// operation of that copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Concern {
     uid: Option<String>,
-    /// Changes with every change of the spec.
+    /// `metadata.generation`. It changes with every change of the spec.
     generation: Option<i64>,
     deleting: bool,
-    /// Brought back from a directory and not approved yet: the phase says so.
+    /// The volume was restored from a directory and is not approved yet. The phase depends on it.
     orphaned: bool,
     node: Option<String>,
     moves: u64,
@@ -298,12 +326,14 @@ impl Concern {
     }
 }
 
-/// Whether a change of a LocalPathVolume is one the agent has something to do about. `seen` is what
-/// it knew of the volumes before.
+/// Returns whether a change of a `LocalPathVolume` gives the agent something to do, so that the
+/// agent must make a pass. `seen` is what the agent knew about the volumes before. The function
+/// updates it.
 ///
-/// Every agent watches every volume, and an agent reports the usage of the volumes of its node:
-/// were each report a reason for a pass, a pod that writes would keep the agents of all nodes
-/// reading their disks, and its own agent reporting again what the pass before had changed.
+/// Every agent watches every volume, and every agent reports the usage of the volumes of its node.
+/// If each such report started a pass, one pod that writes would make the agents of all nodes read
+/// their disks again and again. Its own agent would also report again what the previous pass had
+/// just changed.
 pub fn worth_a_pass(seen: &mut HashMap<String, Concern>, event: &watcher::Event<api::LocalPathVolume>) -> bool {
     match event {
         watcher::Event::Apply(volume) | watcher::Event::InitApply(volume) => {
@@ -314,7 +344,8 @@ pub fn worth_a_pass(seen: &mut HashMap<String, Concern>, event: &watcher::Event<
             seen.remove(&volume.name_any());
             true
         }
-        // The volumes are listed anew: what is not listed again is gone.
+        // The watch lists all volumes again. A volume that is not in the new list was deleted, so
+        // forget everything.
         watcher::Event::Init => {
             seen.clear();
             false
@@ -323,7 +354,8 @@ pub fn worth_a_pass(seen: &mut HashMap<String, Concern>, event: &watcher::Event<
     }
 }
 
-/// Examines a pool of the configuration on this node.
+/// Examines a directory pool of the configuration on this node and returns its status. `mountinfo`
+/// is the content of `/proc/self/mountinfo`.
 pub fn pool_status(pool: &config::Pool, mountinfo: &str) -> api::PoolStatus {
     let mut status = api::PoolStatus {
         name: pool.name.clone(),
@@ -351,7 +383,7 @@ pub fn pool_status(pool: &config::Pool, mountinfo: &str) -> api::PoolStatus {
     if let Ok(stats) = pool::stats(&pool.path) {
         status.capacity_bytes = stats.total_bytes;
         status.available_bytes = stats.available_bytes;
-        // A pool that failed its checks holds no volumes: there is nothing to allocate in it.
+        // A pool that failed its checks holds no volumes, so nothing can be allocated in it.
         if status.state == api::PoolState::Ready {
             status.allocatable_bytes = (stats.total_bytes as f64 * pool.overcommit) as u64;
         }
@@ -359,14 +391,14 @@ pub fn pool_status(pool: &config::Pool, mountinfo: &str) -> api::PoolStatus {
     status
 }
 
-/// Why the agent could not do its part for a volume, or report.
+/// Why the agent could not act on a volume or could not report the node.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Api(#[from] kube::Error),
     #[error(transparent)]
     Disk(#[from] std::io::Error),
-    /// A task that works on the disk has panicked.
+    /// A task that works on the disk panicked.
     #[error(transparent)]
     Task(#[from] tokio::task::JoinError),
     #[error("volume without a name")]
@@ -377,12 +409,13 @@ pub enum Error {
     NoNode(String),
 }
 
-/// The event that tells the state of a pool: what is wrong and what to do about it.
+/// Builds the event that describes the state of a pool: what is wrong and how to fix it.
 pub fn pool_event(pool: &api::PoolStatus) -> events::Notice {
     let (name, path) = (&pool.name, &pool.path);
     let not_ready = |note: String| events::Notice::warning("PoolNotReady", note);
     match pool.state {
-        // Ready, and nothing may be allocated in it: it holds its volumes and takes no more.
+        // The pool is ready, but nothing can be allocated in it: it keeps its volumes and accepts
+        // no new ones.
         api::PoolState::Ready if pool.allocatable_bytes == 0 => {
             let why = pool.message.as_deref().unwrap_or("it takes no more volumes");
             events::Notice::warning("PoolFull", format!("pool {name}: {why}"))
@@ -402,13 +435,15 @@ pub fn pool_event(pool: &api::PoolStatus) -> events::Notice {
     }
 }
 
-/// Whether what a volume occupies tells how full it is. Not for a block device: what the pool
-/// has mapped for it is what its workload ever wrote, and writes within its size do not fail.
+/// Returns whether the space that a volume occupies shows how full the volume is. This is `false`
+/// for a block volume. The space that the pool has mapped for a block volume is everything that its
+/// workload ever wrote, and writes within the size of the volume do not fail.
 pub fn fills(passport: Option<&api::Passport>) -> bool {
     passport.is_none_or(|passport| passport.spec.volume_mode != api::VolumeMode::Block)
 }
 
-/// What is on the disks of the node, for the metrics page: pools, volume directories, trash.
+/// Collects what is on the disks of the node for the metrics page: the pools, the volume
+/// directories and the trash.
 pub fn samples(
     config: &config::Config,
 ) -> (Vec<api::PoolStatus>, Vec<metrics::VolumeSample>, Vec<metrics::TrashSample>) {
@@ -442,8 +477,8 @@ pub fn samples(
     (statuses, volume_samples, trash_samples)
 }
 
-/// How full the pools of the node are that say it, and how many of their volumes have
-/// snapshots, for the metrics page.
+/// Collects, for the metrics page, how full the pools of the node are and how many of their volumes
+/// have snapshots. Only the pools that report how full they are are included.
 pub fn fill_samples(config: &config::Config) -> Vec<metrics::FillSample> {
     let backends = backend::Pools::new(config);
     let sample = |backend: &Arc<dyn backend::Backend>| {
@@ -464,14 +499,15 @@ fn pools(backends: &backend::Pools) -> Vec<api::PoolStatus> {
     backends.iter().map(|backend| backend.examine(&mountinfo)).collect()
 }
 
-/// [`pools`], read off the threads of the runtime: a pool on a disk that hangs must not stop
-/// the report of the node, the server of the kubelet and the copies under way.
+/// Runs [`pools`] outside the threads of the async runtime. A pool on a disk that hangs must not
+/// block the report of the node, the server that the kubelet calls, or the copies in progress.
 async fn examine_pools(backends: &backend::Pools) -> Vec<api::PoolStatus> {
     let backends = backends.clone();
     crate::blocking(move || pools(&backends)).await
 }
 
-/// What `work` does with the pool of `backend`, done off the threads of the runtime.
+/// Runs `work` on the pool of `backend` outside the threads of the async runtime and returns its
+/// result.
 async fn on_disk<T: Send + 'static>(
     backend: &Arc<dyn backend::Backend>,
     work: impl FnOnce(&dyn backend::Backend) -> T + Send + 'static,
@@ -480,8 +516,8 @@ async fn on_disk<T: Send + 'static>(
     crate::blocking(move || work(backend.as_ref())).await
 }
 
-/// Keeps the LocalPathNode of the node up to date, until the process is stopped. A change of a pool
-/// is reported at once, free space and the time of the report every `REPORT`.
+/// Keeps the `LocalPathNode` of the node up to date until the process stops. A change of a pool is
+/// reported immediately. The free space and the time of the report are reported every `REPORT`.
 async fn report_node(
     node: String,
     backends: backend::Pools,
@@ -500,7 +536,8 @@ async fn report_node(
                 pools: pools.clone(),
                 reported_at: Some(api::time(crate::unix_now())),
                 transfer_address: transport.address.clone(),
-                // Without an address nobody connects: the certificate would only mislead.
+                // Without an address no agent connects to this one, so a certificate would only
+                // mislead.
                 transfer_certificate: transport
                     .address
                     .as_ref()
@@ -538,8 +575,9 @@ async fn report(
     let existing = nodes.get_opt(node).await?;
     let owned = existing.as_ref().is_some_and(|n| n.metadata.owner_references.as_ref().is_some_and(|o| !o.is_empty()));
     if !owned {
-        // The uid is read every time: a Node that was deleted and registered again has a new
-        // one, and a LocalPathNode owned by the old one would be garbage-collected over and over.
+        // Read the uid of the Node every time. A Node that was deleted and registered again has a
+        // new uid. A `LocalPathNode` owned by the old uid would be garbage-collected again and
+        // again.
         let owner = cluster_nodes.get_opt(node).await?.as_ref().and_then(owner_reference);
         let owner = owner.ok_or_else(|| Error::NoNode(node.to_string()))?;
         match existing {
@@ -558,10 +596,10 @@ async fn report(
     Ok(())
 }
 
-/// The report of a node as a merge patch. All the fields, also the empty ones: a merge patch
-/// keeps what it does not mention, and the status itself leaves out what it has not. An agent
-/// that gives volumes out no more would leave its former address and certificate in the object,
-/// for the other agents to go by.
+/// Builds the report of a node as a merge patch. The patch names every field, and an empty field is
+/// `null`. A merge patch keeps the fields that it does not mention, and the serialized status omits
+/// its empty fields. Without the `null`, an agent that no longer serves volumes to other agents
+/// would leave its old address and certificate in the object, and the other agents would use them.
 fn report_patch(status: &api::LocalPathNodeStatus) -> serde_json::Value {
     json!({"status": {
         "pools": status.pools,
@@ -572,7 +610,7 @@ fn report_patch(status: &api::LocalPathNodeStatus) -> serde_json::Value {
     }})
 }
 
-/// Whether two sets of pools differ in nothing but their free space.
+/// Returns whether two lists of pools are equal when their free space is ignored.
 fn same_but_free_space(a: &[api::PoolStatus], b: &[api::PoolStatus]) -> bool {
     let without_free_space = |pools: &[api::PoolStatus]| -> Vec<api::PoolStatus> {
         pools.iter().cloned().map(|pool| api::PoolStatus { available_bytes: 0, ..pool }).collect()
@@ -580,26 +618,29 @@ fn same_but_free_space(a: &[api::PoolStatus], b: &[api::PoolStatus]) -> bool {
     without_free_space(a) == without_free_space(b)
 }
 
-/// Makes the Node the owner of its LocalPathNode: when the Node is deleted, Kubernetes removes the
-/// report of a node that is no more. `None` for a Node the API server has not given a uid.
+/// Builds the owner reference that makes the Node the owner of its `LocalPathNode`. When the Node
+/// is deleted, Kubernetes deletes the `LocalPathNode` of that node too. Returns `None` for a Node
+/// that has no name or no uid from the API server.
 pub fn owner_reference(node: &Node) -> Option<OwnerReference> {
     Some(OwnerReference {
         api_version: "v1".into(),
         kind: "Node".into(),
         name: node.metadata.name.clone()?,
         uid: node.metadata.uid.clone()?,
-        // Not a controller, and the deletion of the Node does not wait for the report.
+        // The Node is not a controller of the object, and the deletion of the Node does not wait
+        // for the deletion of the `LocalPathNode`.
         controller: None,
         block_owner_deletion: None,
     })
 }
 
-/// How the agent exchanges volumes with the agents of other nodes.
+/// How the agent exchanges volume data with the agents of other nodes.
 pub struct Transport {
-    /// Where this agent gives volumes out, `host:port`; `None` when it does not.
+    /// The address, `host:port`, where this agent serves volumes to other agents. `None` when it
+    /// does not serve them.
     pub address: Option<String>,
     pub identity: Arc<tls::Identity>,
-    /// The rsync binary.
+    /// The path of the rsync binary.
     pub rsync: PathBuf,
 }
 
@@ -638,7 +679,7 @@ impl Agent {
         }
     }
 
-    /// Runs until the process is stopped.
+    /// Runs the agent until the process stops.
     pub async fn run(self) {
         let (store, writer) = reflector::store();
         let changed = Arc::new(Notify::new());
@@ -658,7 +699,8 @@ impl Agent {
                 }
             }
         });
-        // The operations of this node: the controller asks for a copy there.
+        // Watch the `LocalCSIAgentOperation` objects of this node. The controller creates them to
+        // ask this agent for a copy.
         let (operations, operations_writer) = reflector::store();
         tokio::spawn({
             let api: Api<api::LocalCSIAgentOperation> = Api::all(self.client.clone());
@@ -676,7 +718,8 @@ impl Agent {
                 let mut stream = std::pin::pin!(stream);
                 while let Some(event) = stream.next().await {
                     match event {
-                        // A report of this agent changes the status only: not a reason for a pass.
+                        // A report of this agent changes only the status of an operation. So an
+                        // update of an operation that has a status does not start a pass.
                         Ok(watcher::Event::Apply(o)) if o.status.is_some() => {}
                         Ok(_) => changed.notify_one(),
                         Err(e) => tracing::warn!(error = %e, "watch of LocalCSIAgentOperations failed, retrying"),
@@ -684,10 +727,12 @@ impl Agent {
                 }
             }
         });
-        // The writers live in tasks that never end.
+        // `wait_until_ready` fails only when the writer is dropped. The writers live in tasks that
+        // never end, so the results are ignored.
         let _ = store.wait_until_ready().await;
         let _ = operations.wait_until_ready().await;
-        // On its own task: a long removal of a volume must not make the node look dead.
+        // The report runs in its own task: a long removal of a volume in the main loop must not
+        // delay the report and make the node look dead.
         tokio::spawn(report_node(
             self.node.clone(),
             self.pools.clone(),
@@ -711,12 +756,13 @@ impl Agent {
                 None
             }
         };
-        // Directories that could not be brought back or put away: each is complained about once.
+        // Directories that the agent could not restore or could not move to the trash. The agent
+        // warns about each of them once.
         let mut unreadable: HashSet<String> = HashSet::new();
         let mut measured: Option<Instant> = None;
         loop {
-            // Usage changes with every write of a pod. It is read and reported once in `RESYNC`,
-            // not on every pass: a pass may follow another at once.
+            // The usage changes with every write of a pod. The agent reads and reports it once per
+            // `RESYNC`, not on every pass, because one pass can follow another immediately.
             let measure = measured.is_none_or(|at| at.elapsed() >= RESYNC);
             if measure {
                 measured = Some(Instant::now());
@@ -726,8 +772,8 @@ impl Agent {
             let busy = |name: &str| receiver.as_ref().is_some_and(|r| r.busy(name));
             for volume in all.iter().filter(|v| v.data_node() == self.node) {
                 let name = volume.metadata.name.as_deref().unwrap_or_default();
-                // A copy of the volume is still being written here: its directories are not
-                // touched until that has stopped.
+                // A task is still writing a copy of the volume on this node. The agent does not
+                // touch the directories of the volume until the task has stopped.
                 if busy(name) {
                     continue;
                 }
@@ -747,8 +793,9 @@ impl Agent {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.pool().name, error = %e, "cannot look for volumes without a LocalPathVolume");
                 }
-                // Before copies are started: a copy this node kept of a volume that comes back is
-                // what the new copy starts from.
+                // This runs before the copies are started (`receiver.sync` below). When a volume
+                // returns to this node, the new copy starts from the old copy that this node kept.
+                // So the old copy must be in the trash first.
                 if let Err(e) = self.retire_copies(pool, &all, &mut unreadable).await {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.pool().name, error = %e, "cannot put away the copies of volumes that have moved");
@@ -759,8 +806,10 @@ impl Agent {
                 receiver.sync(&all, &asked).await;
             }
             let busy = |name: &str| receiver.as_ref().is_some_and(|r| r.busy(name));
-            // A migration sends the volume here after its `Copy`, and so makes another generation
-            // of it: the copy is kept as the base of the `Sync` that comes next.
+            // The copy also stays while the volume is being moved to this node (`moving::sent`). A
+            // migration sets `spec.node` to this node after its `Copy`. That changes the generation
+            // of the volume, so the `Copy` no longer matches the volume. The copy must stay: the
+            // `Sync` that follows starts from it.
             let kept = |volume: &api::LocalPathVolume| {
                 kept_copy(volume, &self.node, &asked, crate::unix_now())
                     || moving::sent(volume, &self.node, &asked).is_some()
@@ -774,8 +823,8 @@ impl Agent {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot remove the copies nobody waits for");
                 }
-                // Room for the volumes that live here, for the ones on their way here, and for the
-                // copies kept here.
+                // Count the space for the volumes whose data is in this pool, for the volumes that
+                // are being moved to it, and for the copies that are kept in it.
                 let here = |v: &api::LocalPathVolume| v.data_node() == self.node;
                 let mine = all.iter().filter(|v| {
                     (v.data_pool() == pool.name && here(v))
@@ -788,36 +837,38 @@ impl Agent {
                     None
                 });
                 let room = room_kept_by(&backend.fill_limits(), fill.as_ref(), status.capacity_bytes, owed);
-                // What the pool says now, when it says: the volumes were gone over since the
-                // pools were examined.
+                // If the pool reports how full it is, use that value: it is fresher than `status`,
+                // because the pass has worked on the volumes since the pools were examined.
                 let available = fill.map(|fill| fill.data_available_bytes(status.capacity_bytes));
                 if let Err(e) = self.empty_trash(backend, available.unwrap_or(status.available_bytes), room).await {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot empty the trash");
                 }
-                // After the trash: a pool that is still full then gives up snapshots too.
+                // This runs after the trash is emptied. If the pool is still full then, the agent
+                // also removes snapshots.
                 if let Err(e) = self.forget_snapshots(backend).await {
                     metrics::count(&self.counters.reconcile_errors);
                     tracing::warn!(pool = %pool.name, error = %e, "cannot remove the snapshots no copy is made of");
                 }
             }
-            // The node reports on a task of its own: a pass that does not end shows only here.
+            // A separate task reports the node, so a pass that never ends is visible only through
+            // this timestamp.
             self.counters.last_pass.mark();
             let _ = tokio::time::timeout(RESYNC, changed.notified()).await;
         }
     }
 
-    /// Lets a volume go whose data is off the node: takes the finalizer of the driver off it.
-    /// The volume is the one just read from the API server; when its finalizers have changed
-    /// since, the patch fails and the next pass comes here again.
+    /// Releases a volume whose data is no longer on the node: removes the finalizer of the driver
+    /// from it. `volume` must be the object that was just read from the API server. If its
+    /// finalizers have changed since then, the patch fails, and the next pass tries again.
     async fn release(&self, volume: &api::LocalPathVolume) -> Result<(), kube::Error> {
         let Some(patch) = volume.without_finalizer() else { return Ok(()) };
         self.volumes.patch(&volume.name_any(), &PatchParams::default(), &Patch::Json::<()>(patch)).await?;
         Ok(())
     }
 
-    /// Brings the directory of `volume` in line with it and reports. `measure` says whether
-    /// this is a pass that reads the usage anew.
+    /// Makes the directory of `volume` match the object, and reports the result in the status of
+    /// the volume. `measure` says whether this pass reads the usage again.
     async fn reconcile(
         &self,
         volume: &api::LocalPathVolume,
@@ -829,19 +880,22 @@ impl Agent {
             && let Some(copy) = self.pools.get(&volume.spec.pool)
             && on_disk(copy, with(&name, |b, n| b.arrived(n))).await.unwrap_or(false)
         {
-            // Its last pass is copied: the volume is handed over to the copy, or called back,
-            // and which of the two the record says a moment later. Kept now, the data would be
-            // given the passport of a record that may be behind.
+            // The volume is changing its StorageClass, and the last pass of its copy is complete.
+            // The controller now either hands the volume over to the copy or cancels the change,
+            // and the object shows which of the two only a moment later. If the agent ran `ensure`
+            // on the data now, it would write a passport from an object that may be stale. So skip
+            // this pass.
             return Ok(());
         }
-        // While a volume changes its StorageClass its data is kept as it was.
+        // While a volume is changing its StorageClass, the agent keeps its data as the old
+        // description (`status.from`) says.
         let kept = volume.as_kept();
         let volume: &api::LocalPathVolume = &kept;
         let pool = self.pools.get(&volume.spec.pool).filter(|backend| backend.valid_name(&name));
         let pool_state = pools.iter().find(|p| p.name == volume.spec.pool);
         let usable = pool.filter(|_| pool_state.is_some_and(|p| p.state == api::PoolState::Ready));
-        // A pool that cannot be looked at says nothing about the volume: it is not marked lost
-        // for that. A pool that is not ready is never looked at.
+        // The agent never looks inside a pool that is not ready. If a ready pool cannot be read,
+        // the error ends this pass for the volume. In both cases the volume is not marked lost.
         let mut exists = match usable {
             Some(pool) => on_disk(pool, with(&name, |b, n| b.exists(n))).await?,
             None => false,
@@ -849,16 +903,17 @@ impl Agent {
         if let Some(pool) = usable.filter(|_| !exists && volume.metadata.deletion_timestamp.is_none())
             && on_disk(pool, with(&name, |b, n| b.arrived(n))).await?
         {
-            // The volume was handed over to this node: its copy becomes the volume.
+            // The volume was handed over to this node, and its complete copy waits in `incoming`.
+            // The copy becomes the volume.
             let read = self.volumes.get_opt(&name).await?;
             let Some(read) = read.filter(|read| still_the_same(volume, Some(read))) else { return Ok(()) };
-            // A copy is the volume only by a record that says so: the data is on this node, in
-            // this pool, and the volume is not sent to another StorageClass.
+            // The copy becomes the volume only if the fresh object says so: the data is on this
+            // node and in this pool, and the volume is not changing its StorageClass.
             if read.data_node() != self.node || read.changing().is_some() || read.spec.pool != volume.spec.pool {
                 return Ok(());
             }
-            // What the volume was before it changed its StorageClass goes first: the two may
-            // want one name.
+            // First move the old data of the volume, from before the change of StorageClass, to the
+            // trash. The old data and the copy may need the same name.
             self.put_away_former(&read, pool).await?;
             on_disk(pool, with(&name, |b, n| b.accept(n))).await?;
             metrics::count(&self.counters.accepted);
@@ -869,11 +924,11 @@ impl Agent {
             usable.filter(|pool| exists && pool.blocks().is_some() && volume.metadata.deletion_timestamp.is_none())
             && on_disk(pool, with(&name, |b, n| b.arrived(n))).await?
         {
-            // A complete copy next to the volume, in one thin pool: the volume was given another
-            // filesystem there. By the same record as above the copy is the volume, once what
-            // it was - older by its passport than the record - is put away. Next to a volume
-            // that is not older the copy is of a change that was called back, and goes with
-            // the `Cancel` of it.
+            // A complete copy is next to the volume in the same thin pool: the volume got another
+            // filesystem there. The copy becomes the volume under the same conditions as above,
+            // after the old data is moved to the trash. The old data is older than the object by
+            // its passport (`moves`). If the data is not older, the copy was made for a change that
+            // was cancelled. Such a copy is removed together with the `Cancel` of that change.
             let read = self.volumes.get_opt(&name).await?;
             let Some(read) = read.filter(|read| still_the_same(volume, Some(read))) else { return Ok(()) };
             if read.data_node() != self.node || read.changing().is_some() || read.spec.pool != volume.spec.pool {
@@ -891,22 +946,23 @@ impl Agent {
             && let Some(pool) = usable
             && on_disk(pool, with(&name, unfinished)).await
         {
-            // Never seen in practice: the volume was handed over while its copy was being redone.
+            // This was never seen in practice: the volume was handed over to this node while its
+            // copy was being made again.
             action = Action::Wait(format!(
                 "the copy of the volume on node {} was not completed: look into incoming/{name} of pool {}",
                 self.node, volume.spec.pool
             ));
         }
-        // Before data is removed or a directory is created, the cache is checked against the
-        // API server.
+        // Before the agent removes data or creates a directory, it reads the volume from the API
+        // server and checks the cached object against it.
         let fresh;
         let mut volume = volume;
         if matches!(action, Action::Remove | Action::Trash { .. })
             || (matches!(action, Action::Ensure { .. }) && !exists)
         {
             match self.volumes.get_opt(&name).await? {
-                // A record that names another pool for the data by now is acted on by the pass
-                // that reads it from the cache.
+                // The fresh object already names another pool for the data. Do nothing now: the
+                // pass that sees this object in the cache acts on it.
                 Some(read) if still_the_same(volume, Some(&read)) && read.data_pool() != volume.spec.pool => {
                     return Ok(());
                 }
@@ -959,7 +1015,8 @@ impl Agent {
                 (api::Phase::Lost, Some(format!("the directory of the volume is gone from node {}", self.node)))
             }
             (Action::Wait(reason), _) => (current.phase.unwrap_or(api::Phase::Pending), Some(reason.clone())),
-            // `plan` waits with a volume whose pool is not on the node.
+            // Not reachable through `plan`: it returns `Wait` for a volume whose pool is not on the
+            // node.
             (Action::Ensure { .. } | Action::Remove | Action::Trash { .. }, None) => {
                 return Err(Error::NoPool { volume: name, pool: volume.spec.pool.clone() });
             }
@@ -967,8 +1024,8 @@ impl Agent {
 
         let in_place = matches!(phase, api::Phase::Ready | api::Phase::Orphaned);
         let capacity_bytes = if in_place { Some(volume.spec.size_bytes) } else { current.capacity_bytes };
-        // The files are counted by a pool that limits them, and by no other: a count of zero
-        // would say that the volume is empty.
+        // Only a pool that limits the number of files counts them. For any other pool `usedInodes`
+        // is not reported: a zero would say that the volume is empty.
         let (used_bytes, used_inodes) = match pool.filter(|_| in_place) {
             Some(pool) if measure || current.used_bytes.is_none() => {
                 let counts_files = pool.pool().quota && pool.blocks().is_none();
@@ -988,7 +1045,8 @@ impl Agent {
             || current.reported_by.as_deref() != Some(self.node.as_str())
             || volume.condition(api::READY) != Some(&ready);
         if changed {
-            // The list is written whole: the conditions of other types stay as they are.
+            // A merge patch replaces the whole list of conditions, so the patch includes the
+            // conditions of other types unchanged.
             let others = current.conditions.iter().filter(|condition| condition.type_ != api::READY);
             let conditions: Vec<&Condition> = others.chain([&ready]).collect();
             let patch = json!({"status": {
@@ -1015,9 +1073,10 @@ impl Agent {
 }
 
 impl Agent {
-    /// Brings back volumes whose directory is in the pool while their LocalPathVolume is gone: the
-    /// node was away when the volume was deleted, the object was removed by force, etcd was
-    /// restored from an older backup.
+    /// Restores volumes that have a directory in the pool but no `LocalPathVolume`. This happens
+    /// when the node was out of the cluster while its volume was deleted, when the object was
+    /// removed by force, or when etcd was restored from an older backup. The agent creates the
+    /// object from the passport and puts the restore label on it.
     async fn adopt_orphans(
         &self,
         backend: &Arc<dyn backend::Backend>,
@@ -1026,7 +1085,8 @@ impl Agent {
     ) -> Result<(), Error> {
         let pool = backend.pool();
         for name in on_disk(backend, |b| b.list()).await?.into_iter().filter(|n| !known.contains(n.as_str())) {
-            // The watch may lag behind: only the API server knows that the volume does not exist.
+            // The cache can be stale. Only the API server can confirm that the volume does not
+            // exist.
             if self.volumes.get_opt(&name).await?.is_some() {
                 continue;
             }
@@ -1045,7 +1105,8 @@ impl Agent {
             volume.metadata.labels = Some([(crate::restore_label().to_string(), "true".to_string())].into());
             let created = self.volumes.create(&PostParams::default(), &volume).await?;
             if passport.moves > 0 {
-                // What tells this copy from an older one that another node may still have.
+                // Keep `moves` from the passport in the status. This number tells this copy from an
+                // older copy that another node may still have.
                 let patch = json!({"status": {"moves": passport.moves}});
                 self.volumes.patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
             }
@@ -1060,9 +1121,10 @@ impl Agent {
         Ok(())
     }
 
-    /// Puts away the copies of volumes whose data is on another node now: a volume that has
-    /// moved leaves its old copy behind, and it stays in the trash for a while - as a way back,
-    /// and as the start of the next copy should the volume return.
+    /// Retires the old copies of volumes whose data is now elsewhere. A volume that has moved to
+    /// another node leaves its old copy on this node. The agent moves that copy to the trash for
+    /// `transfer.keep_source_seconds`, or removes it when that is 0. In the trash the copy is a way
+    /// back, and the start of the next copy if the volume returns to this node.
     async fn retire_copies(
         &self,
         backend: &Arc<dyn backend::Backend>,
@@ -1070,9 +1132,9 @@ impl Agent {
         complained: &mut HashSet<String>,
     ) -> Result<(), Error> {
         let pool = backend.pool();
-        // On another node, or on this one in another pool: a volume that has changed its
-        // StorageClass leaves what it was in the pool of before. Two pools of one path are one
-        // directory, and what is in it is the volume.
+        // `elsewhere` is true when the data of the volume is on another node, or on this node in
+        // another pool. A volume that has changed its StorageClass leaves its old data in its old
+        // pool. Two pools with the same path are one directory, and the data in it is the volume.
         let same_path = |other: &str| self.pools.get(other).is_some_and(|other| other.pool().path == pool.path);
         let elsewhere = |volume: &api::LocalPathVolume| {
             let holder = volume.status.as_ref().and_then(|s| s.node.as_deref());
@@ -1094,8 +1156,9 @@ impl Agent {
                 node if node == self.node => format!("pool {} of this node", fresh.spec.pool),
                 node => format!("node {node}"),
             };
-            // Of two copies the one that has seen fewer moves is the older. A copy that is not
-            // older than what the cluster believes in is evidence of a rollback: it stays.
+            // Of two copies, the one with fewer `moves` is the older one. If the copy here is not
+            // older than the `LocalPathVolume` object, the state of the cluster was probably rolled
+            // back. The agent leaves such a copy in place and warns about it once.
             let passport = on_disk(backend, with(&name, |b, n| b.passport(n))).await;
             let passport = passport.ok().and_then(|json| api::Passport::parse(&json));
             if passport.is_none_or(|passport| passport.moves >= fresh.moves()) {
@@ -1136,9 +1199,10 @@ impl Agent {
         Ok(())
     }
 
-    /// Puts away what `volume`, which was handed over to its copy in `pool` of this node, was in
-    /// the other pools of the node: the data of before a change of StorageClass, older by its
-    /// passport than the record. Kept in the trash as the copy a move leaves behind is.
+    /// Moves the old data of `volume` in the other pools of this node to the trash. `volume` was
+    /// handed over to its copy in `pool` of this node after a change of StorageClass. The old data
+    /// is the data from before the change: its passport has fewer `moves` than the object. It is
+    /// kept in the trash in the same way as the copy that a move to another node leaves behind.
     async fn put_away_former(
         &self,
         volume: &api::LocalPathVolume,
@@ -1160,8 +1224,11 @@ impl Agent {
         Ok(())
     }
 
-    /// Puts away what `other` has as `volume` when it is older by its passport than the record:
-    /// the data of before a change of StorageClass that ended in `pool`. Returns whether it did.
+    /// Retires the data that pool `other` holds under the name of `volume`, if its passport has
+    /// fewer `moves` than the object. This is the data from before a change of StorageClass that
+    /// ended in `pool`. The data is moved to the trash for `transfer.keep_source_seconds`, or
+    /// removed when that is 0. Returns `true` if the data was retired, and `false` if it is not
+    /// older or its passport cannot be read.
     async fn put_away_older(
         &self,
         volume: &api::LocalPathVolume,
@@ -1206,8 +1273,9 @@ impl Agent {
         Ok(true)
     }
 
-    /// Removes received copies nobody waits for: the volume was sent elsewhere, went back to the
-    /// node it came from, or is gone, and no `Copy` keeps the copy (see [`kept_copy`]).
+    /// Removes the received copies that nobody needs. This is the case when the volume is now being
+    /// moved to another node, when its move to this node was cancelled, or when the volume was
+    /// deleted, and no `Copy` operation keeps the copy (see [`kept_copy`]).
     async fn clear_incoming(
         &self,
         backend: &Arc<dyn backend::Backend>,
@@ -1217,9 +1285,10 @@ impl Agent {
         warm: &impl Fn(&api::LocalPathVolume) -> bool,
     ) -> Result<(), Error> {
         let pool = backend.pool();
-        // A copy is needed while the volume is on its way here, from the moment it is handed
-        // over until it has become the volume, and while a `Copy` keeps it: in the pool of the
-        // volume, or for a volume that is to change its StorageClass in the pool it is to be in.
+        // A copy is needed in three cases: the volume is being moved to this node; the volume was
+        // handed over to this node and the copy has not become the volume yet; a `Copy` operation
+        // keeps the copy. The copy is in the pool of the volume. For a volume that is about to
+        // change its StorageClass, it is in the pool that the volume will have (`warm`).
         let needed = |volume: &api::LocalPathVolume| {
             let here = volume.data_node() == self.node && volume.metadata.deletion_timestamp.is_none();
             (volume.spec.pool == pool.name && (here || moving::wanted(volume, &self.node).is_some() || kept(volume)))
@@ -1230,16 +1299,20 @@ impl Agent {
                 continue;
             }
             let cached = all.iter().find(|v| v.metadata.name.as_deref() == Some(name.as_str()));
-            // A copy next to the volume, in one pool: of a volume that gets another filesystem
-            // there.
+            // `beside`: the copy is next to the volume, in the same pool. This is the copy of a
+            // volume that gets another filesystem in that pool.
             let beside = on_disk(backend, with(&name, |b, n| b.exists(n))).await?;
             if cached.is_some_and(|v| needed(v)) && !beside {
                 continue;
             }
-            // The cache may be behind: the API server has the last word before data is removed.
+            // The cache can be stale. Before the agent removes data, it reads the volume from the
+            // API server.
             if let Some(fresh) = self.volumes.get_opt(&name).await?.filter(|fresh| needed(fresh)) {
-                // Needed, but for a copy that only lies next to data that is the volume: the
-                // change it was made for was called back, `Cancel` or no `Cancel`.
+                // The volume still needs a copy by `needed`. The copy is removed anyway in one
+                // case: it is next to the volume, nothing waits for it (no change of StorageClass,
+                // no `Copy`, no move), and the volume next to it is not older than the object. Then
+                // that data is the volume, and the change that the copy was made for was cancelled,
+                // with or without a `Cancel` operation. In every other case the copy stays.
                 let waited_for = fresh.changing().is_some()
                     || kept(&fresh)
                     || warm(&fresh)
@@ -1259,11 +1332,11 @@ impl Agent {
         Ok(())
     }
 
-    /// Removes the snapshots of the volumes of a pool that keeps its volumes as block devices,
-    /// once no copy on another node is made of them: see [`copied_from`]. A snapshot holds on to
-    /// every block the volume has changed since, so in a pool that is full the ones of the
-    /// volumes in use go too, and the copies that were made of them start anew: see
-    /// [`snapshots_stay`].
+    /// Removes the snapshots of volumes in a pool that keeps its volumes as block devices, when no
+    /// copy on another node is made from them any more (see [`copied_from`]). A snapshot holds
+    /// every block that the volume has changed since the snapshot was taken. So in a full pool the
+    /// agent also removes the snapshots of the volumes in use, and the copies that were made from
+    /// them start again (see [`snapshots_stay`]).
     async fn forget_snapshots(&self, backend: &Arc<dyn backend::Backend>) -> Result<(), Error> {
         if backend.blocks().is_none() {
             return Ok(());
@@ -1274,8 +1347,8 @@ impl Agent {
             return Ok(());
         }
         let pool = &backend.pool().name;
-        // Asked now, not at the start of the pass: the trash has been emptied since. A pool that
-        // cannot be asked is not taken for full.
+        // Read how full the pool is now, not at the start of the pass: the trash was emptied in
+        // between. If the pool cannot be read, it is not treated as full.
         let full = on_disk(backend, |b| b.fill()).await.unwrap_or_else(|error| {
             tracing::warn!(%pool, %error, "cannot tell how full the pool is");
             None
@@ -1289,8 +1362,8 @@ impl Agent {
                 std::io::Result::Ok(!b.mounted_at(&mountinfo, name).is_empty())
             };
             let squeezed = full.is_some() && on_disk(backend, with(&name, in_use)).await?;
-            // The operations of other nodes are not what this agent follows, and the volume may
-            // have changed a moment ago: both are asked of the API server. Only a volume that
+            // This agent does not watch the operations of other nodes, and the volume may have
+            // changed a moment ago. So the agent reads both from the API server. Only a volume that
             // has snapshots gets here.
             let copied = !squeezed && {
                 let of_volume = ListParams::default().labels(&format!("{}={name}", crate::volume_label()));
@@ -1305,8 +1378,8 @@ impl Agent {
                 Some(volumes) => volumes.forget(name),
                 None => Ok(()),
             };
-            // A snapshot that a stream has not closed yet is not removed: the next pass tries
-            // again, and the snapshots of the other volumes do not wait for it.
+            // A snapshot that a stream still has open is not removed. The next pass tries again,
+            // and the snapshots of the other volumes do not wait for it.
             match on_disk(backend, with(&name, forget)).await {
                 Ok(()) if squeezed => {
                     tracing::warn!(volume = %name, %pool, short_of = ?full, "the pool is full: the snapshots of the volume, which is in use, are removed, and a copy that was made of them starts anew")
@@ -1322,7 +1395,8 @@ impl Agent {
         Ok(())
     }
 
-    /// Removes what has expired in the trash of the pool, and more when the volumes need the room.
+    /// Removes the expired entries from the trash of the pool. It removes more entries when the
+    /// volumes need the space.
     async fn empty_trash(
         &self,
         backend: &Arc<dyn backend::Backend>,
@@ -1345,7 +1419,7 @@ impl Agent {
     }
 }
 
-/// A call of `work` with the name of a volume, for [`on_disk`].
+/// Wraps `work`, which takes a backend and the name of a volume, into a closure for [`on_disk`].
 fn with<T>(
     volume: &str,
     work: impl FnOnce(&dyn backend::Backend, &str) -> T + Send + 'static,
@@ -1386,7 +1460,8 @@ mod tests {
         use api::OperationType::{Cancel, Copy, Sync};
         use api::TransferState::{Completed, Copied, Copying};
         use api::testing::{operation, reported};
-        // The volume on node a, where this agent runs; `sent` is the same sent to node b.
+        // `here` is the volume on node a, where this agent runs. `sent` is the same volume with
+        // `spec.node` set to node b.
         let mut here = volume(Some(api::Phase::Ready));
         here.metadata.generation = Some(1);
         let mut sent = here.clone();
@@ -1396,40 +1471,41 @@ mod tests {
         };
         assert!(!copied(&here, &[], 0), "nobody copies the volume");
 
-        // A migration copies it to node b while its pod runs.
+        // A migration copies the volume to node b while its pod is running.
         let copy = operation("copy", Copy, "b", "m-1", "pv-1", 1, "a");
         assert!(copied(&here, std::slice::from_ref(&copy), 0));
         assert!(copied(&here, &[reported(copy.clone(), Copying, None)], 0));
         assert!(!copied_from(None, "a", std::slice::from_ref(&copy), 0), "the volume is gone");
-        // The copy is complete, and kept for the 600 seconds its operation names.
+        // The copy is complete. It is retained for the 600 seconds that its operation sets.
         let complete = reported(copy.clone(), Copied, Some(100));
         assert!(copied(&here, std::slice::from_ref(&complete), 699));
         assert!(!copied(&here, std::slice::from_ref(&complete), 700), "the node that has the copy removes it");
-        // Longer when the volume was sent there meanwhile: the last pass starts from the copy.
+        // The copy is needed longer when the volume is being moved to node b by then: the last pass
+        // starts from the copy.
         assert!(copied(&sent, std::slice::from_ref(&complete), 700));
         let sync = operation("sync", Sync, "b", "m-1", "pv-1", 2, "a");
         assert!(copied(&sent, &[complete.clone(), sync.clone()], 700));
-        // The last pass is done: the chain is closed, whether the volume is handed over or not.
+        // The last pass is done. The chain is closed, whether the volume is handed over or not.
         let chain = [complete.clone(), reported(sync, Copied, Some(800))];
         assert!(!copied(&sent, &chain, 800));
         let mut moved = sent.clone();
         moved.status.as_mut().unwrap().node = Some("b".into());
         assert!(!copied(&moved, &chain, 800));
 
-        // The migration is called off, done or not.
+        // The migration is cancelled, whether its `Cancel` is done or not.
         let cancel = operation("cancel", Cancel, "b", "m-1", "pv-1", 1, "");
         assert!(!copied(&here, &[copy.clone(), cancel.clone()], 0));
         assert!(!copied(&here, &[copy.clone(), reported(cancel, Completed, Some(1))], 0));
-        // The `Cancel` of another client leaves the copy alone.
+        // A `Cancel` of another client does not affect the copy.
         let other = operation("cancel", Cancel, "b", "m-2", "pv-1", 1, "");
         assert!(copied(&here, &[copy.clone(), other], 0));
-        // A copy that another node gives out is made of the snapshots there.
+        // A copy whose source is another node (c) is made from the snapshots on that node.
         let elsewhere = operation("copy", Copy, "b", "m-1", "pv-1", 1, "c");
         assert!(!copied(&here, &[elsewhere], 0));
         let unrelated = operation("copy", Copy, "b", "m-1", "pv-2", 1, "a");
         assert!(!copied(&here, &[unrelated], 0));
 
-        // A volume that follows its pod: one `Sync`, of the volume as it is now.
+        // A volume that follows its pod has one `Sync`, for the volume as it is now.
         let sync = operation("sync", Sync, "b", "pv-1", "pv-1", 2, "a");
         assert!(copied(&sent, std::slice::from_ref(&sync), 0));
         assert!(copied(&sent, &[reported(sync.clone(), Copying, None)], 0));
@@ -1468,7 +1544,8 @@ mod tests {
 
     #[test]
     fn ready_volume_keeps_being_brought_to_its_spec() {
-        // This is how a resize reaches the quota: the directory exists, the size in the spec changed.
+        // This is how a resize reaches the quota: the directory exists, and the size in the spec
+        // has changed.
         let mut resized = volume(Some(api::Phase::Ready));
         resized.spec.size_bytes = 20 * GIB;
         let action = plan(&resized, Some(&pool(api::PoolState::Ready)), true);
@@ -1495,13 +1572,13 @@ mod tests {
         let mut cached = deleted(volume(Some(api::Phase::Ready)));
         cached.metadata.uid = Some("one".into());
         assert!(still_the_same(&cached, Some(&cached.clone())));
-        // Released while the agent was away: the object is gone.
+        // The volume was released while the agent was not running: the object no longer exists.
         assert!(!still_the_same(&cached, None));
-        // A new volume got the name.
+        // A new volume has the same name.
         let mut replacement = volume(None);
         replacement.metadata.uid = Some("two".into());
         assert!(!still_the_same(&cached, Some(&replacement)));
-        // Objects that never reached the API server have no uid and prove nothing.
+        // Objects that were never stored in the API server have no uid, so they prove nothing.
         assert!(!still_the_same(&volume(None), Some(&volume(None))));
     }
 
@@ -1517,7 +1594,7 @@ mod tests {
         assert!(news(&volume), "a volume the agent has not seen");
         assert!(!news(&volume));
 
-        // What the agent of the volume reports while a pod writes.
+        // These are the changes that the agent of the volume reports while a pod writes.
         let status = volume.status.as_mut().unwrap();
         (status.used_bytes, status.capacity_bytes, status.reported_by) = (Some(GIB), Some(10 * GIB), Some("a".into()));
         assert!(!news(&volume));
@@ -1526,7 +1603,7 @@ mod tests {
         volume.status.as_mut().unwrap().attached_node = Some("a".into());
         assert!(!news(&volume), "which node uses the volume changes nothing on the disks");
 
-        // The spec has changed: a resize, or the volume is sent to another node.
+        // The spec has changed: a resize, or `spec.node` names another node.
         volume.metadata.generation = Some(2);
         assert!(news(&volume));
         let status = volume.status.as_mut().unwrap();
@@ -1537,7 +1614,8 @@ mod tests {
 
         assert!(worth_a_pass(&mut seen, &watcher::Event::Delete(volume.clone())));
         assert!(worth_a_pass(&mut seen, &watcher::Event::Apply(volume.clone())), "a volume that was gone is new");
-        // After a break of the watch everything is listed anew, and what is gone is not.
+        // After the watch breaks, all volumes are listed again. A deleted volume is not in the new
+        // list.
         assert!(!worth_a_pass(&mut seen, &watcher::Event::Init));
         assert!(worth_a_pass(&mut seen, &watcher::Event::InitApply(volume.clone())));
         assert!(worth_a_pass(&mut seen, &watcher::Event::InitDone));
@@ -1566,7 +1644,7 @@ mod tests {
         let (warning, reason, note) = (notice.is_warning(), notice.reason, notice.note);
         assert!(warning && reason == "PoolNotReady", "{note}");
         assert!(note.contains("pool default") && note.contains("lvchange --zero y vg/pool"), "{note}");
-        // A state of a newer agent is not taken for a pool that holds volumes.
+        // A state that only a newer agent knows is not treated as a pool that holds volumes.
         assert!(pool_event(&pool(api::PoolState::Unknown)).is_warning());
     }
 
@@ -1636,12 +1714,13 @@ mod tests {
             transfer_certificate: Some("-----BEGIN CERTIFICATE-----".into()),
             capabilities: vec![api::CAPABILITY_OPERATIONS.into()],
         };
-        // Every field the status has is in the patch: one that is added and forgotten here
-        // would be reported once and never taken back.
+        // The patch must have every field of the status. This fails when a field is added to the
+        // status and forgotten in `report_patch`.
         let patch = report_patch(&serving);
         assert_eq!(patch["status"], serde_json::to_value(&serving).unwrap());
 
-        // The agent was started again without an address: null is what removes a field.
+        // The agent was started again without an address. A `null` in a merge patch removes the
+        // field.
         let silent = api::LocalPathNodeStatus { transfer_address: None, transfer_certificate: None, ..serving };
         let patch = report_patch(&silent);
         let status = patch["status"].as_object().unwrap();
@@ -1667,7 +1746,7 @@ mod tests {
         let mut kept = deleted(volume(Some(api::Phase::Ready)));
         kept.spec.delete_grace_seconds = 3600;
         assert_eq!(plan(&kept, Some(&pool(api::PoolState::Ready)), true), Action::Trash { grace_seconds: 3600 });
-        // A volume that is not deleted is not touched by its grace period.
+        // The grace period has no effect on a volume that is not being deleted.
         let mut alive = volume(Some(api::Phase::Ready));
         alive.spec.delete_grace_seconds = 3600;
         assert!(matches!(plan(&alive, Some(&pool(api::PoolState::Ready)), true), Action::Ensure { .. }));
@@ -1690,14 +1769,14 @@ mod tests {
         let plain =
             config::Pool { name: "default".into(), path, quota: false, require_mountpoint: false, overcommit: 1.0 };
         let accounted = config::Pool { quota: true, ..plain.clone() };
-        // Nobody knows what a volume of a pool without quota has written.
+        // A pool without quota does not measure what its volumes have written.
         let unmeasured = [volume(Some(api::Phase::Ready)), volume(Some(api::Phase::Ready))];
         assert_eq!(room_owed(&accounted, &unmeasured), 20 * GIB);
         assert_eq!(room_owed(&plain, &unmeasured), 0);
 
-        // The filesystem has less free space than the sizes of the volumes add up to: with
-        // quota that is the trash in the way of the volumes. Without, nothing says so, and an
-        // entry that has not expired stays.
+        // The filesystem has less free space than the sum of the volume sizes. With quota this
+        // means that the trash takes space that the volumes need. Without quota nothing shows that,
+        // so an entry that has not expired stays.
         let entry = |volume: &str, expires| volumes::Trashed {
             path: plain.path.join(format!("trash/{volume}.{expires}")),
             volume: volume.into(),
@@ -1712,13 +1791,14 @@ mod tests {
     fn trash_gives_way_where_the_pool_is_told_to_make_room() {
         let fill = |data_percent, metadata_percent| backend::Fill { data_percent, metadata_percent, metadata_bytes: 0 };
         let limits = config::FillLimits { short_of_data: 70.0, short_of_metadata: 30.0, ..Default::default() };
-        // Three tenths of the pool are kept free, not one.
+        // With `short_of_data: 70`, 30% of the pool is kept free, not 10%.
         assert_eq!(room_kept_by(&limits, Some(&fill(50.0, 10.0)), 100 * GIB, 0), 30 * GIB);
         assert_eq!(room_kept_by(&limits, Some(&fill(50.0, 10.0)), 100 * GIB, 40 * GIB), 40 * GIB);
-        // Short of metadata where it is told to be, and the whole trash goes.
+        // The pool is short of metadata by the configured limit (30%), so the whole trash is
+        // removed. By the default limit it is not short.
         assert_eq!(room_kept_by(&limits, Some(&fill(50.0, 30.0)), 100 * GIB, 0), u64::MAX);
         assert_eq!(room_kept(Some(&fill(50.0, 30.0)), 100 * GIB, 0), 10 * GIB);
-        // A pool that does not say how full it is has no levels.
+        // A pool that does not report how full it is has no limits: only `owed` counts.
         assert_eq!(room_kept_by(&limits, None, 100 * GIB, 3 * GIB), 3 * GIB);
     }
 
@@ -1730,31 +1810,33 @@ mod tests {
             volume: volume.into(),
             expires,
         };
-        // A pool of 100 GiB, none of the trash expired: 30 GiB and 20 GiB put away.
+        // A pool of 100 GiB. Its trash holds 30 GiB and 20 GiB, and no entry has expired.
         let trash = [(entry("pv-old", 5000), Some(30 * GIB)), (entry("pv-new", 6000), Some(20 * GIB))];
         let purged = |available, room| volumes::purge_candidates(&trash, 1000, available, room);
 
-        // A pool that does not say how full it is leaves what its volumes may still write.
+        // A pool that does not report how full it is keeps free what its volumes can still write.
         assert_eq!(room_kept(None, 100 * GIB, 3 * GIB), 3 * GIB);
-        // A thin pool leaves a tenth of itself free, whatever its volumes are owed.
+        // A thin pool keeps at least 10% of itself free, however little its volumes can still
+        // write.
         assert_eq!(room_kept(Some(&fill(50.0, 10.0)), 100 * GIB, 0), 10 * GIB);
         assert_eq!(room_kept(Some(&fill(50.0, 10.0)), 100 * GIB, 40 * GIB), 40 * GIB);
-        // With a tenth free nothing goes, and with less the oldest entry does.
+        // With 10% free nothing is removed. With less, the entry that expires first is removed.
         assert_eq!(purged(10 * GIB, room_kept(Some(&fill(90.0, 10.0)), 100 * GIB, 0)), []);
         assert_eq!(purged(8 * GIB, room_kept(Some(&fill(92.0, 10.0)), 100 * GIB, 0)), [entry("pv-old", 5000)]);
-        // Nothing says what an entry holds of the metadata: all of the trash goes.
+        // Nothing says how much metadata a trash entry holds, so the whole trash is removed.
         let all = [entry("pv-old", 5000), entry("pv-new", 6000)];
         assert_eq!(purged(80 * GIB, room_kept(Some(&fill(20.0, 60.0)), 100 * GIB, 0)), all);
     }
 
     #[test]
     fn snapshots_of_a_volume_in_use_go_when_its_pool_is_full() {
-        // While a copy is made of them they stay, and without one they go.
+        // The snapshots stay while a copy is made from them. Without a copy they are removed.
         assert!(snapshots_stay(true, false, false) && snapshots_stay(true, false, true));
         assert!(!snapshots_stay(false, false, false) && !snapshots_stay(false, true, true));
-        // In a pool that is full the ones of a volume in use go, whatever is copied.
+        // In a full pool the snapshots of a volume in use are removed, even while a copy is made.
         assert!(!snapshots_stay(true, true, true));
-        // The ones of a volume at rest hold nothing more, and the volume is leaving.
+        // The snapshots of a volume that is not in use do not grow, and the volume is leaving the
+        // node: they stay.
         assert!(snapshots_stay(true, true, false));
     }
 
@@ -1765,7 +1847,7 @@ mod tests {
             api::Passport { name: "pv-1".into(), spec: serde_json::from_value(spec).unwrap(), moves: 0 }
         };
         assert!(fills(Some(&passport("Filesystem"))));
-        // The alert on a volume that is almost full reads the metric this decides on.
+        // The alert for an almost full volume reads the metric that depends on this result.
         assert!(!fills(Some(&passport("Block"))));
         // A volume whose passport cannot be read is measured as before.
         assert!(fills(None));
@@ -1780,7 +1862,7 @@ mod tests {
         let (warning, reason, note) = (notice.is_warning(), notice.reason, notice.note);
         assert!(warning && reason == "PoolFull", "{reason}: {note}");
         assert!(note.contains("pool default") && note.contains("lvextend -L +<size> vg/pool"), "{note}");
-        // The pool that has room again is one that holds volumes, as before.
+        // A pool that has space again gets the `PoolReady` event, as before.
         let notice = pool_event(&pool(api::PoolState::Ready));
         assert!(!notice.is_warning() && notice.reason == "PoolReady");
     }
@@ -1827,7 +1909,8 @@ mod tests {
         };
         let refused = pool_status(&strict, "");
         assert_eq!(refused.state, api::PoolState::NotMountpoint);
-        // The filesystem is still measured, but nothing may be allocated in a refused pool.
+        // The filesystem is still measured, but nothing can be allocated in a pool that failed its
+        // checks.
         assert!(refused.capacity_bytes > 0);
         assert_eq!(refused.allocatable_bytes, 0);
         let no_mount_check = config::Pool { require_mountpoint: false, ..strict.clone() };
@@ -1850,14 +1933,14 @@ mod tests {
         orphan.spec.claim = Some(api::Claim { namespace: "infra".into(), name: "storage-postgres-0".into() });
         let (phase, message) = standing(&orphan);
         assert_eq!(phase, api::Phase::Orphaned);
-        // Whoever looks at the volume is told what it waits for, and whose it says it was.
+        // The message says what the volume waits for and which claim its directory names.
         let message = message.expect("an orphaned volume says what it waits for");
         assert!(message.contains("infra/storage-postgres-0"), "{message}");
         assert!(message.contains(&format!("{}=true", crate::restore_approval())), "{message}");
-        // Its claim cannot ask for it: an administrator is the only one to approve.
+        // The claim cannot request the volume: only an administrator can approve it.
         assert!(!message.contains("spec.volumeName"), "{message}");
 
-        // The controller takes the mark off when the volume is approved.
+        // The controller removes the restore label when the volume is approved.
         orphan.metadata.labels = None;
         assert_eq!(standing(&orphan), (api::Phase::Ready, None));
     }
@@ -1883,7 +1966,7 @@ mod tests {
         let mut orphan = brought_back(volume(Some(api::Phase::Orphaned)));
         assert!(worth_a_pass(&mut seen, &watcher::Event::Apply(orphan.clone())));
         assert!(!worth_a_pass(&mut seen, &watcher::Event::Apply(orphan.clone())));
-        // The mark is gone: the phase is for the agent to write anew.
+        // The restore label was removed: the agent must write the phase again.
         orphan.metadata.labels = None;
         assert!(worth_a_pass(&mut seen, &watcher::Event::Apply(orphan.clone())));
     }
@@ -1892,8 +1975,8 @@ mod tests {
         Time(text.parse().unwrap())
     }
 
-    /// The condition an agent writes of `volume` when it has brought it to `phase`, or could
-    /// not look at it (`waiting`).
+    /// Returns the status and the reason of the condition that the agent writes for `volume` in
+    /// `phase`. `waiting` means that the agent could not act on the volume.
     fn condition(
         volume: &api::LocalPathVolume,
         pool: api::PoolState,
@@ -1922,7 +2005,7 @@ mod tests {
             condition(&plain, api::PoolState::Ready, api::Phase::Orphaned, false),
             told("False", "AwaitingApproval")
         );
-        // The agent could not make the directory.
+        // The agent could not create the directory.
         assert_eq!(
             condition(&plain, api::PoolState::Missing, api::Phase::Pending, true),
             told("False", "PoolNotReady")
@@ -1941,7 +2024,7 @@ mod tests {
 
     #[test]
     fn condition_of_a_volume_the_agent_cannot_look_at_is_unknown() {
-        // The pool has failed its checks: the phase stays what it was, and that is all that is known.
+        // The pool failed its checks. The phase stays as it was, and the agent knows nothing more.
         for phase in [api::Phase::Ready, api::Phase::Lost, api::Phase::Orphaned] {
             let was = volume(Some(phase));
             assert_eq!(
@@ -1996,7 +2079,7 @@ mod tests {
         assert_eq!(became_ready.last_transition_time, first);
         seen.status.as_mut().unwrap().conditions = vec![became_ready];
 
-        // Resized: another generation, the same status.
+        // After a resize the generation is new and the status is the same.
         seen.metadata.generation = Some(2);
         let still_ready = report(&seen, api::Phase::Ready, false, &later);
         assert_eq!((still_ready.observed_generation, &still_ready.last_transition_time), (Some(2), &first));
@@ -2051,7 +2134,7 @@ mod tests {
         assert!(!warm(vec![complete.clone()], "a", "fast", 1_600), "it has waited its time");
         let cancel = testing::operation("pv-1-cancel", api::OperationType::Cancel, "a", "m-1", "pv-1", 3, "");
         assert!(!warm(vec![complete, cancel], "a", "fast", 1_100), "called off");
-        // A copy between nodes is made in the pool the volume has.
+        // A copy from another node is made in the pool that the volume has now.
         let plain = testing::operation("pv-1-copy", api::OperationType::Copy, "a", "m-1", "pv-1", 3, "b");
         assert!(!warm(vec![plain], "a", "default", 0));
     }
@@ -2062,13 +2145,15 @@ mod tests {
             let spec = serde_json::json!({"pool": "thin", "sizeBytes": 1 << 30, "node": "a", "dirMode": "0750"});
             api::Passport { name: "pv-1".into(), spec: serde_json::from_value(spec).unwrap(), moves }
         };
-        // Handed over to its copy: the record has one move more than the data of before.
+        // The volume was handed over to its copy: the object has one more move than the old data.
         assert_eq!(age(Some(&data(2)), 3), Standing::Older);
-        // Called back: the record was never handed over, and the data is the volume.
+        // The change was cancelled: the volume was never handed over, and the data is the volume.
         assert_eq!(age(Some(&data(3)), 3), Standing::NotOlder);
-        // Ahead of the record, as after a restore of the cluster from a backup: the volume too.
+        // The data is ahead of the object, as after a restore of the cluster from a backup: the
+        // data is the volume here too.
         assert_eq!(age(Some(&data(4)), 3), Standing::NotOlder);
-        // Data that does not say what it is: neither put away, nor a reason to remove a copy.
+        // The passport cannot be read: the data is not moved to the trash, and it is not a reason
+        // to remove a copy.
         assert_eq!(age(None, 3), Standing::Unknown);
         assert_eq!(age(None, 0), Standing::Unknown);
     }

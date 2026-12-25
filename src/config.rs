@@ -1,4 +1,4 @@
-//! Configuration of the agent: the pools the user prepared on the storage nodes.
+//! Configuration of the agent: the pools that the user prepared on the storage nodes.
 
 use std::path::PathBuf;
 
@@ -22,15 +22,16 @@ fn default_project_id_base() -> u32 {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pool {
     pub name: String,
-    /// Path of the pool on the node; the agent sees it at the same path.
+    /// Path of the pool on the node. The agent sees the pool at the same path.
     pub path: PathBuf,
-    /// Limit volumes by project quota. Without it a volume is a plain directory.
+    /// Whether a project quota limits the size of a volume. Without it a volume is a plain
+    /// directory.
     #[serde(default = "yes")]
     pub quota: bool,
-    /// Refuse a path that is not the root of a mounted filesystem.
+    /// Whether the agent refuses a path that is not the root of a mounted filesystem.
     #[serde(default = "yes")]
     pub require_mountpoint: bool,
-    /// Volume sizes may add up to the size of the filesystem times this ratio.
+    /// The sum of the volume sizes may reach the size of the filesystem multiplied by this ratio.
     #[serde(default = "one")]
     pub overcommit: f64,
 }
@@ -41,17 +42,20 @@ impl Pool {
     }
 }
 
-/// What stands for the name of the node in the volume group of a thin pool.
+/// The placeholder for the name of the node in the volume group of a thin pool.
 const NODE: &str = "{node}";
 
-/// From what percent written a thin pool gives way: see [`crate::backend::Fill`].
+/// How full a thin pool may get, in percent written, before it starts to free space and before it
+/// closes. See [`crate::backend::Fill`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FillLimits {
-    /// From here on the trash of the pool gives way, and no snapshot is made of a volume in use.
+    /// From this percent the agent removes entries of the trash of the pool before they expire, and
+    /// makes no snapshot of a volume that a pod uses.
     pub short_of_data: f64,
     pub short_of_metadata: f64,
-    /// From here on the pool takes no more volumes, until it is short of nothing, and keeps no
-    /// snapshot of a volume in use.
+    /// From this percent the pool takes no more volumes and keeps no snapshot of a volume that a
+    /// pod uses. The pool stays closed until both its data and its metadata are below the
+    /// `short_of_*` levels again.
     pub full_of_data: f64,
     pub full_of_metadata: f64,
 }
@@ -63,19 +67,20 @@ impl Default for FillLimits {
 }
 
 impl FillLimits {
-    /// The limits of a pool that is told none.
+    /// The default limits, for a pool whose configuration sets none.
     pub const USUAL: Self =
         Self { short_of_data: 90.0, short_of_metadata: 60.0, full_of_data: 95.0, full_of_metadata: 70.0 };
 
-    /// LVM itself makes no thin volume and no snapshot in a pool with less than a quarter of
-    /// its metadata left, or less than 4 MiB when that is less: LVM 2.03.31 refused at 75% of
-    /// 4 MiB, and with all the data written. A pool is closed before that: the last pass over
-    /// a volume that leaves the node needs a snapshot.
+    /// LVM itself creates no thin volume and no snapshot in a pool that has less than a quarter of
+    /// its metadata free, or less than 4 MiB when that is smaller. LVM 2.03.31 refused when 75% of
+    /// 4 MiB of metadata was written, and also when all the data was written. A pool must close
+    /// before that, because the last pass of the copy of a volume that leaves the node needs a
+    /// snapshot.
     pub const MOST_METADATA: f64 = 75.0;
     pub const MOST_DATA: f64 = 100.0;
 
-    /// Whether the limits are ones a pool can live by: room is made before the pool is closed,
-    /// and the pool is closed before LVM refuses a snapshot in it.
+    /// Returns whether the limits are usable: the pool starts to free space before it closes, and
+    /// it closes before LVM refuses a snapshot in it.
     pub fn valid(&self) -> bool {
         let in_order = |short: f64, full: f64, most: f64| short > 0.0 && short < full && full < most;
         in_order(self.short_of_data, self.full_of_data, Self::MOST_DATA)
@@ -83,7 +88,8 @@ impl FillLimits {
     }
 }
 
-/// The two levels of the data or of the metadata of a thin pool, as the configuration has them.
+/// The two levels for the data or for the metadata of a thin pool, as the configuration file has
+/// them.
 #[derive(Deserialize, Clone, Copy, Debug, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Levels {
@@ -91,7 +97,7 @@ struct Levels {
     close_at: Option<f64>,
 }
 
-/// A thin pool as the configuration has it.
+/// A thin pool as the configuration file has it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ThinPoolFile {
@@ -125,26 +131,27 @@ impl From<ThinPoolFile> for ThinPool {
     }
 }
 
-/// A pool whose volumes are thin logical volumes of LVM: see [`crate::backend::thin_lvm`].
+/// A pool whose volumes are thin logical volumes of LVM. See [`crate::backend::thin_lvm`].
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(from = "ThinPoolFile")]
 pub struct ThinPool {
     pub name: String,
-    /// The volume group of the pool. `{node}` in it stands for the name of the node: a group
-    /// may be named after its node, and the configuration is one for the cluster.
+    /// The volume group of the pool. `{node}` in it is replaced with the name of the node. A group
+    /// can be named after its node, while the whole cluster has one configuration.
     pub volume_group: String,
-    /// The thin pool of the group the volumes are made in.
+    /// The thin pool of the volume group in which the volumes are created.
     pub thin_pool: String,
-    /// Volume sizes may add up to the size of the thin pool times this ratio.
+    /// The sum of the volume sizes may reach the size of the thin pool multiplied by this ratio.
     pub overcommit: f64,
-    /// From what percent written the pool gives way: `data` and `metadata` of the
-    /// configuration, each with `reclaimAt` and `closeAt`.
+    /// The fill limits of the pool: `data` and `metadata` in the configuration, each with
+    /// `reclaimAt` and `closeAt`.
     pub fill: FillLimits,
 }
 
 impl ThinPool {
-    /// The pool as the agent sees every pool: one whose volumes cannot grow past their sizes,
-    /// at the "path" `<group>/<thin pool>`.
+    /// Returns the thin pool in the form the agent uses for every pool. `quota` is `true` because
+    /// the volumes cannot grow past their sizes. `path` is `<group>/<thin pool>`, which is not a
+    /// path of a filesystem.
     pub fn as_pool(&self) -> Pool {
         Pool {
             name: self.name.clone(),
@@ -156,7 +163,7 @@ impl ThinPool {
     }
 }
 
-/// Whether LVM takes `name` for a volume group or a logical volume.
+/// Returns whether LVM accepts `name` as the name of a volume group or of a logical volume.
 pub fn lvm_name(name: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '_' | '.' | '-');
     !name.is_empty() && name != "." && name != ".." && !name.starts_with('-') && name.chars().all(allowed)
@@ -188,37 +195,38 @@ fn seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::
         .ok_or_else(|| serde::de::Error::custom(format!("{text:?} is not a duration like 0, 30m, 24h or 7d")))
 }
 
-/// How volumes that follow their pod travel between the nodes.
+/// Settings of the copy of volumes from one node to another.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Transfer {
-    /// Port an agent gives volumes out on to the agents of other nodes.
+    /// The port on which an agent serves volumes to the agents of other nodes.
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Volumes a node receives at a time; the rest wait.
+    /// How many volumes a node receives at the same time. The other volumes wait.
     #[serde(default = "one_at_a_time")]
     pub concurrency: usize,
-    /// Parts of one volume that are copied at a time, when what asks for the copy names no
-    /// number of its own.
+    /// How many parts of one volume are copied at the same time, when the request for the copy sets
+    /// no number of its own.
     #[serde(default = "one_part")]
     pub parallelism: u32,
-    /// KiB per second one copy may take of the network; zero is no limit.
+    /// The network bandwidth that one copy may use, in KiB per second. Zero means no limit.
     #[serde(default, rename = "bandwidthLimitKiB")]
     pub bandwidth_limit_kib: u64,
-    /// How long the node a volume has left keeps its copy in the trash, in seconds; written as
-    /// `24h` in the file.
+    /// How long a node keeps the data of a volume in the trash after the volume has moved to
+    /// another node, in seconds. The file has it as a duration, for example `24h`.
     #[serde(default = "a_day", rename = "keepSource", deserialize_with = "seconds")]
     pub keep_source_seconds: u64,
-    /// How the node that holds the data compresses it on its way.
+    /// How the node that holds the data compresses it for the transfer.
     #[serde(default)]
     pub compression: compression::Compression,
-    /// Level of zstd: higher is smaller and slower, below zero is faster and larger.
+    /// The level of zstd. A higher level gives smaller data and is slower. A level below zero is
+    /// faster and gives larger data.
     #[serde(default = "fastest_regular_level")]
     pub compression_level: i32,
 }
 
 impl Transfer {
-    /// The level zstd compresses with; `None` when the data travels as it is.
+    /// Returns the level that zstd compresses with, or `None` when the data is sent uncompressed.
     pub fn zstd_level(&self) -> Option<i32> {
         (self.compression == compression::Compression::Zstd).then_some(self.compression_level)
     }
@@ -243,14 +251,15 @@ pub struct Config {
     /// The pools whose volumes are directories.
     pub pools: Vec<Pool>,
     pub transfer: Transfer,
-    /// Project ids of volumes are allocated from this number up: other users of project quota on
-    /// the same filesystem keep the ids below it.
+    /// Project ids of volumes are allocated from this number up. The ids below it are left to other
+    /// users of project quota on the same filesystem.
     pub project_id_base: u32,
-    /// The pools whose volumes are thin logical volumes: `backend: thinLvm` in the file.
+    /// The pools whose volumes are thin logical volumes: the pools with `backend: thinLvm` in the
+    /// file.
     pub thin_pools: Vec<ThinPool>,
 }
 
-/// The configuration as the file has it: one list of pools, each of the backend it names.
+/// The configuration as the file has it: one list of pools, where each pool names its backend.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct File {
@@ -261,12 +270,12 @@ struct File {
     project_id_base: u32,
 }
 
-/// Key of a pool that says how the pool keeps its volumes.
+/// The key of a pool that names its backend, that is, how the pool stores its volumes.
 const BACKEND: &str = "backend";
 const BACKEND_DIRECTORY: &str = "directory";
 const BACKEND_THIN_LVM: &str = "thinLvm";
 
-/// Why a configuration of the agent is not one.
+/// Why a configuration of the agent is not valid.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error(transparent)]
@@ -360,8 +369,8 @@ impl Config {
         self.pools.iter().find(|p| p.name == name)
     }
 
-    /// The configuration of the cluster as it reads on `node`: with the name of the node in the
-    /// volume groups that are named after it.
+    /// Returns the configuration of the cluster as it applies on `node`: `{node}` in the volume
+    /// groups is replaced with the name of the node.
     pub fn on_node(mut self, node: &str) -> Self {
         for pool in &mut self.thin_pools {
             pool.volume_group = pool.volume_group.replace(NODE, node);
@@ -469,7 +478,7 @@ mod tests {
         assert!(matches!(overcommit, ConfigError::Overcommit(_)), "{overcommit:?}");
         let idle = refusal(r#"{"pools":[],"transfer":{"concurrency":0}}"#);
         assert!(matches!(idle, ConfigError::NoConcurrency), "{idle:?}");
-        // A misspelt field is refused where the text is read.
+        // A misspelt field is refused when the JSON is parsed.
         let misspelt = refusal(r#"{"pools":[{"name":"a","path":"/p","qouta":false}]}"#);
         assert!(matches!(&misspelt, ConfigError::Json(_)) && misspelt.to_string().contains("qouta"), "{misspelt}");
     }
@@ -493,7 +502,7 @@ mod tests {
         };
         assert_eq!(config.thin_pools, [thin]);
 
-        // The group is named after the node only on the node.
+        // Only `on_node` puts the name of the node into the volume group.
         let config = config.on_node("worker-1.example");
         assert_eq!(config.thin_pools[0].volume_group, "lpcsi-worker-1.example");
         let seen = config.thin_pools[0].as_pool();
@@ -515,12 +524,12 @@ mod tests {
             r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"-vg","thinPool":"pool"}]}"#,
             r#"{"pools":[{"name":"","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool"}]}"#,
             r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool","overcommit":0}]}"#,
-            // What belongs to a pool of directories.
+            // Fields that belong to a directory pool.
             r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool","path":"/p"}]}"#,
             r#"{"pools":[{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool","quota":true}]}"#,
-            // And the other way round.
+            // The reverse: a field of a thin pool in a directory pool.
             r#"{"pools":[{"name":"a","path":"/p","volumeGroup":"vg"}]}"#,
-            // One name for two pools, whatever they are.
+            // One name for two pools, whatever their backends are.
             r#"{"pools":[{"name":"a","path":"/p"},{"name":"a","backend":"thinLvm","volumeGroup":"vg","thinPool":"pool"}]}"#,
         ] {
             assert!(Config::parse(json).is_err(), "{json}");
@@ -539,7 +548,7 @@ mod tests {
             FillLimits { short_of_data: 90.0, full_of_data: 95.0, short_of_metadata: 60.0, full_of_metadata: 70.0 };
         assert_eq!(pool("").unwrap(), usual);
         assert_eq!(pool(r#","data":{},"metadata":{}"#).unwrap(), usual);
-        // One level is set, the other stays.
+        // One level is set, the other keeps its default.
         let set = pool(r#","data":{"reclaimAt":70},"metadata":{"closeAt":65.5}"#).unwrap();
         assert_eq!(set, FillLimits { short_of_data: 70.0, full_of_metadata: 65.5, ..usual });
         let set = pool(r#","data":{"reclaimAt":80,"closeAt":85},"metadata":{"reclaimAt":40,"closeAt":50}"#).unwrap();
@@ -547,8 +556,8 @@ mod tests {
             FillLimits { short_of_data: 80.0, full_of_data: 85.0, short_of_metadata: 40.0, full_of_metadata: 50.0 };
         assert_eq!(set, told);
 
-        // Room is made before the pool is closed, and the pool is closed before LVM refuses a
-        // snapshot in it.
+        // The pool must start to free space before it closes, and it must close before LVM refuses
+        // a snapshot in it.
         for levels in [
             r#","data":{"reclaimAt":95}"#,
             r#","data":{"reclaimAt":96,"closeAt":96}"#,
@@ -562,10 +571,10 @@ mod tests {
             let refused = pool(levels).unwrap_err();
             assert!(matches!(&refused, ConfigError::FillLimits(name) if name == "fast"), "{levels}: {refused:?}");
         }
-        // A key that is no level is a typo.
+        // A key that is not a level is a typo.
         assert!(matches!(pool(r#","data":{"closeAtPercent":90}"#).unwrap_err(), ConfigError::Json(_)));
         assert!(matches!(pool(r#","fill":{}"#).unwrap_err(), ConfigError::Json(_)));
-        // The levels are of a thin pool: a directory has none.
+        // The levels belong to a thin pool. A directory pool has none.
         let directory = r#"{"pools":[{"name":"default","path":"/mnt/pool","data":{"closeAt":90}}]}"#;
         assert!(matches!(Config::parse(directory).unwrap_err(), ConfigError::Json(_)));
     }

@@ -1,4 +1,5 @@
-//! Custom resources of the driver: the controller and the agents talk only through them.
+//! Custom resources of the driver. The controller and the agents communicate only through these
+//! resources.
 
 use std::borrow::Cow;
 
@@ -12,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use compiled::{LocalCSIAgentOperationSpec, LocalPathNodeSpec, LocalPathVolumeSpec, LocalVolumeMigrationSpec};
 
-/// Access mode of the claim a volume was created for.
+/// Access mode of the PersistentVolumeClaim that the volume was created for.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
 pub enum AccessMode {
     #[default]
@@ -20,19 +21,24 @@ pub enum AccessMode {
     ReadWriteOncePod,
 }
 
-/// Whether a volume stays on its node or follows its pod.
+/// Whether a volume stays on its node or moves to the node of its pod.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
 pub enum Mobility {
-    /// The PersistentVolume is bound to the node: a pod waits for that node.
+    /// The PersistentVolume is bound to one node. A pod that uses the volume can run only on that
+    /// node, and waits until the node is available.
     #[default]
     Pinned,
-    /// The PersistentVolume is reachable from every storage node: the data moves after the pod.
+    /// Every storage node can use the PersistentVolume. When the pod starts on another node, the
+    /// driver moves the data to that node.
     Floating,
 }
 
-/// The resources as `kube` describes them to the API server. It builds a definition only together
-/// with a type bound to the group written in the attribute, and the group of the driver is a flag:
-/// those types stay in this module, and the driver works with the ones declared below it.
+/// The resource types that `kube` uses to generate the CustomResourceDefinitions.
+///
+/// `kube` generates a definition only from a type whose API group is fixed in the `#[kube]`
+/// attribute. The API group of the driver is chosen when the process starts, so the driver cannot
+/// use these types to read and write objects. These types stay in this module and only produce
+/// the definitions. The driver works with the types that the `resource!` macro declares below.
 mod compiled {
     use kube::CustomResource;
     use schemars::JsonSchema;
@@ -43,11 +49,12 @@ mod compiled {
         LocalPathVolumeStatus, LocalVolumeMigrationStatus, Mobility, OperationType, SyncSpec, VolumeMode,
     };
 
-    /// A volume: a directory in a pool on one node. Named after its PersistentVolume.
+    /// A volume: a directory in a pool on one node. The object has the name of its
+    /// PersistentVolume.
     #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
     #[kube(group = "local-path-csi.domik.fi", version = "v1alpha1", kind = "LocalPathVolume")]
     #[kube(status = "LocalPathVolumeStatus", shortname = "lpv")]
-    #[kube(doc = "A directory in a pool on one node, named after its PersistentVolume.")]
+    #[kube(doc = "A volume of the driver in a pool on one node. It has the name of its PersistentVolume.")]
     #[kube(printcolumn = r#"{"name":"Pool","type":"string","jsonPath":".spec.pool"}"#)]
     #[kube(printcolumn = r#"{"name":"Node","type":"string","jsonPath":".status.node"}"#)]
     #[kube(printcolumn = r#"{"name":"Size","type":"integer","jsonPath":".spec.sizeBytes"}"#)]
@@ -57,59 +64,70 @@ mod compiled {
     #[kube(printcolumn = r#"{"name":"Attached","type":"string","jsonPath":".status.attachedNode","priority":1}"#)]
     #[serde(rename_all = "camelCase")]
     pub struct LocalPathVolumeSpec {
-        /// Pool that holds the volume.
+        /// Name of the pool that holds the volume, for example `default`.
         pub pool: String,
-        /// Size of the volume: the quota limit, or the reservation in a pool without quota.
+        /// Size of the volume in bytes. In a pool with quota it is the quota limit of the volume.
+        /// In a pool without quota it is the space that the driver reserves for the volume.
         pub size_bytes: u64,
+        /// `Pinned`: the volume stays on its node. `Floating`: the volume moves to the node of its
+        /// pod. Default: `Pinned`.
         #[serde(default)]
         pub mobility: Mobility,
-        /// Node the volume has to be on.
+        /// Node that the volume must be on. While the volume moves to this node, `status.node`
+        /// still names the node that holds the data.
         pub node: String,
-        /// Files and directories allowed per GiB of size; zero means unlimited.
+        /// Maximum number of files and directories per GiB of the volume size. `0` means no limit.
+        /// Default: `0`.
         #[serde(default, rename = "inodesPerGiB")]
         pub inodes_per_gib: u64,
-        /// Permissions of the volume directory, octal, for example `0770`.
+        /// Permissions of the root directory of the volume, as an octal string, for example `0770`.
         pub dir_mode: String,
-        /// Seconds a deleted volume is kept in the trash of its pool before its data is removed.
+        /// How many seconds the driver keeps a deleted volume in the trash of its pool before it
+        /// removes the data. Default: `0`.
         #[serde(default)]
         pub delete_grace_seconds: u64,
+        /// Access mode of the PersistentVolumeClaim: `ReadWriteOnce` or `ReadWriteOncePod`.
+        /// Default: `ReadWriteOnce`.
         #[serde(default)]
         pub access_mode: AccessMode,
-        /// StorageClass of the claim.
+        /// Name of the StorageClass of the PersistentVolumeClaim.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub storage_class: Option<String>,
-        /// The PersistentVolumeClaim the volume was created for.
+        /// The PersistentVolumeClaim that the volume was created for.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub claim: Option<Claim>,
-        /// Filesystem of the volume, in a pool that makes one for every volume.
+        /// Filesystem of the volume, for example `ext4`. Set only in a pool that creates a separate
+        /// filesystem for every volume.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub fs_type: Option<String>,
-        /// What a pod is given: a filesystem or a block device.
+        /// What a pod gets: a mounted filesystem (`Filesystem`) or a raw block device (`Block`).
+        /// Default: `Filesystem`.
         #[serde(default, skip_serializing_if = "VolumeMode::is_filesystem")]
         pub volume_mode: VolumeMode,
-        /// Mount options of the PersistentVolume, in a pool that mounts a filesystem for every
-        /// volume.
+        /// Mount options of the PersistentVolume, for example `["noatime"]`. Used only in a pool
+        /// that mounts a separate filesystem for every volume.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub mount_options: Vec<String>,
     }
 
-    /// Storage of one node, reported by its agent. Named after the node.
+    /// The storage of one node. The agent of the node reports it in the status. The object has the
+    /// name of the node.
     #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
     #[kube(group = "local-path-csi.domik.fi", version = "v1alpha1", kind = "LocalPathNode")]
     #[kube(status = "LocalPathNodeStatus", shortname = "lpn")]
-    #[kube(doc = "Storage of one node, reported by its agent. Named after the node.")]
+    #[kube(doc = "The storage of one node, as its agent reports it. It has the name of the node.")]
     #[kube(printcolumn = r#"{"name":"Pools","type":"string","jsonPath":".status.pools[*].name"}"#)]
     #[kube(printcolumn = r#"{"name":"State","type":"string","jsonPath":".status.pools[*].state"}"#)]
     #[kube(printcolumn = r#"{"name":"Allocatable","type":"string","jsonPath":".status.pools[*].allocatableBytes"}"#)]
     #[kube(printcolumn = r#"{"name":"Reported","type":"date","jsonPath":".status.reportedAt"}"#)]
     pub struct LocalPathNodeSpec {}
 
-    /// One step of work for the agent of one node: the controller creates it, the agent does it
-    /// once and reports in the status. The spec does not change.
+    /// One task for the agent of one node. The controller creates the object. The agent does the
+    /// task once and reports the result in the status. The spec cannot be changed.
     #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
     #[kube(group = "local-path-csi.domik.fi", version = "v1alpha1", kind = "LocalCSIAgentOperation")]
     #[kube(status = "LocalCSIAgentOperationStatus", shortname = "agentop")]
-    #[kube(doc = "One step of work for the agent of one node, created by the controller.")]
+    #[kube(doc = "One task for the agent of one node. The controller creates it.")]
     #[kube(printcolumn = r#"{"name":"Type","type":"string","jsonPath":".spec.type"}"#)]
     #[kube(printcolumn = r#"{"name":"Volume","type":"string","jsonPath":".spec.volume"}"#)]
     #[kube(printcolumn = r#"{"name":"Node","type":"string","jsonPath":".spec.node"}"#)]
@@ -117,38 +135,41 @@ mod compiled {
     #[kube(printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#)]
     #[serde(rename_all = "camelCase")]
     pub struct LocalCSIAgentOperationSpec {
+        /// What the agent does: `Sync`, `Copy` or `Cancel`.
         #[serde(rename = "type")]
         pub kind: OperationType,
-        /// Node whose agent does the work.
+        /// Node whose agent does the task.
         pub node: String,
-        /// The object the work is done for.
+        /// The object that the task is done for: a `LocalVolumeMigration`, or the `LocalPathVolume`
+        /// itself when the volume moves to the node of its pod.
         pub client_ref: ClientRef,
-        /// The LocalPathVolume the work is about.
+        /// Name of the `LocalPathVolume` that the task works on.
         pub volume: String,
-        /// `metadata.generation` of the volume the work is for: a volume whose spec has changed
-        /// since is not the one the work was asked for.
+        /// `metadata.generation` of the volume at the moment the task was created. If the spec of
+        /// the volume has changed since then, the task no longer applies to the volume.
         pub volume_generation: i64,
-        /// What `type: Sync` copies.
+        /// Parameters of the copy. Set when `type` is `Sync`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub sync: Option<SyncSpec>,
-        /// What `type: Copy` copies.
+        /// Parameters of the copy. Set when `type` is `Copy`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub copy: Option<CopySpec>,
-        /// How many parts of the volume travel at a time, when who asked for the work said so;
-        /// what the agent is configured with when not given.
+        /// How many parts of the volume are copied at the same time, from 1 to 64. Set only when
+        /// the creator of the task asked for a value. Default: the value that the agent is
+        /// configured with.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 1, max = 64))]
         pub parallelism: Option<u32>,
     }
 
-    /// A request to move volumes and the pods that use them to another node, or to make the
-    /// volumes volumes of another StorageClass where they are. The spec does not change;
-    /// deleting the object before the volumes are handed over calls the move back.
+    /// A request to move volumes, together with the pods that use them, to another node, or to
+    /// change the StorageClass of volumes and leave them on their node. The spec cannot be changed.
+    /// If the object is deleted before the volumes are handed over, the migration is cancelled.
     #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
     #[kube(group = "local-path-csi.domik.fi", version = "v1alpha1", kind = "LocalVolumeMigration")]
     #[kube(namespaced, status = "LocalVolumeMigrationStatus", shortname = "lvmig")]
     #[kube(
-        doc = "A request to move volumes and the pods that use them to another node, or to make the volumes volumes of another StorageClass where they are."
+        doc = "A request to move volumes, and the pods that use them, to another node, or to give the volumes another StorageClass on the node where they are."
     )]
     #[kube(printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec['targetNode','targetStorageClass']"}"#)]
     #[kube(printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#)]
@@ -157,36 +178,41 @@ mod compiled {
     #[kube(printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#)]
     #[serde(rename_all = "camelCase")]
     pub struct LocalVolumeMigrationSpec {
-        /// Claims of the namespace to move, or to make claims of another StorageClass. For a move
-        /// to a node every claim of this driver that their pods use has to be among them: the
-        /// volumes of a pod move together.
+        /// Names of the PersistentVolumeClaims to migrate, in the namespace of the migration, for
+        /// example `["data-db-0"]`. For a move to another node, list every claim of this driver
+        /// that the pods of these claims use: all volumes of a pod move together. Set `claims` or
+        /// `podSelector`, not both.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub claims: Vec<String>,
-        /// Pods of the namespace whose claims of this driver to move, instead of `claims`. They
-        /// have to run on one node.
+        /// Selects pods in the namespace of the migration, for example `matchLabels: {app: db}`.
+        /// All claims of this driver that these pods use are migrated. The selected pods must run
+        /// on one node. Set `claims` or `podSelector`, not both.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(schema_with = "super::label_selector_schema")]
         pub pod_selector: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
-        /// The node to move the volumes to. This or `targetStorageClass`, one of the two.
+        /// The node to move the volumes to. Set `targetNode` or `targetStorageClass`, not both.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub target_node: String,
-        /// The StorageClass of this driver the volumes are to be of, on the node they are on.
+        /// The StorageClass of this driver that the volumes get. The volumes stay on their node.
+        /// Set `targetNode` or `targetStorageClass`, not both.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub target_storage_class: Option<String>,
-        /// How long the pods may take to let the volumes go once they are evicted: `30s`, `30m`,
-        /// `1h`. When they have not, the move is called back. `30m` when not given.
+        /// How long the pods may take to release the volumes after they are evicted, for example
+        /// `30s`, `30m`, `1h`. If the pods do not release the volumes in time, the migration is
+        /// cancelled. Default: `30m`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cutover_timeout: Option<String>,
-        /// How many parts of a volume are copied at a time, from 1 to 64. What the agents are
-        /// configured with (`transfer.parallelism`) when not given.
+        /// How many parts of one volume are copied at the same time, from 1 to 64. Default: the
+        /// value that the agents are configured with (`transfer.parallelism`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 1, max = 64))]
         pub parallelism: Option<u32>,
     }
 }
 
-/// Declares a resource as the driver reads and writes it: the one `compiled` describes under the
-/// same name, in the API group of the process.
+/// Declares a resource type that the driver uses to read and write objects. The type has the same
+/// name, kind and version as the type in `compiled`, but its API group is the group of this
+/// process.
 macro_rules! resource {
     ($(#[$attribute:meta])* $name:ident, $spec:ident, $status:ident) => {
         $(#[$attribute])*
@@ -199,7 +225,7 @@ macro_rules! resource {
         }
 
         impl $name {
-            /// Spec based constructor.
+            /// Creates an object with the given name and spec, and without a status.
             pub fn new(name: &str, spec: $spec) -> Self {
                 let metadata = ObjectMeta { name: Some(name.to_string()), ..ObjectMeta::default() };
                 Self { metadata, spec, status: None }
@@ -252,14 +278,16 @@ macro_rules! resource {
 }
 
 resource!(
-    /// A volume: a directory in a pool on one node. Named after its PersistentVolume.
+    /// A volume: a directory in a pool on one node. The object has the name of its
+    /// PersistentVolume.
     LocalPathVolume,
     LocalPathVolumeSpec,
     LocalPathVolumeStatus
 );
 
 resource!(
-    /// Storage of one node, reported by its agent. Named after the node.
+    /// The storage of one node, reported by the agent of the node. The object has the name of the
+    /// node.
     #[derive(Default)]
     LocalPathNode,
     LocalPathNodeSpec,
@@ -267,87 +295,98 @@ resource!(
 );
 
 resource!(
-    /// One step of work for the agent of one node, created by the controller.
+    /// One task for the agent of one node. The controller creates the object.
     LocalCSIAgentOperation,
     LocalCSIAgentOperationSpec,
     LocalCSIAgentOperationStatus
 );
 
 resource!(
-    /// A request to move volumes and the pods that use them to another node.
+    /// A request to move volumes and the pods that use them to another node, or to change the
+    /// StorageClass of volumes.
     LocalVolumeMigration,
     LocalVolumeMigrationSpec,
     LocalVolumeMigrationStatus
 );
 
-/// Where a migration is. Each phase is written before what it stands for is done.
+/// The current step of a migration. The controller writes a phase before it starts the work of
+/// that phase.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 pub enum MigrationPhase {
-    /// The target copies the volumes while the pods still run.
+    /// The target node copies the volumes while the pods are still running.
     Precopying,
-    /// The volumes are sent to the target, their pods are evicted and the last pass runs.
+    /// The old node stops mounting the volumes, and the controller evicts the pods. Then the last
+    /// pass of the copy runs.
     CuttingOver,
-    /// The volumes are handed over; the pods are brought to the target. There is no way back.
+    /// The volumes are handed over to the target. The controller makes sure that the pods start
+    /// there. The migration can no longer be cancelled.
     Finishing,
+    /// The migration is done.
     Succeeded,
-    /// The move is called back: the volumes stay on their nodes.
+    /// The migration is being cancelled. The volumes stay on their nodes.
     RollingBack,
-    /// Refused, or called back.
+    /// The migration was refused or cancelled.
     Failed,
-    /// A phase a newer controller writes.
+    /// A phase that a newer version of the controller writes.
     #[serde(other)]
     Unknown,
 }
 
 impl MigrationPhase {
-    /// Whether the migration is over.
+    /// Returns true when the migration has ended: its phase is `Succeeded` or `Failed`.
     pub fn finished(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed)
     }
 }
 
-/// A volume of a migration, as it was when the migration was admitted.
+/// One volume of a migration, as it was when the controller accepted the migration.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MigratedVolume {
+    /// Name of the PersistentVolumeClaim.
     pub claim: String,
-    /// The LocalPathVolume.
+    /// Name of the `LocalPathVolume`.
     pub volume: String,
+    /// UID of the `LocalPathVolume`.
     #[serde(rename = "volumeUID")]
     pub volume_uid: String,
-    /// The node that held the data.
+    /// The node that held the data when the migration was accepted.
     pub source_node: String,
 }
 
-/// What the controller reports about a migration.
+/// The state of a migration, reported by the controller.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalVolumeMigrationStatus {
+    /// The current step of the migration. Empty while the controller checks the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<MigrationPhase>,
-    /// The volumes, fixed when the migration is admitted. One that is on the target already is
-    /// not among them.
+    /// The volumes of the migration. The controller fixes this list when it accepts the migration.
+    /// A volume that is already on the target is not in the list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<MigratedVolume>,
-    /// What the migration waits for, or why it failed.
+    /// What the migration is waiting for, or why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// When the controller started to process the migration, RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
     #[schemars(schema_with = "time_schema")]
     pub started_at: Option<Time>,
-    /// When the volumes were sent to the target and their pods evicted.
+    /// When the cutover started, RFC 3339: the old node stopped mounting the volumes, and the
+    /// controller began to evict the pods.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
     #[schemars(schema_with = "time_schema")]
     pub cutover_started_at: Option<Time>,
+    /// When the migration ended as `Succeeded` or `Failed`, RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
     #[schemars(schema_with = "time_schema")]
     pub completed_at: Option<Time>,
-    /// Seconds from the cutover to the handover: how long no node could mount the volumes. The
-    /// pods take longer to start again.
+    /// Seconds between the start of the cutover and the hand over of the volumes. During this
+    /// time no node could mount the volumes. The pods need some more time to start again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downtime_seconds: Option<u64>,
-    /// How many times pods of the volumes that came up on another node than the target were
-    /// evicted after the handover.
+    /// How many times the controller evicted pods of these volumes after the hand over, because
+    /// the pods started on a node other than the target.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub evictions: u32,
 }
@@ -356,7 +395,7 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
-/// The schema of `metav1.LabelSelector`.
+/// Returns the OpenAPI schema of `metav1.LabelSelector`.
 fn label_selector_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "object",
@@ -380,26 +419,29 @@ fn label_selector_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema 
 
 /// What an operation does.
 ///
-/// The operations done for one client on one volume at one node are a chain: see
+/// The operations that are done for one client, on one volume, on one node form a chain. See
 /// [`LocalCSIAgentOperation::chain_open`].
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 pub enum OperationType {
-    /// Copies the volume from the node that holds it while nothing there has it mounted, and
-    /// seals the copy: the controller may then hand the volume over. A copy an earlier `Copy`
-    /// left on the node is where it starts from.
+    /// The final copy. The agent copies the volume from the node that holds the data, while
+    /// nothing on that node has the volume mounted. Then the agent marks the copy as complete, and
+    /// the controller can hand the volume over. If an earlier `Copy` left a copy on the node, the
+    /// `Sync` starts from that copy.
     Sync,
-    /// Copies the volume from the node that holds it while pods there go on writing: two
-    /// passes, and the copy is kept unsealed for `copy.retainForSeconds` as the start of a
-    /// `Sync`. What a pod changes meanwhile the `Sync` brings over.
+    /// The first copy, made while pods still write to the volume. The agent copies the volume
+    /// from the node that holds the data, in two passes. The agent does not mark this copy as
+    /// complete. It keeps the copy for `copy.retainForSeconds`, so that a `Sync` can start from
+    /// it. The `Sync` then copies what the pods have changed in the meantime.
     Copy,
-    /// Stops what the chain it belongs to is doing on the node and removes the copy it made.
+    /// Stops the work of its chain on the node and removes the copy that the chain made.
     Cancel,
-    /// A type a newer controller knows of: this agent leaves the operation alone.
+    /// A type that a newer version of the controller writes. This agent ignores such an
+    /// operation.
     #[serde(other)]
     Unknown,
 }
 
-/// The object an operation is done for, as it was when the operation was created.
+/// The object that an operation is done for, as it was when the operation was created.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientRef {
@@ -411,110 +453,123 @@ pub struct ClientRef {
     pub uid: String,
 }
 
-/// Where a copy comes from.
+/// The source of the copy that a `Sync` makes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncSpec {
     /// Node that holds the data.
     pub source_node: String,
-    /// Pool of the volume on both nodes.
+    /// Name of the pool of the volume. The pool has this name on both nodes.
     pub pool: String,
-    /// How the copy tells a file that differs; `QuickCheck` when not given.
+    /// How the agent decides that a file differs from the file on the source node: `QuickCheck`
+    /// or `Checksum`. Default: `QuickCheck`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<Verify>,
 }
 
-/// How a copy tells a file that differs from the one at the source.
+/// How the agent decides that a file of the copy differs from the file on the source node.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
 pub enum Verify {
-    /// By size and time of change: what a copy of a volume nobody writes to needs.
+    /// The agent compares the size and the modification time of the files. This is enough when
+    /// nobody writes to the volume during the copy.
     #[default]
     QuickCheck,
-    /// By the contents of every file. A file written through a mapping of it into memory may
-    /// change without a new time of change, and a copy taken while a pod wrote may have missed
-    /// that: the final copy after such one reads the whole volume on both nodes.
+    /// The agent compares the contents of every file. A file that is written through a memory
+    /// mapping (`mmap`) can change without a new modification time, so a copy that was made while
+    /// a pod was writing can miss such a change. For this reason the final copy after such a copy
+    /// reads the whole volume on both nodes.
     Checksum,
-    /// A way a newer controller knows of: this agent goes by contents.
+    /// A value that a newer version of the controller writes. This agent then compares the
+    /// contents of every file, as with `Checksum`.
     #[serde(other)]
     Unknown,
 }
 
-/// Where a copy made while the volume is in use comes from, and how long it is kept.
+/// The source of the copy that a `Copy` makes while the volume is in use, and how long the agent
+/// keeps that copy.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CopySpec {
     /// Node that holds the data.
     pub source_node: String,
-    /// Pool of the volume on both nodes.
+    /// Name of the pool of the volume. The pool has this name on both nodes.
     pub pool: String,
-    /// How long the copy is kept after it is complete, waiting for the `Sync` of its chain.
-    /// The room it takes stays reserved until the chain is closed.
+    /// How many seconds the agent keeps the copy after it is complete, while the copy waits for
+    /// the `Sync` of its chain. The space for the volume stays reserved on the node until the
+    /// chain is closed.
     pub retain_for_seconds: u64,
-    /// Of a copy that is made on the node of the data, for a volume that changes its
-    /// StorageClass: the volume as it is to be. The copy is made by it, in its pool.
+    /// The spec that the volume will have after the change. Set only when the volume changes its
+    /// StorageClass and the copy is made on the node that already holds the data. The agent
+    /// creates the copy according to this spec, in the pool that this spec names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<LocalPathVolumeSpec>,
 }
 
-/// What the agent that does an operation reports.
+/// The result of an operation, reported by the agent that does it.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalCSIAgentOperationStatus {
+    /// State of the operation: `Queued`, `Copying`, `Copied`, `Failed` or `Completed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<TransferState>,
-    /// Bytes the copy occupies so far, when the pool accounts them.
+    /// Bytes that the copy takes on disk so far. Reported only when the pool counts the usage of
+    /// the copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received_bytes: Option<u64>,
-    /// When the agent started on the operation, RFC 3339.
+    /// When the agent started to work on the operation, RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
     #[schemars(schema_with = "time_schema")]
     pub started_at: Option<Time>,
-    /// When the copy was complete, RFC 3339.
+    /// When the copy became complete, RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
     #[schemars(schema_with = "time_schema")]
     pub completed_at: Option<Time>,
-    /// Why the copy is not being made, or why the last attempt failed.
+    /// Why the agent is not copying now, or why the last attempt failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// Why the last attempt failed, in a word, where the controller acts on it: see the
-    /// `REASON_` constants of an operation.
+    /// A one-word code for the failure of the last attempt, for example `NoRoom` or `NoFiles`.
+    /// Set only for the failures that the controller reacts to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Of a copy that is made as blocks: the snapshot on the node with the data that the copy
-    /// equals, its uuid.
+    /// Set only for a volume that is copied block by block. The UUID of the snapshot on the source
+    /// node that the copy is identical to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
-    /// Of a copy that is made as blocks: when the whole of it was compared with that snapshot,
-    /// RFC 3339.
+    /// Set only for a volume that is copied block by block. When the agent compared the whole
+    /// copy with that snapshot, RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
     #[schemars(schema_with = "time_schema")]
     pub verified_at: Option<Time>,
 }
 
-/// The reason of an operation whose copy does not fit where it is made: the data is more than
-/// the volume it is to be takes.
+/// The `status.reason` of an operation whose copy does not fit in its destination: the data is
+/// larger than the size of the volume that the copy will become.
 pub const REASON_NO_ROOM: &str = "NoRoom";
-/// The reason of an operation whose copy does not fit where it is made by the number of its
-/// files: the filesystem of the copy can hold no more of them.
+/// The `status.reason` of an operation whose copy does not fit in its destination because of the
+/// number of files: the filesystem of the copy cannot hold more files.
 pub const REASON_NO_FILES: &str = "NoFiles";
 
-/// What an agent can do, as it declares in the report of its node.
+/// A capability that an agent declares in `status.capabilities` of its `LocalPathNode`: the agent
+/// does `LocalCSIAgentOperation`s.
 pub const CAPABILITY_OPERATIONS: &str = "operations";
 
-/// The agent plans a pass over a volume and gives it out in parts, over several connections.
+/// A capability of an agent: the agent plans a pass over a volume and serves the volume in parts,
+/// over several connections.
 pub const CAPABILITY_PARTS: &str = "parts";
-/// The agent keeps a volume whose description has changed: it follows a `dirMode` that is not
-/// the one the volume was made with, and mounts a filesystem with the options of the record.
+/// A capability of an agent: the agent handles a volume whose spec has changed. It applies a
+/// `dirMode` that differs from the one the volume was created with, and it mounts the filesystem
+/// with the mount options of the `LocalPathVolume`.
 pub const CAPABILITY_CLASSES: &str = "classes";
 
 impl LocalCSIAgentOperation {
-    /// Whether the last attempt at the copy failed because the data does not fit where the copy
-    /// is made, by its bytes or by the number of its files.
+    /// Returns true when the last attempt of the copy failed because the data does not fit in the
+    /// destination: it has too many bytes or too many files.
     pub fn lacks_room(&self) -> bool {
         self.failed_for(REASON_NO_ROOM) || self.out_of_files()
     }
 
-    /// Whether the last attempt at the copy failed because the copy can hold no more files.
+    /// Returns true when the last attempt of the copy failed because the copy cannot hold more
+    /// files.
     pub fn out_of_files(&self) -> bool {
         self.failed_for(REASON_NO_FILES)
     }
@@ -526,14 +581,17 @@ impl LocalCSIAgentOperation {
         })
     }
 
-    /// The name of the operation that syncs `volume` at `generation` to `node`. One move of a
-    /// volume, and one generation of it, has one: whoever creates it second finds it there.
+    /// Returns the name of the `Sync` operation for `volume` at `generation`. Everyone who
+    /// creates this operation uses the same name, so one generation of a volume has one `Sync`:
+    /// a second attempt to create it finds that it already exists.
     pub fn sync_name(volume: &str, generation: i64) -> String {
         format!("{volume}-sync-{generation}")
     }
 
-    /// Whether this is the sync that takes `volume` where it is sent now: the volume has not
-    /// changed since the sync was asked for.
+    /// Returns true when this operation is the `Sync` that copies `volume` to its current
+    /// destination. The operation must name this volume, its current generation, its destination
+    /// node and the node that holds its data. This means that the volume has not changed since
+    /// the `Sync` was created.
     pub fn syncs(&self, volume: &LocalPathVolume) -> bool {
         let spec = &self.spec;
         let source = spec.sync.as_ref().map(|sync| sync.source_node.as_str());
@@ -544,24 +602,26 @@ impl LocalCSIAgentOperation {
             && source == Some(volume.data_node())
     }
 
-    /// Whether the operation is done for a migration of `volume`: for a client other than the
-    /// volume itself, which is the client of the move of a volume that follows its pod.
+    /// Returns true when the operation is done for a migration of `volume`: its client is not the
+    /// volume itself. The volume is its own client only when it moves to the node of its pod.
     pub fn for_migration(&self, volume: &LocalPathVolume) -> bool {
         let client = &self.spec.client_ref;
         client.kind != LocalPathVolume::kind(&()) || Some(client.name.as_str()) != volume.metadata.name.as_deref()
     }
 
-    /// Whether the operation is done for a `LocalVolumeMigration`.
+    /// Returns true when the client of the operation is a `LocalVolumeMigration`.
     pub fn of_a_migration(&self) -> bool {
         self.spec.client_ref.kind == LocalVolumeMigration::kind(&())
     }
 
-    /// What the agent last reported, when it was about this operation.
+    /// Returns the state that the agent last reported for this operation, or `None` when the
+    /// agent has not reported a state yet.
     pub fn state(&self) -> Option<TransferState> {
         self.status.as_ref()?.state
     }
 
-    /// The node the data is copied from: of a `Copy` or a `Sync`.
+    /// Returns the node that a `Copy` or a `Sync` copies the data from. Returns `None` for other
+    /// types of operations.
     pub fn source_node(&self) -> Option<&str> {
         match self.spec.kind {
             OperationType::Copy => self.spec.copy.as_ref().map(|copy| copy.source_node.as_str()),
@@ -570,20 +630,22 @@ impl LocalCSIAgentOperation {
         }
     }
 
-    /// The volume as it is to be, of a `Copy` made for a volume that changes its StorageClass.
+    /// Returns the spec that the volume will have after the change. It is `Some` only for a
+    /// `Copy` that is made for a volume that changes its StorageClass.
     pub fn description(&self) -> Option<&LocalPathVolumeSpec> {
         self.spec.copy.as_ref().filter(|_| self.spec.kind == OperationType::Copy)?.description.as_ref()
     }
 
-    /// Whether the operation copies a volume on the node that holds it: the data does not leave
-    /// its node, the volume changes its StorageClass.
+    /// Returns true when the operation copies the volume on the node that already holds the
+    /// data. This happens when the volume changes its StorageClass: the data stays on its node.
     pub fn in_place(&self) -> bool {
         self.source_node() == Some(self.spec.node.as_str())
     }
 
-    /// Whether this is a `Copy` of `volume` as it is now: the volume has neither changed nor
-    /// moved since the copy was asked for, and is not being deleted. A copy on the node of the
-    /// data is one only for a volume that changes its StorageClass.
+    /// Returns true when this is a `Copy` of `volume` in its current state: the volume has not
+    /// changed and has not moved since the `Copy` was created, and it is not being deleted. A
+    /// `Copy` onto the node that holds the data counts only when it carries a `description`, that
+    /// is, when the volume changes its StorageClass.
     pub fn copies(&self, volume: &LocalPathVolume) -> bool {
         let spec = &self.spec;
         spec.kind == OperationType::Copy
@@ -594,23 +656,27 @@ impl LocalCSIAgentOperation {
             && volume.metadata.deletion_timestamp.is_none()
     }
 
-    /// Whether `other` belongs to the same chain: done for the same client, on the same volume,
-    /// by the agent of the same node.
+    /// Returns true when `other` belongs to the same chain: it has the same client, the same
+    /// volume and the same node.
     pub fn same_chain(&self, other: &LocalCSIAgentOperation) -> bool {
         self.spec.client_ref.uid == other.spec.client_ref.uid
             && self.spec.volume == other.spec.volume
             && self.spec.node == other.spec.node
     }
 
-    /// Whether the chain of this operation has been told to stop: it has a `Cancel`.
+    /// Returns true when the chain of this operation was told to stop: `all` contains a `Cancel`
+    /// of the same chain.
     pub fn cancelled<'a>(&self, all: impl IntoIterator<Item = &'a LocalCSIAgentOperation>) -> bool {
         all.into_iter().any(|other| other.spec.kind == OperationType::Cancel && self.same_chain(other))
     }
 
-    /// Whether the chain of this operation is open. It is closed by a `Sync` that has copied the
-    /// volume - from then on the volume counts on that node as sent there or as its own - or by
-    /// a `Cancel` that is done. While it is open, the volume is on its way to the node: room for
-    /// it is reserved there, whatever has become of the copy.
+    /// Returns true when the chain of this operation is open.
+    ///
+    /// Two things close a chain: a `Sync` in state `Copied`, or a `Cancel` in state `Completed`.
+    /// After such a `Sync` the space of the volume on that node is counted through the volume
+    /// itself (its `spec.node` or `status.node`), not through the chain. While the chain is open,
+    /// the volume is on its way to the node, and space for it stays reserved there, whether the
+    /// copy still exists or not.
     pub fn chain_open<'a>(&self, all: impl IntoIterator<Item = &'a LocalCSIAgentOperation>) -> bool {
         let closes = |other: &LocalCSIAgentOperation| match other.spec.kind {
             OperationType::Sync => other.state() == Some(TransferState::Copied),
@@ -620,14 +686,15 @@ impl LocalCSIAgentOperation {
         !all.into_iter().any(|other| self.same_chain(other) && closes(other))
     }
 
-    /// Whether this operation reserves room for `volume` on its node: a `Copy` of the volume
-    /// whose chain is open.
+    /// Returns true when this operation reserves space for `volume` on its node: it is a `Copy`
+    /// of the volume, and its chain is open.
     pub fn reserves<'a>(&self, volume: &str, all: impl IntoIterator<Item = &'a LocalCSIAgentOperation>) -> bool {
         self.spec.kind == OperationType::Copy && self.spec.volume == volume && self.chain_open(all)
     }
 
-    /// Whether the copy a `Copy` made is still kept at `unix_now`: it is not complete yet, or
-    /// was completed less than `retainForSeconds` ago.
+    /// Returns true when the agent still keeps the copy of this `Copy` at `unix_now`: the copy is
+    /// not complete yet, or it became complete less than `retainForSeconds` ago. Returns false
+    /// for an operation that is not a `Copy`.
     pub fn retained(&self, unix_now: u64) -> bool {
         let Some(copy) = self.spec.copy.as_ref().filter(|_| self.spec.kind == OperationType::Copy) else {
             return false;
@@ -642,14 +709,14 @@ impl LocalCSIAgentOperation {
     }
 }
 
-/// What is written next to the data of a volume: enough to bring the volume back when its
-/// LocalPathVolume and PersistentVolume are gone.
+/// The passport: the description of a volume that is stored on disk next to its data. It holds
+/// enough to restore the volume when its `LocalPathVolume` and PersistentVolume are deleted.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Passport {
     pub name: String,
     pub spec: LocalPathVolumeSpec,
-    /// How many times the volume had changed its node when this copy was written: of two copies
-    /// of one volume the one with the larger number is the newer.
+    /// How many times the volume had moved to another node when this passport was written. If
+    /// two copies of one volume exist, the copy with the larger number is the newer one.
     #[serde(default)]
     pub moves: u64,
 }
@@ -670,8 +737,8 @@ impl Passport {
     }
 }
 
-/// What of the description of a volume says where and how its data is kept, and what a
-/// StorageClass gives a volume.
+/// The part of the spec of a volume that says where and how its data is stored. These are the
+/// fields that a StorageClass defines.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Described {
@@ -700,35 +767,38 @@ pub struct Claim {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 pub enum Phase {
-    /// The agent has not created the directory yet.
+    /// The agent has not created the directory of the volume yet.
     Pending,
-    /// The directory exists and carries the requested limits.
+    /// The directory exists and has the requested limits.
     Ready,
-    /// The directory was there and is gone: the agent does not recreate an empty one.
+    /// The directory existed before and is now missing. The agent does not create a new empty
+    /// directory in its place.
     Lost,
-    /// The directory is there, with its limits, and nothing in the cluster vouches for it: an
-    /// agent brought the volume back from the directory, and no pod is given it until an
-    /// administrator approves it.
+    /// The directory exists and has its limits, but nothing in the cluster confirms that the
+    /// volume is valid: an agent restored the volume from its directory. No pod gets the volume
+    /// until an administrator approves it.
     Orphaned,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalPathVolumeStatus {
-    /// Node that holds the data. Written by the controller only.
+    /// Node that holds the data. Only the controller writes this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// Node the volume is published to. Written by the controller only.
+    /// Node that the volume is published to. Only the controller writes this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_node: Option<String>,
+    /// State of the volume on its node: `Pending`, `Ready`, `Lost` or `Orphaned`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<Phase>,
-    /// Size the agent has applied.
+    /// Size in bytes that the agent has applied to the volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_bytes: Option<u64>,
+    /// Bytes that the data of the volume takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_bytes: Option<u64>,
-    /// Files and directories of the volume, in a pool that counts them.
+    /// Number of files and directories in the volume. Reported only in a pool that counts them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_inodes: Option<u64>,
     /// Why the volume is not ready.
@@ -737,38 +807,44 @@ pub struct LocalPathVolumeStatus {
     /// Node whose agent wrote `phase`, `capacityBytes` and `usedBytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_by: Option<String>,
-    /// How many times the volume has changed its node. Written by the controller when it hands
-    /// the volume over, and by an agent that brings a volume back from its directory.
+    /// How many times the volume has moved to another node. The controller writes it when it
+    /// hands the volume over. An agent writes it when it restores a volume from its directory.
     #[serde(default)]
     pub moves: u64,
-    /// What is known of the volume, each condition with the generation of the volume it was
-    /// seen at. `Ready` is written by the agent of the node that holds the data, with `phase`.
+    /// Conditions of the volume. `observedGeneration` of a condition is the generation of the
+    /// volume that the condition describes. The agent of the node that holds the data writes the
+    /// `Ready` condition together with `phase`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "conditions_schema")]
     pub conditions: Vec<Condition>,
-    /// The volume as its data is, while that is not what the spec says: the volume changes its
-    /// StorageClass, and its data is still kept as before. Written by the controller only.
+    /// Set while the volume changes its StorageClass: the spec already describes the volume with
+    /// the new StorageClass, but the data is still stored in the old way. `from` describes how
+    /// the data is stored now: the values that the spec had before the change. Only the
+    /// controller writes this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Described>,
 }
 
-/// The condition that tells whether the directory of a volume is there with the limits of its
-/// spec. Its reasons are below.
+/// The type of the condition that tells whether the directory of a volume exists and has the
+/// limits of its spec. The constants below are the reasons of this condition.
 pub const READY: &str = "Ready";
-/// The directory is there with the limits of the generation the condition names.
+/// The directory exists and has the limits of the generation in `observedGeneration`.
 pub const REASON_PROVISIONED: &str = "Provisioned";
-/// The pool of the volume is not there or has failed its checks: nothing in it is looked at.
+/// The pool of the volume does not exist or has failed its checks, so the agent does not look at
+/// the volumes in it.
 pub const REASON_POOL_NOT_READY: &str = "PoolNotReady";
+/// `spec.dirMode` of the volume is not a valid octal mode.
 pub const REASON_INVALID_DIR_MODE: &str = "InvalidDirMode";
-/// The volume was handed over to a node whose copy of it was not completed.
+/// The volume was handed over to a node whose copy of the volume was not complete.
 pub const REASON_COPY_INCOMPLETE: &str = "CopyIncomplete";
-/// The directory was there and is gone.
+/// The directory existed before and is now missing.
 pub const REASON_DIRECTORY_LOST: &str = "DirectoryLost";
-/// An agent brought the volume back from its directory, and no administrator has approved it.
+/// An agent restored the volume from its directory, and an administrator has not approved it yet.
 pub const REASON_AWAITING_APPROVAL: &str = "AwaitingApproval";
 
-/// The schema of `metav1.Condition` in a list that is a map by `type`: what `kubectl wait` and
-/// server-side apply expect of conditions, and each writer owns the conditions of its types.
+/// Returns the schema of a list of `metav1.Condition` that is a map with the key `type`.
+/// `kubectl wait` and server-side apply expect conditions in this form. With server-side apply,
+/// each writer then owns the conditions of its own types.
 fn conditions_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let schema = serde_json::json!({
         "type": "array",
@@ -792,16 +868,19 @@ fn conditions_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 pub enum TransferState {
-    /// The node receives other volumes and has not started this one.
+    /// The node is receiving other volumes and has not started this one yet.
     Queued,
+    /// The agent is copying the volume.
     Copying,
-    /// The copy is complete and verified: the controller may hand the volume over.
+    /// The copy is complete and verified. The controller can hand the volume over.
     Copied,
-    /// The last attempt failed; the agent tries again.
+    /// The last attempt failed. The agent tries again.
     Failed,
-    /// An operation that copies nothing is done.
+    /// The operation is done. An operation that copies nothing, such as a `Cancel`, ends in this
+    /// state.
     Completed,
-    /// A state a newer agent reports: nothing is decided on it.
+    /// A state that a newer version of the agent reports. The controller makes no decision based
+    /// on it.
     #[serde(other)]
     Unknown,
 }
@@ -809,49 +888,51 @@ pub enum TransferState {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalPathNodeStatus {
+    /// The pools of the node.
     #[serde(default)]
     pub pools: Vec<PoolStatus>,
-    /// When the agent wrote this report, RFC 3339. The controller places nothing on a node whose
-    /// report is old: its agent is not running.
+    /// When the agent wrote this report, RFC 3339. The controller does not place volumes on a
+    /// node whose report is old, because the agent of that node is not running.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "readable_time")]
     #[schemars(schema_with = "time_schema")]
     pub reported_at: Option<Time>,
-    /// Where the agent serves volumes to the agents of other nodes, `host:port`.
+    /// Address where the agent serves volumes to the agents of other nodes, as `host:port`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_address: Option<String>,
-    /// Certificate of the agent, PEM: the agents of two nodes recognise each other by what
-    /// their LocalPathNodes say.
+    /// Certificate of the agent in PEM format. The agents of two nodes authenticate each other
+    /// with the certificates in their `LocalPathNode` objects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_certificate: Option<String>,
-    /// What the agent can do: see the `CAPABILITY_` constants. A controller asks nothing of an
-    /// agent that has not said it can.
+    /// What the agent can do, for example `["operations", "parts", "classes"]`. The controller
+    /// does not ask an agent for something that the agent has not declared here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
 }
 
 impl LocalPathNodeStatus {
-    /// Seconds since the agent reported, by the clock of the caller; `None` when the node has
-    /// never reported or the time is unreadable.
+    /// Returns the seconds since the agent last reported, measured by the clock of the caller.
+    /// Returns `None` when the node has never reported or the time cannot be read.
     pub fn report_age(&self, unix_now: u64) -> Option<u64> {
         let reported = self.reported_at.as_ref()?.0.as_second();
-        // A report from the future (clocks differ) is as fresh as it gets.
+        // The clocks of the nodes can differ. A report with a time in the future has age 0.
         Some(unix_now.saturating_sub(u64::try_from(reported).ok()?))
     }
 }
 
-/// A Unix time as the objects of Kubernetes carry one.
+/// Converts a Unix time in seconds to the `Time` type of Kubernetes objects.
 pub fn time(unix_seconds: u64) -> Time {
     let seconds = i64::try_from(unix_seconds).unwrap_or(i64::MAX);
     Time(Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH))
 }
 
-/// RFC 3339 form of a Unix time, the one `kubectl` shows as an age.
+/// Returns a Unix time in RFC 3339 form. `kubectl` shows a time in this form as an age.
 pub fn timestamp(unix_seconds: u64) -> String {
     time(unix_seconds).0.to_string()
 }
 
-/// Reads a time of a status. One that is no time is read as none: an object with one field
-/// spoiled by hand must not become unreadable as a whole, to every watch that carries it.
+/// Reads a time field of a status. A value that is not a valid time is read as `None`.
+/// Otherwise one field that somebody edited by hand to a wrong value would make the whole object
+/// unreadable, and every watch that receives the object would fail.
 fn readable_time<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Time>, D::Error> {
     let written = Option::<String>::deserialize(deserializer)?;
     Ok(written.and_then(|written| written.parse::<Timestamp>().ok()).map(Time))
@@ -863,29 +944,30 @@ fn time_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 pub enum PoolState {
+    /// The pool can hold volumes.
     Ready,
-    /// The path, or the volume group or its thin pool, does not exist on the node.
+    /// The path of the pool, or its volume group or thin pool, does not exist on the node.
     Missing,
     /// The path is not the root of a mounted filesystem.
     NotMountpoint,
     /// The filesystem is mounted without project quota.
     NoQuota,
-    /// The pool is there and cannot hold volumes: `message` says why.
+    /// The pool exists but cannot hold volumes. `message` says why.
     Unusable,
-    /// A state a newer agent reports: the pool takes no volumes.
+    /// A state that a newer version of the agent reports. No volumes are placed in such a pool.
     #[serde(other)]
     Unknown,
 }
 
-/// How a pool keeps its volumes.
+/// How a pool stores its volumes.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
 pub enum PoolBackend {
-    /// Directories of a filesystem, limited by project quota.
+    /// As directories of one filesystem, limited by project quota.
     #[default]
     Directory,
-    /// Thin logical volumes of LVM, each with a filesystem of its own.
+    /// As thin logical volumes of LVM. Each volume has its own filesystem.
     ThinLvm,
-    /// A way a newer agent knows of.
+    /// A backend that a newer version of the agent reports.
     #[serde(other)]
     Unknown,
 }
@@ -896,13 +978,13 @@ impl PoolBackend {
     }
 }
 
-/// What a pod is given of a volume.
+/// What a pod gets from a volume: a mounted filesystem or a block device.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
 pub enum VolumeMode {
     #[default]
     Filesystem,
     Block,
-    /// A mode a newer controller writes.
+    /// A mode that a newer version of the controller writes.
     #[serde(other)]
     Unknown,
 }
@@ -919,45 +1001,49 @@ pub struct PoolStatus {
     pub name: String,
     pub path: String,
     pub state: PoolState,
-    /// Volumes of the pool are limited by project quota.
+    /// Whether project quota limits the volumes of the pool.
     pub quota: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_type: Option<String>,
-    /// Size of the filesystem.
+    /// Size of the filesystem of the pool, in bytes.
     pub capacity_bytes: u64,
-    /// What volume sizes may add up to: the size of the filesystem times the overcommit ratio.
-    /// Zero for a thin pool of LVM that is full: it takes no more volumes.
+    /// The maximum sum of the sizes of the volumes in the pool, in bytes: the size of the
+    /// filesystem multiplied by the overcommit ratio. `0` for a thin pool of LVM that is full:
+    /// such a pool accepts no new volumes.
     pub allocatable_bytes: u64,
-    /// Free space of the filesystem right now.
+    /// Free space of the filesystem at the time of the report, in bytes.
     pub available_bytes: u64,
-    /// How the pool keeps its volumes; not written for a pool of directories.
+    /// How the pool stores its volumes: `Directory` or `ThinLvm`. The field is omitted for a
+    /// directory pool.
     #[serde(default, skip_serializing_if = "PoolBackend::is_directory")]
     pub backend: PoolBackend,
-    /// Why the pool is not `Ready`, when the state does not say it all, or why a pool that is
-    /// `Ready` takes no more volumes.
+    /// Why the pool is not `Ready`, when `state` alone does not explain it. Also why a `Ready`
+    /// pool accepts no new volumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
 impl LocalPathVolumeSpec {
-    /// Limit on the number of files and directories of the volume; zero means unlimited.
+    /// Returns the maximum number of files and directories of the volume. Zero means no limit.
     pub fn inode_limit(&self) -> u64 {
         const GIB: u64 = 1 << 30;
         self.size_bytes.div_ceil(GIB).saturating_mul(self.inodes_per_gib)
     }
 
-    /// Permissions of the volume directory, or `None` when `dir_mode` is not an octal mode.
+    /// Returns the permissions of the volume directory, or `None` when `dir_mode` is not a valid
+    /// octal mode.
     pub fn mode(&self) -> Option<u32> {
         u32::from_str_radix(&self.dir_mode, 8).ok().filter(|mode| *mode <= 0o7777)
     }
 
-    /// Whether the volume is a block device of its own, with a filesystem of its own or given
-    /// to a pod as it is: a volume of a pool that makes one for every volume, not a directory.
+    /// Returns true when the volume is a separate block device, not a directory. Such a volume
+    /// is in a pool that creates a device for every volume. The device either has its own
+    /// filesystem (`fs_type`) or is given to the pod as a raw block device.
     pub fn is_device(&self) -> bool {
         self.fs_type.is_some() || self.volume_mode != VolumeMode::Filesystem
     }
 
-    /// The part of the description a StorageClass gives: see [`Described`].
+    /// Returns the part of the spec that a StorageClass defines. See [`Described`].
     pub fn described(&self) -> Described {
         Described {
             pool: self.pool.clone(),
@@ -971,7 +1057,8 @@ impl LocalPathVolumeSpec {
         }
     }
 
-    /// This description with what a StorageClass gives taken from `described`.
+    /// Returns a copy of this spec in which the fields that a StorageClass defines are taken
+    /// from `described`.
     pub fn with(&self, described: &Described) -> Self {
         Self {
             pool: described.pool.clone(),
@@ -988,12 +1075,13 @@ impl LocalPathVolumeSpec {
 }
 
 impl LocalPathVolume {
-    /// Node that holds the data: decided by the controller, the requested node until then.
+    /// Returns the node that holds the data. The controller records it in `status.node`. Until
+    /// then, this is the requested node, `spec.node`.
     pub fn data_node(&self) -> &str {
         self.status.as_ref().and_then(|s| s.node.as_deref()).unwrap_or(&self.spec.node)
     }
 
-    /// The condition of this type, when somebody has written one.
+    /// Returns the condition of type `kind`, or `None` when nobody has written it.
     pub fn condition(&self, kind: &str) -> Option<&Condition> {
         self.status.as_ref()?.conditions.iter().find(|condition| condition.type_ == kind)
     }
@@ -1002,31 +1090,33 @@ impl LocalPathVolume {
         self.status.as_ref().and_then(|s| s.phase)
     }
 
-    /// Whether an agent brought the volume back from a directory and the controller has not
-    /// given it a PersistentVolume yet.
+    /// Returns true when an agent restored the volume from a directory and the controller has
+    /// not created a PersistentVolume for it yet.
     pub fn brought_back(&self) -> bool {
         self.metadata.labels.as_ref().is_some_and(|labels| labels.contains_key(crate::restore_label()))
     }
 
-    /// How many times the volume has changed its node.
+    /// Returns how many times the volume has moved to another node.
     pub fn moves(&self) -> u64 {
         self.status.as_ref().map(|s| s.moves).unwrap_or(0)
     }
 
-    /// The volume as its data is, while the volume changes its StorageClass: what the spec was
-    /// before. `None` for a volume whose data is as its spec says.
+    /// Returns how the data of the volume is stored now, while the volume changes its
+    /// StorageClass: the values that the spec had before the change (`status.from`). Returns
+    /// `None` when the data is stored as the spec says.
     pub fn changing(&self) -> Option<&Described> {
         let from = self.status.as_ref()?.from.as_ref()?;
         (*from != self.spec.described()).then_some(from)
     }
 
-    /// The pool that has the data: the one of before while the volume changes its StorageClass.
+    /// Returns the pool that holds the data. While the volume changes its StorageClass, this is
+    /// the old pool, from `status.from`.
     pub fn data_pool(&self) -> &str {
         self.changing().map_or(self.spec.pool.as_str(), |from| from.pool.as_str())
     }
 
-    /// The volume as the agent of its node keeps it: with the description its data has, while
-    /// that is not the one of the spec.
+    /// Returns the volume as the agent of its node must handle it. While the data is not stored
+    /// as the spec says, the spec of the result has the values of `status.from`.
     pub fn as_kept(&self) -> Cow<'_, Self> {
         match self.changing() {
             Some(from) => Cow::Owned(Self { spec: self.spec.with(from), ..self.clone() }),
@@ -1034,17 +1124,22 @@ impl LocalPathVolume {
         }
     }
 
-    /// The node the volume is on its way to, when it is not where or what it has to be: sent to
-    /// another node than the one of its data, or to another StorageClass on that node.
+    /// Returns the node that the volume is moving to, or `None` when the volume is not moving. A
+    /// volume is moving when `spec.node` differs from the node that holds the data, or when the
+    /// volume changes its StorageClass. In the second case the result is the node that holds the
+    /// data.
     pub fn destination(&self) -> Option<&str> {
         Some(self.spec.node.as_str()).filter(|node| *node != self.data_node() || self.changing().is_some())
     }
 
-    /// An operation of the migration that takes the volume where it is sent now, while that
-    /// migration is under way. A migration is a client other than the volume itself: its chain on
-    /// the node the volume is sent to decides the move, not the pods. It is over when its
-    /// `Cancel` is done, or when its `Sync` has copied an earlier generation of the volume: the
-    /// volume has been sent somewhere since.
+    /// Returns an operation of the migration that currently moves the volume to its destination,
+    /// or `None` when no such migration is in progress.
+    ///
+    /// A migration is a client other than the volume itself. While its chain on the destination
+    /// node is in progress, that chain controls the move, not the pods of the volume. The chain
+    /// has ended when its `Cancel` is `Completed`, or when its `Sync` is `Copied` for an earlier
+    /// generation of the volume: the spec of the volume has changed since then, so the volume
+    /// has got a new destination.
     pub fn migration<'a, I>(&self, all: I) -> Option<&'a LocalCSIAgentOperation>
     where
         I: IntoIterator<Item = &'a LocalCSIAgentOperation> + Clone,
@@ -1068,13 +1163,15 @@ impl LocalPathVolume {
         all.clone().into_iter().find(|op| ours(op) && moving(op) && !ended(op))
     }
 
-    /// The patch that takes the finalizer of the driver off the volume and lets it go; `None`
-    /// when the volume does not carry it.
+    /// Returns the patch that removes the finalizer of the driver from the volume, so that the
+    /// API server can delete the volume. Returns `None` when the volume does not have the
+    /// finalizer.
     ///
-    /// A JSON patch that names the finalizer by its place in the list and holds only while that
-    /// place has it. A list written back as a whole would drop a finalizer somebody added
-    /// between the read and the write; this patch fails instead, and whoever sent it reads the
-    /// volume again.
+    /// The patch is a JSON patch. It addresses the finalizer by its index in the list, and it
+    /// first tests that this index still holds the finalizer. Writing the whole list back would
+    /// drop a finalizer that somebody added between the read and the write. This patch changes
+    /// only one entry. If the list has changed and the index holds something else, the patch
+    /// fails, and the caller reads the volume again.
     pub fn without_finalizer(&self) -> Option<json_patch::Patch> {
         let place = self.metadata.finalizers.iter().flatten().position(|f| f == crate::finalizer())?;
         let path = format!("/metadata/finalizers/{place}");
@@ -1086,9 +1183,9 @@ impl LocalPathVolume {
     }
 }
 
-/// The CustomResourceDefinitions of the driver in the API group of this process, as
-/// `(file name, JSON document)`. JSON is YAML: `kubectl apply` takes the files as they are, and the
-/// chart renders the ones in its `files/crds/` with the group of its values.
+/// Returns the CustomResourceDefinitions of the driver in the API group of this process, as pairs
+/// of `(file name, JSON document)`. JSON is valid YAML, so `kubectl apply` accepts the files as
+/// they are. The chart renders the files in its `files/crds/` with the API group from its values.
 pub fn crds() -> Vec<(String, String)> {
     let group = crate::api_group();
     [volume_crd(group), node_crd(group), operation_crd(group), migration_crd(group)]
@@ -1103,13 +1200,14 @@ fn render(crd: CustomResourceDefinition) -> String {
     text
 }
 
-/// A definition `kube` built, moved to `group`.
+/// Moves a definition that `kube` generated to the API group `group`.
 fn in_group(mut crd: CustomResourceDefinition, group: &str) -> CustomResourceDefinition {
     crd.metadata.name = Some(format!("{}.{group}", crd.spec.names.plural));
     crd.spec.group = group.to_string();
-    // The chart carries the definitions as templates, and helm deletes what a release made:
-    // without this an uninstall would take every LocalPathVolume with the definition, and an
-    // agent removes the data of a volume that is deleted.
+    // The chart ships the definitions as templates, and helm deletes everything that a release
+    // created. Without this annotation, `helm uninstall` would delete the definitions and, with
+    // them, every LocalPathVolume. An agent removes the data of a deleted volume, so the data
+    // would be lost.
     crd.metadata.annotations = Some([("helm.sh/resource-policy".to_string(), "keep".to_string())].into());
     crd
 }
@@ -1122,7 +1220,7 @@ fn node_crd(group: &str) -> CustomResourceDefinition {
     in_group(compiled::LocalPathNode::crd(), group)
 }
 
-/// The definition of operations: their spec cannot be changed once written.
+/// Returns the definition of operations, with a rule that forbids changes of the spec.
 fn operation_crd(group: &str) -> CustomResourceDefinition {
     let mut crd = in_group(compiled::LocalCSIAgentOperation::crd(), group);
     for version in &mut crd.spec.versions {
@@ -1140,8 +1238,8 @@ fn operation_crd(group: &str) -> CustomResourceDefinition {
     crd
 }
 
-/// The definition of migrations: their spec cannot be changed once written, and names either
-/// claims or pods.
+/// Returns the definition of migrations, with two rules: the spec cannot be changed, and it must
+/// set either `claims` or `podSelector`.
 fn migration_crd(group: &str) -> CustomResourceDefinition {
     use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::ValidationRule;
     let mut crd = in_group(compiled::LocalVolumeMigration::crd(), group);
@@ -1166,13 +1264,13 @@ fn migration_crd(group: &str) -> CustomResourceDefinition {
     crd
 }
 
-/// Operations as a controller would write them, for the tests of every module.
+/// Builders of operations as a controller would write them. The tests of every module use them.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
 
-    /// An operation `name` of `kind`, done by `node` for the client with `client_uid` on
-    /// `volume` at `generation`, copying from `source`.
+    /// Returns an operation named `name` of type `kind` for the agent of `node`. Its client has
+    /// the UID `client_uid`. It works on `volume` at `generation` and copies from `source`.
     pub fn operation(
         name: &str,
         kind: OperationType,
@@ -1207,7 +1305,8 @@ pub(crate) mod testing {
         LocalCSIAgentOperation::new(name, spec)
     }
 
-    /// `operation` as its agent reported it: in `state`, completed at `completed_at`.
+    /// Returns `operation` with the status that its agent would report: `state`, and
+    /// `completed_at` as the time of completion.
     pub fn reported(
         mut operation: LocalCSIAgentOperation,
         state: TransferState,
@@ -1227,8 +1326,9 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
 
-    /// `kubectl wait --for=condition=...` and server-side apply go by this: a list that is a map
-    /// by `type`, of conditions in the shape of `metav1.Condition`.
+    /// `kubectl wait --for=condition=...` and server-side apply depend on this: the conditions
+    /// are a list that is a map with the key `type`, and each item has the shape of
+    /// `metav1.Condition`.
     #[test]
     fn conditions_of_a_volume_are_a_map_by_type_in_the_definition() {
         let definition = serde_json::to_value(volume_crd("example.com")).unwrap();
@@ -1256,7 +1356,8 @@ mod tests {
         assert_eq!(written["reportedAt"], "2026-11-18T11:06:40Z");
         let read: LocalPathNodeStatus = serde_json::from_value(written).unwrap();
         assert_eq!(read, status);
-        // Null, as a merge patch leaves a field that is taken back.
+        // The field is `null`: this is what a merge patch that clears the field leaves in the
+        // object.
         let read: LocalCSIAgentOperationStatus = serde_json::from_value(serde_json::json!({
             "state": "Copying", "startedAt": null,
         }))
@@ -1296,7 +1397,7 @@ mod tests {
         assert_eq!(status.report_age(1_795_000_090), Some(90));
         assert_eq!(status.report_age(1_794_999_000), Some(0));
         assert_eq!(LocalPathNodeStatus::default().report_age(1_795_000_000), None);
-        // A time that is none cannot be held any more: it is lost when the object is read.
+        // A value that is not a valid time cannot be kept: it is read as `None`.
         let garbled: LocalPathNodeStatus =
             serde_json::from_value(serde_json::json!({"reportedAt": "yesterday"})).unwrap();
         assert_eq!(garbled.report_age(1_795_000_000), None);
@@ -1325,7 +1426,7 @@ mod tests {
                 {"op": "remove", "path": "/metadata/finalizers/0"},
             ]))
         );
-        // Released already: nothing to send.
+        // The volume does not have the finalizer of the driver: there is no patch to send.
         assert_eq!(patch(Some(vec!["example.com/backup"])), None);
         assert_eq!(patch(Some(vec![])), None);
         assert_eq!(patch(None), None);
@@ -1375,7 +1476,8 @@ mod tests {
             operation.syncs(&volume)
         };
         assert!(reported(asked(4, "a", "b"), 4));
-        // Sent to node b, called back and sent to node b again: the spec has changed twice.
+        // The volume was moved to node b, the move was cancelled, and the volume was moved to
+        // node b again: the spec has changed twice, so the generation is 6.
         assert!(!reported(asked(4, "a", "b"), 6));
         assert!(!reported(asked(4, "c", "b"), 4));
         assert!(!reported(asked(4, "a", "c"), 4));
@@ -1463,7 +1565,7 @@ mod tests {
         use super::*;
         use OperationType::{Cancel, Copy, Sync};
 
-        /// Volume `pv-1` at generation 3, with its data on node `a`.
+        /// Returns volume `pv-1` at generation 3, with its data on node `a`.
         fn volume() -> LocalPathVolume {
             let spec = serde_json::json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"});
             let mut volume = LocalPathVolume::new("pv-1", serde_json::from_value(spec).unwrap());
@@ -1474,7 +1576,7 @@ mod tests {
 
         #[test]
         fn volume_is_migrated_while_a_chain_of_another_client_to_where_it_is_sent_is_under_way() {
-            // Sent to node b by the migration: generation 4.
+            // The migration has set `spec.node` to node b: the generation is now 4.
             let mut sent = volume();
             sent.spec.node = "b".into();
             sent.metadata.generation = Some(4);
@@ -1517,7 +1619,9 @@ mod tests {
             assert_eq!(sent.migration(&[follows]), None, "the volume follows its pod");
         }
 
-        /// The volume of the tests, sent to pool `fast` of its node: fenced, its data as before.
+        /// Returns the volume of the tests while it changes to pool `fast` on its node. The volume
+        /// is fenced: the spec already names the new pool, and `status.from` describes the data,
+        /// which is still stored as before.
         fn changing() -> LocalPathVolume {
             let mut volume = volume();
             volume.spec.node = "a".into();
@@ -1540,7 +1644,8 @@ mod tests {
             assert_eq!((kept.spec.node.as_str(), kept.spec.size_bytes), ("a", volume.spec.size_bytes));
             assert_eq!(kept.metadata, volume.metadata);
 
-            // Handed over or called back: the record of before is gone, or says what the spec says.
+            // After the hand over `status.from` is removed. After a cancel the spec is restored and
+            // equals `status.from`. In both cases the volume no longer changes.
             let mut over = volume.clone();
             over.status.as_mut().unwrap().from = None;
             assert_eq!((over.changing(), over.data_pool(), over.destination()), (None, "fast", None));
@@ -1582,7 +1687,8 @@ mod tests {
             let between = testing::operation("c", OperationType::Copy, "b", "m-1", "pv-1", generation, "a");
             assert!(!between.in_place() && between.description().is_none() && between.copies(&volume));
 
-            // Fenced, the volume is the migration's by the last pass on its own node.
+            // The volume is fenced. The `Sync` (the last pass) on its own node makes it belong to
+            // the migration.
             let volume = changing();
             let generation = volume.metadata.generation.unwrap();
             let pass = testing::operation("s", OperationType::Sync, "a", "m-1", "pv-1", generation, "a");
@@ -1631,7 +1737,8 @@ mod tests {
             assert!(open(vec![cancel.clone()]), "a cancel not done yet");
             assert!(copy.cancelled(std::slice::from_ref(&cancel)));
             assert!(!open(vec![testing::reported(cancel, TransferState::Completed, Some(10))]));
-            // Of other chains: another client, another volume, another node.
+            // A completed `Cancel` of another chain (another client, another volume or another
+            // node) does not close this chain.
             for (client, volume, node) in [("m-2", "pv-1", "b"), ("m-1", "pv-2", "b"), ("m-1", "pv-1", "c")] {
                 let other = testing::reported(
                     testing::operation("x", Cancel, node, client, volume, 3, ""),

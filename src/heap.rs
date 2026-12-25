@@ -1,12 +1,14 @@
-//! Heap profiling, in builds with the feature `heap-profiling` only: the figures of jemalloc on
-//! /metrics and the heap profile at /debug/pprof/heap. The profile is collected when the process
-//! starts with `MALLOC_CONF=prof:true,prof_active:true` and is written to `TMPDIR` before it is sent.
+//! Heap profiling, only in builds with the feature `heap-profiling`: the statistics of jemalloc on
+//! /metrics and the heap profile at /debug/pprof/heap. jemalloc collects the profile when the
+//! process starts with `MALLOC_CONF=prof:true,prof_active:true`. The profile is written to `TMPDIR`
+//! before it is sent.
 
 use std::fmt::Write;
 
 use tikv_jemalloc_ctl::{epoch, stats};
 
-/// What jemalloc holds, in the text format of the metrics page. Empty when it cannot be read.
+/// Returns the memory statistics of jemalloc in the text format of the metrics page. Returns an
+/// empty string when they cannot be read.
 pub fn metrics() -> String {
     if epoch::advance().is_err() {
         return String::new();
@@ -29,7 +31,8 @@ pub fn metrics() -> String {
     page
 }
 
-/// The heap profile in the pprof format, gzipped and symbolized.
+/// Returns the heap profile in the pprof format, gzipped and symbolized. Fails when jemalloc
+/// profiling is not available or is off.
 pub async fn profile() -> Result<Vec<u8>, String> {
     let control = jemalloc_pprof::PROF_CTL.as_ref().ok_or("jemalloc profiling is not available")?;
     let mut control = control.lock().await;
