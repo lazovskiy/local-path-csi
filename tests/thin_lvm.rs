@@ -1499,6 +1499,46 @@ fn pass_in_parts_that_lost_a_part_leaves_a_copy_that_starts_anew() {
     remove_pool("pool-lost");
 }
 
+/// A volume is copied as blocks to a StorageClass with another `dirMode`. The copy is sealed
+/// with the old `dirMode` in its passport. After the copy becomes the volume, `ensure` with the
+/// new passport sets the new mode on the root directory.
+#[test]
+#[ignore = "needs root and a volume group with a thin pool"]
+fn root_of_a_volume_that_came_as_blocks_gets_the_mode_of_its_new_description() {
+    use std::os::unix::fs::PermissionsExt;
+    let (source, target) = (backend(), other_pool("pool-root"));
+    let volume = "pv-root";
+    let made = passport(volume, "ext4", 64 * MIB, &[]);
+    ensure(&source, &made).unwrap();
+    pass(&source, &target, volume, true).unwrap();
+
+    let mut wanted = api::Passport { moves: 1, ..made.clone() };
+    wanted.spec.storage_class = Some("local-thin-open".into());
+    wanted.spec.dir_mode = "0711".into();
+    let sealed = {
+        let mut sealed = wanted.clone();
+        sealed.spec.dir_mode = made.spec.dir_mode.clone();
+        sealed
+    };
+    target.seal_incoming(volume, &sealed.to_json()).unwrap();
+    source.remove(volume).unwrap();
+    target.accept(volume).unwrap();
+    let read = api::Passport::parse(&target.passport(volume).unwrap()).unwrap();
+    assert_eq!(read.spec.dir_mode, "0750", "the volume says the mode its root has");
+    assert_eq!(read.spec.storage_class.as_deref(), Some("local-thin-open"));
+
+    let limits = quota::Limits { bytes: wanted.spec.size_bytes, inodes: 0 };
+    target.ensure(volume, &Params { limits, mode: 0o711, passport: &wanted.to_json() }).unwrap();
+    let read = api::Passport::parse(&target.passport(volume).unwrap()).unwrap();
+    assert_eq!(read.spec.dir_mode, "0711");
+    let at = self::target("root-target");
+    publish(&target, volume, &at, false, &[]).unwrap();
+    assert_eq!(fs::metadata(&at).unwrap().permissions().mode() & 0o7777, 0o711);
+    unpublish(&at);
+    target.remove(volume).unwrap();
+    remove_pool("pool-root");
+}
+
 /// A volume becomes one of a StorageClass with another `dirMode`: the root of its filesystem
 /// gets the mode, once, whether a pod has the volume mounted or not.
 #[test]

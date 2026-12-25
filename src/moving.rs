@@ -1139,6 +1139,8 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         let prepared = tokio::task::spawn_blocking(move || pool.prepare_incoming(&name, mode));
         prepared.await.map_err(task)?.map_err(CopyError::Prepare)
     };
+    // Set when the volume changes its StorageClass and its filesystem is copied as blocks.
+    let blocks_of_a_change = std::sync::atomic::AtomicBool::new(false);
     // How the volume travels is up to its pool: as blocks, or as a tree of files.
     let fetching = async {
         if in_place {
@@ -1157,6 +1159,7 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
                 // The blocks of a filesystem are that filesystem: they go where the volume is to
                 // have the same one, or is a device.
                 report(context, fetch, generation, copying(received().await)).await?;
+                blocks_of_a_change.store(will.is_some(), std::sync::atomic::Ordering::Relaxed);
                 return local_blocks(context, fetch, &data_pool, pool, will).await;
             }
             // Anything else is a tree of files, and a device has none the driver knows.
@@ -1268,7 +1271,16 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         return Ok(Outcome::Copied { generation, received_bytes });
     }
 
-    let passport = api::Passport::of(volume).ok_or(CopyError::Unnamed)?.to_json();
+    let mut passport = api::Passport::of(volume).ok_or(CopyError::Unnamed)?;
+    if blocks_of_a_change.load(std::sync::atomic::Ordering::Relaxed) {
+        // A copy of blocks has the root directory with the old mode. We must not change the
+        // copy here: it has to stay identical to the snapshot it was verified against.
+        // So the passport of the copy keeps the old `dirMode`. After the hand over the agent
+        // sees that `dirMode` of the passport differs from the spec and sets the new mode,
+        // as it does for a change of StorageClass without a copy.
+        passport.spec.dir_mode = volume.as_kept().spec.dir_mode.clone();
+    }
+    let passport = passport.to_json();
     let sealed = {
         let (pool, name) = (pool.clone(), name.to_string());
         tokio::task::spawn_blocking(move || pool.seal_incoming(&name, &passport))
