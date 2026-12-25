@@ -52,7 +52,8 @@
 - block volumes: a device given to two pods, one of them read-only, expansion under them, a
   `Floating` one that follows its pod, and a migration under a pod that writes;
 - a volume that becomes a volume of a StorageClass of another thin pool of its node as blocks,
-  under a writing pod, the way back, and a change that is called back;
+  under a writing pod, the way back, a change that is called back, and the root directory
+  that gets the `dirMode` of the new StorageClass;
 - a volume of a pool of directories that becomes a volume of a thin pool under a writing pod,
   gets another filesystem inside that thin pool, a change of filesystem that is called back,
   and the volume becoming a directory again;

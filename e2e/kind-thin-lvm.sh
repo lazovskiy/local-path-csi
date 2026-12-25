@@ -552,6 +552,7 @@ storageClasses:
   - {name: thin-floating, pool: thin, mobility: Floating}
   - {name: thin-nodiscard, pool: thin, mountOptions: [nodiscard]}
   - {name: thin-small, pool: small}
+  - {name: thin-small-open, pool: small, dirMode: "0711"}
 YAML
 helm upgrade local-path-csi chart --namespace local-path-csi -f "$WORK/values.yaml" -f "$WORK/room.yaml" >/dev/null || true
 kubectl -n local-path-csi rollout status daemonset/local-path-csi-agent --timeout=240s >/dev/null || true
@@ -988,6 +989,22 @@ check "nothing of the copy stays, nor a snapshot" eventually 120 clean "$SWAP_PV
 check "its pod comes back" eventually 180 swap_ready
 check "with its data" is = "$SWAP_BLOB" mover_sh 'md5sum < /data/blob'
 kubectl delete localvolumemigration swap-small swap-thin swap-late --wait >/dev/null
+kubectl delete deployment mover --wait >/dev/null
+kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
+
+# A volume copied as blocks arrives with the old mode on its root directory. The agent must
+# set the mode of the new StorageClass (0711) after the hand over. The kubelet adds group bits
+# because of the fsGroup of the pod, so the checks look only at the last digit: 0 before, 1 after.
+mover 1
+check "a pod runs on the volume again" eventually 180 swap_ready
+check "the root of its volume lets no other user in" mover_sh 'stat -c %a /data | grep -q "0$"'
+to_class swap-mode mover thin-small-open
+check "a migration to a StorageClass of the other thin pool and of another dirMode succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' swap-mode
+check "its logical volume is of the other thin pool" in_thin_pool small
+check "the pod is back" eventually 180 swap_ready
+check "the root of its volume has the mode of its new StorageClass" eventually 120 mover_sh 'stat -c %a /data | grep -q "1$"'
+check "with every byte" is = "$SWAP_BLOB" mover_sh 'md5sum < /data/blob'
+kubectl delete localvolumemigration swap-mode --wait >/dev/null
 kubectl delete deployment mover --wait >/dev/null
 kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
 kubectl delete pvc mover --wait >/dev/null
