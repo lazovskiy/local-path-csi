@@ -493,7 +493,7 @@ check "and so is the pod" eventually 180 mover_ready_on "$B"
 check "on XFS with the options of the StorageClass" mounted deploy/mover '^xfs rw,' '[ ,]noatime(,|$)' '[ ,]discard(,|$)'
 check "it finds what the pod on node A wrote first" is = first mover_sh 'head -1 /data/log'
 check "and what it wrote before the copy, whole" is = "$BLOB" mover_sh 'md5sum < /data/blob'
-check "every line of the log is whole: nothing was cut in the middle" mover_sh 'test "$(grep -cv "^first$" /data/log)" = "$(grep -c "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$" /data/log)"'
+check "every line of the log is whole: nothing was cut in the middle" mover_sh '! grep -v "^first$" /data/log | grep -qv "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$"'
 LINES="$(mover_sh 'wc -l < /data/log')" || LINES=0
 check "and goes on writing" sh -c "sleep 2; test \"\$(kubectl exec deploy/mover -- sh -c 'wc -l < /data/log')\" -gt $LINES"
 check "the migration says how long the volume could not be mounted" test "$(lvmig '{.status.downtimeSeconds}' there)" -ge 0
@@ -856,7 +856,7 @@ check "the volume is on node B" is = "$B/$B/Ready" lv '{.spec.node}/{.status.nod
 check "and so is the pod" eventually 180 mover_ready_on "$B"
 check "it finds what the pod on node A wrote first" is = first mover_sh 'head -1 /data/log'
 check "and what it wrote before the copy, whole" is = "$WIDE" mover_sh 'cat /data/blob /data/more | md5sum'
-check "every line of the log is whole: nothing was cut in the middle" mover_sh 'test "$(grep -cv "^first$" /data/log)" = "$(grep -c "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$" /data/log)"'
+check "every line of the log is whole: nothing was cut in the middle" mover_sh '! grep -v "^first$" /data/log | grep -qv "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$"'
 check "node B keeps nothing half-done" clean "$WIDE_PV" "$B"
 check "node A keeps no snapshot of the volume" eventually 90 clean "$WIDE_PV" "$A"
 kubectl delete localvolumemigration wide --wait >/dev/null
@@ -960,7 +960,7 @@ check "the pod is back on its node" eventually 180 swap_ready
 check "on ext4" mounted deploy/mover '^ext4 rw,'
 check "it finds what the pod of before wrote first" is = first mover_sh 'head -1 /data/log'
 check "and what it wrote before the copy, whole" is = "$SWAP_BLOB" mover_sh 'md5sum < /data/blob'
-check "every line of the log is whole: nothing was cut in the middle" mover_sh 'test "$(grep -cv "^first$" /data/log)" = "$(grep -c "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$" /data/log)"'
+check "every line of the log is whole: nothing was cut in the middle" mover_sh '! grep -v "^first$" /data/log | grep -qv "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$"'
 LINES="$(mover_sh 'wc -l < /data/log')" || LINES=0
 check "and goes on writing" sh -c "sleep 2; test \"\$(kubectl exec deploy/mover -- sh -c 'wc -l < /data/log')\" -gt $LINES"
 check "the migration says how long the volume could not be mounted" test "$(lvmig '{.status.downtimeSeconds}' swap-small)" -ge 0
@@ -1022,7 +1022,7 @@ in_dirs() { docker exec "$SWAP_NODE" test -d "/var/lib/local-path-csi-dirs/volum
 # trashed_in_dirs: the trash of the pool of directories of the node has the volume, with its data.
 trashed_in_dirs() { docker exec "$SWAP_NODE" sh -c "test ! -e /var/lib/local-path-csi-dirs/volumes/$SWAP_PV && test -f /var/lib/local-path-csi-dirs/trash/$SWAP_PV.*/data/blob"; }
 # whole_log: every line of the log is whole.
-whole_log() { mover_sh 'test "$(grep -cv "^first$" /data/log)" = "$(grep -c "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$" /data/log)"'; }
+whole_log() { mover_sh '! grep -v "^first$" /data/log | grep -qv "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$"'; }
 claim mover dirs 300Mi
 mover 1
 check "a pod of a Deployment writes to a volume of a pool of directories" eventually 180 kubectl wait pods -l app=mover --for=condition=Ready --timeout=5s
