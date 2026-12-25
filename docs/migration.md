@@ -1,19 +1,19 @@
 # Migration of volumes
 
-A `LocalVolumeMigration` moves volumes and the pods that use them to another node. The data is
-copied while the pods run; the pods are stopped only for the last pass of the copy. For how the
-migration is built, see the [design](design/migration.md).
+A `LocalVolumeMigration` does one of two things:
 
-A migration can also leave the volumes on their node and make them volumes of
-[another StorageClass](#a-volume-of-another-storageclass).
+- **Moves volumes to another node**, together with the pods that use them (`targetNode`).
+- **Changes the StorageClass of volumes** and leaves them on their node (`targetStorageClass`).
+  See [A volume of another StorageClass](#a-volume-of-another-storageclass).
 
-What can be migrated:
+In both cases the driver copies the data while the pods are running. It stops the pods only for
+the last, short pass of the copy.
 
-- `Pinned` and `Floating` volumes whose pods belong to a controller that starts them again: a
-  Deployment, a StatefulSet, or another controller.
-- Claims without pods.
+How the migration works inside is described in the [design](design/migration.md).
 
 ## Example
+
+Move the volumes of the pods `app=db` to `node-b`:
 
 ```yaml
 apiVersion: local-path-csi.domik.fi/v1alpha1
@@ -28,103 +28,159 @@ spec:
   cutoverTimeout: 30m
 ```
 
+Watch it:
+
 ```sh
-kubectl -n prod get localvolumemigrations     # or: kubectl get lvmig
-kubectl -n prod describe lvmig move-db        # the events tell every step
+kubectl -n prod get localvolumemigrations     # short name: lvmig
+kubectl -n prod describe lvmig move-db        # the events list every step
 ```
+
+A finished migration looks like this:
+
+```yaml
+kind: LocalVolumeMigration
+status:
+  phase: Succeeded
+  downtimeSeconds: 14
+  volumes:
+    - {claim: data-db-0, volume: pvc-0a1b..., sourceNode: node-a}
+```
+
+## What can be migrated
+
+- `Pinned` and `Floating` volumes whose pods are started again by a controller: a Deployment, a
+  StatefulSet, or another controller.
+- Claims that no pod uses.
 
 ## Spec
 
 | Field | Meaning |
 |---|---|
-| `claims` | Claims of the namespace to move. |
-| `podSelector` | Pods of the namespace whose claims of this driver to move. Set either this or `claims`, not both. |
-| `targetNode` | The node to move to. Set either this or `targetStorageClass`. |
-| `targetStorageClass` | The StorageClass of this driver the volumes are to be of, on the node they are on. See [A volume of another StorageClass](#a-volume-of-another-storageclass). |
-| `cutoverTimeout` | How long the pods may take to stop after they are evicted, for example `30s`, `30m`, `1h`. Default `30m`. After that the migration is called back. |
-| `parallelism` | How many parts of a volume are copied at the same time, `1` to `64`. Default: `transfer.parallelism` of the chart. See [Transfer settings](floating-volumes.md#transfer-settings) for what comes in parts. |
+| `claims` | Names of the claims to migrate, in the namespace of the migration. |
+| `podSelector` | Selects pods in the namespace of the migration. All claims of this driver that these pods use are migrated. Set `claims` or `podSelector`, not both. |
+| `targetNode` | The node to move the volumes to. Set `targetNode` or `targetStorageClass`, not both. |
+| `targetStorageClass` | The StorageClass of this driver that the volumes get. The volumes stay on their node. See [A volume of another StorageClass](#a-volume-of-another-storageclass). |
+| `cutoverTimeout` | How long the pods may take to stop after they are evicted, for example `30s`, `30m`, `1h`. Default: `30m`. If the pods do not stop in time, the migration is cancelled. |
+| `parallelism` | How many parts of one volume are copied at the same time, from `1` to `64`. Default: `transfer.parallelism` of the chart. See [Transfer settings](floating-volumes.md#transfer-settings). |
 
-The spec cannot be changed. To change a migration, delete it and create another.
+The spec cannot be changed. To change a migration, delete it and create a new one.
 
-What follows, up to [A volume of another StorageClass](#a-volume-of-another-storageclass), is
-about a migration to a node.
+The rest of this document, up to
+[A volume of another StorageClass](#a-volume-of-another-storageclass), describes a move to
+another node.
 
-The volumes of a pod move together. If `claims` leaves out a claim of this driver that one of the
-pods also uses, the migration is refused and the message names that claim. With `podSelector`,
-all selected pods have to run on one node.
+All volumes of a pod move together:
+
+- With `claims`: if a pod also uses another claim of this driver that is not in the list, the
+  migration fails, and the message names the missing claim.
+- With `podSelector`: all selected pods must run on one node.
 
 ## Steps
 
+`status.phase` shows where the migration is:
+
 | Phase | What happens |
 |---|---|
-| (none) | The controller checks the request. If it cannot be done, the phase is `Failed` and `message` says why. If the volumes are on the target already, the phase is `Succeeded`. |
-| `Precopying` | The target copies every volume twice while the pods run. The room for the volumes is taken on the target from now on. When the copies are done, the controller checks that the target is open for scheduling and that the pods may be evicted now (a dry run of the eviction). While they may not, the migration waits, and `message` says why. |
-| `CuttingOver` | The volumes are sent to the target: from now on the old node does not mount them. The pods are evicted through the Eviction API, which keeps to PodDisruptionBudgets. When they have stopped, the last pass copies what changed, comparing the contents of every file. Then all volumes are handed over to the target together. |
-| `Finishing` | The volumes are on the target. Pods of the volumes that came up on another node are evicted, at most 5 times. |
-| `Succeeded` | The target has the volumes. `downtimeSeconds` is the time from the cutover to the handover: how long no node could mount the volumes. The pods need a few more seconds to start. |
-| `RollingBack`, `Failed` | The move is called back: the copies on the target are removed, and the volumes stay on their old node. |
+| (empty) | The controller checks the request. If the request cannot be done, the phase becomes `Failed` and `status.message` says why. If the volumes are already on the target node, the phase becomes `Succeeded`. |
+| `Precopying` | The target node copies every volume twice while the pods are running. The space for the volumes is reserved on the target node from this moment. After the copy the controller checks that the target node is schedulable and that the pods can be evicted now (a dry run of the eviction). If not, the migration waits, and `status.message` says why. |
+| `CuttingOver` | The old node stops mounting the volumes. The controller evicts the pods through the Eviction API, so PodDisruptionBudgets are respected. When the pods have stopped, the target node copies what has changed since the last pass and compares the contents of every file. Then all volumes are handed over to the target node at once. |
+| `Finishing` | The volumes are on the target node. If a pod of these volumes started on another node, the controller evicts it, at most 5 times. |
+| `Succeeded` | Done. `status.downtimeSeconds` is the time between the start of `CuttingOver` and the hand over. During this time no node could mount the volumes. The pods need a few more seconds to start. |
+| `RollingBack`, `Failed` | The move is cancelled. The copies on the target node are removed. The volumes stay on the old node. |
 
-A volume of a [thin pool of LVM](thin-lvm.md#a-pool-that-fills) that is short of room is not
-copied while a pod uses it. The migration stays in `Precopying`, and `status.message` of the
-`LocalCSIAgentOperation` of the copy says why.
+A migration can wait in `Precopying` because of a problem on a node. The copy of each volume is
+a `LocalCSIAgentOperation`, and its status says what the problem is:
 
-The same holds for a volume of a thin pool whose filesystem the kernel of the target does not
-mount: the target [tries the copy](thin-lvm.md#volumes-that-move) before the cutover, and the
-pods keep running where they are.
+```sh
+kubectl get localcsiagentoperations        # short name: agentop
+```
+
+```yaml
+kind: LocalCSIAgentOperation
+spec:
+  type: Copy
+  volume: pvc-0a1b...
+  node: node-b
+status:
+  message: ...            # why the copy does not go on
+```
+
+Two such problems for a volume of a [thin pool of LVM](thin-lvm.md):
+
+- The thin pool is [short of space](thin-lvm.md#a-pool-that-fills). The driver does not copy
+  a volume of such a pool while a pod uses it.
+- The kernel of the target node cannot mount the filesystem of the volume. The target node
+  [tries to mount the copy](thin-lvm.md#volumes-that-move) before the pods are stopped.
+
+In both cases the pods keep running on the old node.
 
 ## Where the pods go
 
-A pod of a volume is scheduled to a node that carries the label of the volume: see
-[Node labels of volumes](architecture.md#node-labels-of-volumes). The migration moves the label,
-and the PersistentVolume stays as it is, for a `Pinned` volume as for a `Floating` one:
+A pod can only be scheduled to a node that has the label of its volume. See
+[Node labels of volumes](architecture.md#node-labels-of-volumes). The migration moves this
+label. It does not change the PersistentVolume. This works the same for `Pinned` and `Floating`
+volumes:
 
-- While the target copies the volumes, the labels are on the old node, where the pods run.
-- At the cutover, before the pods are evicted, the labels are put on the target alone. A pod
-  that is created from then on is scheduled to the target and waits there for its volumes.
-- When the move is called back, the labels return to the old node.
+1. During `Precopying` the label is on the old node. The pods run there.
+2. At the start of `CuttingOver`, before the pods are evicted, the label is moved to the target
+   node. A pod created after that is scheduled to the target node and waits there for its
+   volumes.
+3. If the move is cancelled, the label is moved back to the old node.
 
-A pod that names its node (`nodeName`) passes by the scheduler. On the old node it does not get
-the volumes once they are sent to the target.
+A pod with `spec.nodeName` set skips the scheduler. If it names the old node, it does not get
+the volumes after the start of `CuttingOver`.
 
 ## What is refused
 
-The migration fails at once, before anything is copied, when:
+The migration fails immediately, before any data is copied, in these cases:
 
-- a pod of the volumes has no controller, belongs to a Job, or belongs to a DaemonSet: nothing
-  would start it again on the target;
-- the pods run on more than one node;
-- a claim does not exist, is not bound, or is not a volume of this driver;
-- a volume is not ready, is being deleted, is on its way to another node, is migrated by another
-  migration, or was brought back from its directory and waits for approval;
-- the PersistentVolume of a volume was created by a version of the driver that had the pod
-  webhook: it does not ask for the label of the volume. Convert it with
-  [`hack/convert-pv.sh`](../hack/README.md);
-- the agent of the target or of the old node does not report, or runs an older version;
-- the pool of a volume on the target is not ready or has no room for the volumes;
-- the pool of a volume on the target keeps its volumes another way: a volume of a directory pool
-  does not move to a [thin pool of LVM](thin-lvm.md#volumes-that-move), nor the other way round.
+- A pod of the volumes has no controller, or belongs to a Job or a DaemonSet. Nobody would
+  start such a pod on the target node.
+- The pods run on more than one node.
+- A claim does not exist, is not bound, or does not belong to this driver.
+- A volume is not `Ready`, is being deleted, is being moved to another node, belongs to another
+  migration, or was restored from its directory and waits for approval.
+- The PersistentVolume was created by an old version of the driver, the one that had a pod
+  webhook. Such a PersistentVolume does not require the node label of the volume. Convert it
+  with [`hack/convert-pv.sh`](../hack/README.md).
+- The agent on the target node or on the old node does not report, or runs an older version.
+- The pool on the target node is not `Ready` or does not have enough space.
+- The pool on the target node has another backend. A volume of a directory pool cannot move to
+  a [thin pool of LVM](thin-lvm.md#volumes-that-move), and the reverse.
 
-## When the move is called back
+Example of a refused migration:
 
-- The pods have not stopped within `cutoverTimeout`.
-- The agent of the target stops reporting before the handover.
-- A claim or a volume of the migration is deleted before the handover.
-- You delete the `LocalVolumeMigration` before the handover.
+```yaml
+kind: LocalVolumeMigration
+status:
+  phase: Failed
+  message: pod db-0 has no controller that would start it again once it is evicted
+```
 
-The pods of the claims that went to the target are evicted. Their controller starts them again,
-and they go to the node with the data.
+## When the move is cancelled
 
-A claim that is made larger while its volume is on the way to the target grows once the volume
-is handed over or the move is called back; until then its `Resizing` condition stays.
+The controller cancels a move in these cases:
 
-Once one volume of a migration is handed over, there is no way back. If you delete the migration
-then, the controller hands over its other volumes as well: the volumes of a pod are never split
-between two nodes.
+- The pods did not stop within `cutoverTimeout`.
+- The agent on the target node stopped reporting before the hand over.
+- A claim or a volume of the migration was deleted before the hand over.
+- You deleted the `LocalVolumeMigration` before the hand over.
+
+After a cancelled move the volumes are on the old node again. If some pods were already
+scheduled to the target node, the controller evicts them. Their controller starts them again,
+and they go to the node that has the data.
+
+If a claim is resized during the move, the volume grows after the hand over or after the
+cancellation. Until then the claim keeps its `Resizing` condition.
+
+After the first volume of a migration is handed over, the move cannot be cancelled. If you
+delete the migration at this point, the controller still hands over its other volumes: the
+volumes of one pod are never left on two nodes.
 
 ## A volume of another StorageClass
 
-A migration with `targetStorageClass` makes its volumes volumes of another StorageClass of the
-driver. The volumes stay on their nodes.
+A migration with `targetStorageClass` gives its volumes another StorageClass of the driver. The
+volumes stay on their node.
 
 ```yaml
 apiVersion: local-path-csi.domik.fi/v1alpha1
@@ -137,39 +193,82 @@ spec:
   targetStorageClass: local-path-floating
 ```
 
-Where the data stays as it is - the new StorageClass names the pool of the volume and, in a
-[thin pool of LVM](thin-lvm.md), its filesystem - nothing is copied and no pod is stopped. A
-filesystem that is named and the same one taken by default, ext4, are one.
+### When the data is copied
 
-A StorageClass of another pool, or of another filesystem in a thin pool, takes a copy, made on
-the node of the volume: [A volume that changes its pool](#a-volume-that-changes-its-pool).
+The driver compares the old and the new StorageClass:
+
+| The new StorageClass has | What the driver does |
+|---|---|
+| the same pool and, in a [thin pool of LVM](thin-lvm.md), the same filesystem | Copies nothing and stops no pod. Only the settings of the volume change. |
+| another pool, or another filesystem in a thin pool | Copies the data on the node of the volume. See [A volume that changes its pool](#a-volume-that-changes-its-pool). |
+
+An `fsType` that is not set means ext4. So a StorageClass without `fsType` and a StorageClass
+with `fsType: ext4` have the same filesystem.
+
+How the data is copied:
 
 | From | To | What is copied |
 |---|---|---|
-| A pool of directories | A pool of directories | The files. |
+| A directory pool | A directory pool | The files. |
 | A thin pool | A thin pool, the same filesystem | The blocks, as in a move to another node. |
-| A thin pool | The same or another thin pool, another filesystem | The files, into a filesystem made for them. |
-| A pool of directories | A thin pool, and back | The files. |
+| A thin pool | The same or another thin pool, another filesystem | The files, into a new filesystem. |
+| A directory pool | A thin pool, or the reverse | The files. |
 
-A block volume is copied between two thin pools only.
+A block volume (`volumeMode: Block`) can only be copied from one thin pool to another.
 
-The volume becomes what a new volume of the StorageClass would be:
+### What changes in the volume
 
-| Of the StorageClass | The volume |
+After the migration the volume has the settings of the new StorageClass, as if it had been
+created with it:
+
+| Parameter of the StorageClass | Effect on the volume |
 |---|---|
-| `mobility` | follows its pods to other nodes or stays, from then on |
-| `dirMode` | has that mode on its root; files and directories below are left as they are |
-| `inodesPerGiB` | has that limit of files |
-| `deleteGracePeriod` | is kept in the trash that long when it is deleted |
-| `mountOptions`, in a thin pool | is mounted with them from the next mount on |
+| `mobility` | The volume follows its pods to other nodes (`Floating`) or stays on its node (`Pinned`). |
+| `dirMode` | The root directory of the volume gets this mode. Files and directories inside are not touched. |
+| `inodesPerGiB` | The volume gets this limit on the number of files. |
+| `deleteGracePeriod` | A deleted volume is kept in the trash for this time. |
+| `mountOptions`, in a thin pool | Used from the next mount of the volume. |
 
-The size, the access mode and the claim of the volume stay. `reclaimPolicy` and
-`allowVolumeExpansion` do not change: Kubernetes reads them of the PersistentVolume and of the
-StorageClass the claim names.
+These things do not change: the size, the access mode and the claim of the volume.
+`reclaimPolicy` and `allowVolumeExpansion` do not change either, because Kubernetes reads them
+from the PersistentVolume and from the StorageClass that the claim names.
 
-The PersistentVolumeClaim and the PersistentVolume cannot be changed and still name the
-StorageClass the volume was made with. The controller says what the volume is of in two labels
-on both:
+The result is in the `LocalPathVolume`:
+
+```yaml
+kind: LocalPathVolume
+metadata:
+  name: pvc-0a1b...
+spec:
+  storageClass: local-path-floating     # the new StorageClass
+  pool: default
+  mobility: Floating
+  dirMode: "0770"
+```
+
+The migration is `Succeeded` when the agent on the node reports the volume as `Ready` with the
+new settings. If the volume already has the target StorageClass, the migration succeeds without
+doing anything. To undo a change, create a migration back to the old StorageClass.
+
+Volumes of one pod do not have to change together here, because the pods stay on their node.
+A pod can have one volume changed and another not.
+
+### Labels on the claim and the PersistentVolume
+
+Kubernetes does not allow changing the StorageClass of a PersistentVolumeClaim or a
+PersistentVolume. After the migration both objects still name the old StorageClass. The
+controller puts two labels on both objects that show the real StorageClass and pool:
+
+```yaml
+kind: PersistentVolumeClaim
+metadata:
+  name: data-db-0
+  labels:
+    local-path-csi.domik.fi/storage-class: local-path-floating   # the real StorageClass
+    local-path-csi.domik.fi/pool: default                         # the real pool
+spec:
+  storageClassName: local-path           # the old StorageClass, cannot be changed
+```
 
 ```
 $ kubectl get pvc -n prod -L local-path-csi.domik.fi/storage-class,local-path-csi.domik.fi/pool
@@ -177,160 +276,219 @@ NAME        STATUS   CAPACITY   STORAGECLASS   STORAGE-CLASS         POOL
 data-db-0   Bound    100Gi      local-path     local-path-floating   default
 ```
 
-- The labels are there while the claim, or the PersistentVolume, names another StorageClass than
-  the volume is of. Objects that name it have none.
-- The controller watches the volumes, the PersistentVolumes and the labelled claims, and acts on
-  a change within seconds: a label that was removed is put back, and one put by hand on an
-  object that names the StorageClass of its volume is removed.
-- While a volume is on its way to another node its labels are left as they are.
-- The group in the keys is `apiGroup` of the chart.
-- An event `StorageClassLabelled` on the claim says what the labels are for.
+Rules for the labels:
 
-The driver decides nothing by the labels. What a volume is of is `spec.storageClass` of its
+- The labels exist only while the object names a StorageClass that differs from the real one.
+  If they are the same, the object has no labels.
+- The controller watches the volumes, the PersistentVolumes and the labelled claims. It fixes
+  the labels within seconds: it restores a removed label, and it removes a label that somebody
+  put by hand on an object that does not need it.
+- While a volume is being moved to another node, the controller does not touch its labels.
+- The prefix of the label keys is `apiGroup` of the chart.
+- The controller writes an event `StorageClassLabelled` on the claim that explains the labels.
+
+The labels are only information for people. The driver itself reads the StorageClass from the
 `LocalPathVolume`:
 
 ```sh
 kubectl get localpathvolume <pv> -o jsonpath='{.spec.storageClass}'
 ```
 
-The data says it too: the passport next to it is rewritten with the change. A volume that is
-[brought back from its data](volume-lifecycle.md#volumes-that-come-back) is a volume of the
-StorageClass it had become.
+The same information is stored on the disk next to the data (the "passport" of the volume), and
+the migration updates it. So a volume that is
+[restored from its data](volume-lifecycle.md#volumes-that-come-back) gets the StorageClass it
+had after the migration, not the one it was created with.
 
-The migration is `Succeeded` when the agent of the node keeps the volume by its new description.
-A volume that is of the StorageClass already has nothing to do. A migration back to the
-StorageClass the volume was made with undoes the change.
+### What is refused for a change of StorageClass
 
-The rule that the volumes of a pod move together does not hold here: the pods stay on their
-node, and a pod may have one volume changed and another not.
+A migration with `targetStorageClass` fails immediately in these cases:
 
-Such a migration fails at once when:
+- `targetNode` is set too.
+- The StorageClass does not exist or belongs to another provisioner.
+- A new volume with these properties could not be created with this StorageClass. Examples: a
+  block volume in a directory pool; `inodesPerGiB` or an unknown filesystem in a thin pool; an
+  unknown parameter.
+- The pool of the StorageClass is not `Ready` on the node of the volume.
+- The volume has more files than `inodesPerGiB` of the StorageClass allows for its size.
+- The name of the StorageClass or of its pool cannot be a label value. A label value has at
+  most 63 characters: letters, digits, `-`, `_` and `.`, and it starts and ends with a letter
+  or a digit.
+- A volume is not `Ready`, is being deleted, is being moved to another node, belongs to another
+  migration, or was restored from its directory and waits for approval.
+- The agent on the node of a volume does not report, or runs an older version.
 
-- it names `targetNode` as well;
-- the StorageClass does not exist or is of another provisioner;
-- a volume like this one could not be created with the StorageClass: a block volume in a pool of
-  directories, `inodesPerGiB` or an unknown filesystem in a thin pool, an unknown parameter;
-- the pool of the StorageClass is not `Ready` on the node of the volume;
-- the volume has more files than `inodesPerGiB` of the StorageClass lets a volume of its size
-  have;
-- the name of the StorageClass or of its pool is not a value a label can have: at most 63
-  letters, digits, `-`, `_` and `.`, with a letter or a digit first and last;
-- a volume is not ready, is being deleted, is on its way to another node, is migrated by another
-  migration, or was brought back from its directory and waits for approval;
-- the agent of the node of a volume does not report, or runs an older version;
-- the data would have to be copied and the two pools are one directory or one thin pool of the
-  node under two names;
-- the data would have to be copied as files and more is written in the volume than its size,
-  which a pool of directories without quotas allows;
-- the data would have to be copied and its pool has no room for it next to the volume, or a pod
-  of the volume has no controller that would start it again.
+And in these cases, which only apply when the data has to be copied:
+
+- The old and the new pool are the same directory or the same thin pool of the node under two
+  names.
+- The data is copied as files, and the volume holds more data than its size. This is possible
+  in a directory pool without quotas.
+- The new pool does not have enough space for the copy.
+- A pod of the volume has no controller that would start it again.
 
 ### A volume that changes its pool
 
-The data is copied into the pool of the new StorageClass on the same node. The pods of the
-volume are stopped for the last pass, as in a move to another node:
+The driver copies the data to the pool of the new StorageClass on the same node. The pods are
+stopped for the last pass of the copy, as in a move to another node.
 
 | Phase | What happens |
 |---|---|
-| `Precopying` | The agent of the node copies the volume into the new pool while the pods run. The room for the copy is taken there from now on. When the copy is done, the controller checks that the pods may be evicted now. |
-| `CuttingOver` | The record describes the volume as one of the new StorageClass; what it was is kept in `status.from`, and the node does not mount it from now on. The pods are evicted. When they have stopped, the last pass copies what changed, comparing the contents of every file. Then the copy becomes the volume. |
-| `Finishing` | The agent keeps the copy as the volume. Volumes of the migration whose data stays as it is are changed now. |
-| `Succeeded` | `downtimeSeconds` is the time from the cutover to the handover. |
-| `RollingBack`, `Failed` | The change is called back: the copy is removed, and the record describes the volume as its data is. |
+| `Precopying` | The agent copies the volume to the new pool while the pods are running. The space for the copy is reserved from this moment. After the copy the controller checks that the pods can be evicted now. |
+| `CuttingOver` | The controller writes the new StorageClass and pool to `spec` of the `LocalPathVolume` and saves the old values in `status.from`. The node stops mounting the volume. The controller evicts the pods. When they have stopped, the agent copies what has changed and compares the contents of every file. Then the copy becomes the volume. |
+| `Finishing` | The agent reports the volume in its new pool. If the migration also has volumes that need no copy, they are changed now. |
+| `Succeeded` | Done. `status.downtimeSeconds` is the time between the start of `CuttingOver` and the hand over. |
+| `RollingBack`, `Failed` | The change is cancelled. The copy is removed, and `spec` of the `LocalPathVolume` gets the old values back. |
 
-- The pods come back on the same node: the volume has not left it.
-- The files of a thin volume in use are read from a snapshot of it, a new one for every pass
-  while the pods run, and from the volume itself once they have stopped. The snapshots are
-  subject to [a pool that fills](thin-lvm.md#a-pool-that-fills).
-- A volume that gets another filesystem inside its thin pool has its copy next to it there, and
-  needs the room for both until the trash is emptied.
-- `lost+found` in the root of an ext4 is of the filesystem: it is not copied out of a thin
-  volume.
-- The size of a volume in a pool of directories limits what is written; in a thin pool it is
-  the size of the device, and the filesystem takes its share of it. A volume that is nearly
-  full may not fit into a thin volume of its size. Nobody guesses: the copy made while the pods
-  run tells. When it runs out of room the migration fails in `Precopying`, the message says
-  how much is written and how large the copy is, and no pod was stopped. Make the volume larger
-  first, or free some of it. A last pass that runs out of room, of what was written since,
-  calls the change back at once.
-- An ext4 holds a number of files that is set when it is made: 65,536 per GiB for a volume of
-  512 MiB to 4 TiB, and four times that per GiB for a smaller one. A volume of more files does
-  not fit into a thin volume with ext4, whatever its bytes: the migration fails the same way,
-  and the message says that the copy takes no more files. A StorageClass with `fsType: xfs`,
-  for a volume of 300 MiB or more, has no such number: an XFS makes files while it has room.
-- The data of before is kept in the trash of its pool for `transfer.keepSource`, as the copy a
-  move leaves on the old node is.
-- `cutoverTimeout` and what calls a move back hold for the change as well. A migration deleted
-  before the copy is the volume is called back; one deleted after it stays done.
-- While the change is under way the volume is neither grown nor deleted. From the cutover on it
-  does not follow a pod to another node; a `Floating` volume that follows one while the copy is
-  warm calls the change back.
-- `parallelism` does not apply: a copy inside a node is made in one part, with no limit of
-  bandwidth.
-- A volume of a thin pool is copied as [blocks](thin-lvm.md#volumes-that-move): every pass is
-  made of a snapshot, the warm copy is compared with its snapshot and mounted once for a trial.
-  A block volume is copied the same way.
-- A volume that goes from a pool without a quota to one with it gets the limit of its size
-  there: the copy fails, and the migration waits in `Precopying`, when the data is larger.
+During `CuttingOver` the `LocalPathVolume` looks like this:
+
+```yaml
+kind: LocalPathVolume
+spec:
+  storageClass: local-thin          # what the volume will be
+  pool: thin
+status:
+  from:                             # what the data on the disk still is
+    storageClass: local-path
+    pool: default
+```
+
+Things to know:
+
+- **The pods return to the same node.** The volume does not leave it.
+- **The old data is kept.** After the migration the old data stays in the trash of its pool for
+  `transfer.keepSource`, the same as after a move to another node.
+- **Cancelling works as for a move.** `cutoverTimeout` and the cases in
+  [When the move is cancelled](#when-the-move-is-cancelled) apply here too. If you delete the
+  migration before the copy has become the volume, the change is cancelled. If you delete it
+  later, the change stays.
+- **The volume cannot be resized or deleted during the change.**
+- **A `Floating` volume does not follow its pod during `CuttingOver`.** If a `Floating` volume
+  follows a pod to another node during `Precopying`, the change is cancelled.
+- **`parallelism` is not used.** A copy inside a node is made in one part, and its bandwidth is
+  not limited.
+
+How a thin pool is read and written:
+
+- A thin volume that is in use is not read directly. For every pass the agent takes a new
+  snapshot of the volume and reads it. After the pods have stopped, the agent reads the volume
+  itself. Snapshots take space in the thin pool: see
+  [A pool that fills](thin-lvm.md#a-pool-that-fills).
+- When a thin volume is copied as [blocks](thin-lvm.md#volumes-that-move), the agent compares
+  the copy made during `Precopying` with its snapshot and mounts it once to check that it can
+  be mounted. A block volume is copied the same way.
+- When a volume gets another filesystem inside the same thin pool, the copy is created next to
+  it in that pool. The pool needs space for both until the trash is emptied.
+- The directory `lost+found` in the root of an ext4 filesystem belongs to the filesystem. It is
+  not copied out of a thin volume.
+
+### A copy that does not fit
+
+A volume can be too large for its copy even when both have the same size:
+
+- **Bytes.** In a directory pool the size of a volume limits the data. In a thin pool the size
+  is the size of the block device, and the filesystem uses a part of it for itself. A directory
+  volume that is almost full may not fit into a thin volume of the same size.
+- **Number of files.** An ext4 filesystem has a fixed number of files, set when it is created:
+  65,536 per GiB for a volume from 512 MiB to 4 TiB, and four times more per GiB for a smaller
+  volume. A volume with more files does not fit, even if it has few bytes. XFS on a volume of
+  300 MiB or more has no such limit: it creates files while it has space.
+- **Quota.** A volume that goes from a pool without quotas to a pool with quotas gets a limit
+  equal to its size there. If it holds more data than its size, the copy fails and the
+  migration waits in `Precopying`.
+
+The driver does not try to predict the first two cases. It finds out during the copy in
+`Precopying`, while the pods are still running. The migration then fails, and no pod is
+stopped:
+
+```yaml
+kind: LocalVolumeMigration
+status:
+  phase: Failed
+  message: >-
+    the volume of claim data-db-0 does not fit into its copy in pool thin of StorageClass
+    local-thin: 1250000 files are in it, and the copy of 10737418240 bytes takes no more files
+```
+
+The copy operation has `status.reason: NoRoom` (out of bytes) or `NoFiles` (out of files).
+
+What to do: make the volume larger, or delete some data, or (for the number of files) use a
+StorageClass with `fsType: xfs`. Then create the migration again.
+
+If the copy runs out of space only in the last pass, because of data written after
+`Precopying`, the change is cancelled immediately and the pods return to the old volume.
 
 ### Make the claim and the PersistentVolume again
 
-Do this when the objects of the cluster have to name the StorageClass the volume is of. The
-claim and the PersistentVolume are removed and made again around the data. Nothing is copied;
-the pods are stopped from the deletion of their workload to its return.
+Use this procedure when the claim and the PersistentVolume must name the real StorageClass
+(see [the labels](#labels-on-the-claim-and-the-persistentvolume) for why they do not). You
+delete both objects and create them again around the same data. No data is copied. The pods are
+down from the moment you delete their workload until you create it again.
 
 ```sh
-# The template of the StatefulSet names the new StorageClass from now on.
+# First change the StatefulSet manifest: its volumeClaimTemplates must name the new StorageClass.
 
-# Keep the data when the claim goes.
+# 1. Keep the data when the claim is deleted.
 kubectl patch pv <pv> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
 
-# Stop the workload, remove the objects. The data and the LocalPathVolume stay.
+# 2. Stop the workload and delete the objects. The data and the LocalPathVolume stay.
 kubectl -n prod delete statefulset db
 kubectl -n prod delete pvc data-db-0
 kubectl delete pv <pv>
 
-# Ask for the PersistentVolume again, and wait until it is there: a claim made before it
-# would get a new, empty volume.
+# 3. Ask the driver to create the PersistentVolume again, and wait for it.
 kubectl annotate localpathvolume <pv> local-path-csi.domik.fi/recreate-pv=true
 kubectl wait --for=create pv/<pv> --timeout=120s
 
-# The StatefulSet makes the claim of the new StorageClass; it binds to the old data.
+# 4. Create the StatefulSet. Its new claim binds to the old data.
 kubectl apply -f db-statefulset.yaml
 
-# Back to the policy of the StorageClass, if wanted.
+# 5. Optional: return to the reclaim policy of the StorageClass.
 kubectl patch pv <pv> -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
 ```
 
-On the annotation the controller makes the PersistentVolume of the volume: with the name of the
-volume, the StorageClass the volume is of, `reclaimPolicy: Retain`, reserved for a claim of the
-namespace and name the volume was created for. It then removes the annotation.
+**Do not skip the wait in step 3.** The controller reacts within seconds, not instantly. If the
+claim is created before the PersistentVolume exists, the provisioner creates a new, empty
+volume for it, and the PersistentVolume that the controller creates later stays `Available`.
 
-The controller acts within seconds, not at once. Make the claim only when the PersistentVolume
-is there: a claim that finds none gets a new, empty volume from the provisioner, and the
-PersistentVolume made afterwards stays `Available`. While the annotation stays and no
-PersistentVolume comes, the event `PersistentVolumeNotRecreated` of the `LocalPathVolume` says
-what the controller waits for.
+When the controller sees the annotation `recreate-pv`, it creates a PersistentVolume and then
+removes the annotation. The PersistentVolume looks like this:
 
-| The volume | What the controller does |
-|---|---|
-| is `Ready`, has a claim on record, has no PersistentVolume and is not being migrated | makes the PersistentVolume; event `PersistentVolumeRecreated` |
-| has a PersistentVolume, one that is being deleted too | removes the annotation; event `PersistentVolumeExists` |
-| is not `Ready`, is being deleted or migrated, or was brought back and waits for approval | leaves the annotation and makes the PersistentVolume when that is over; event `PersistentVolumeNotRecreated` says why |
-| has no claim on record | leaves the annotation; the event says why. Make its PersistentVolume by hand |
+```yaml
+kind: PersistentVolume
+metadata:
+  name: pvc-0a1b...                     # the name of the LocalPathVolume
+spec:
+  storageClassName: local-path-floating # the real StorageClass of the volume
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:                             # reserved for the claim the volume was created for
+    namespace: prod
+    name: data-db-0
+```
 
-The PersistentVolume is reserved for the claim name the volume was created for. For a workload
-that is to use another name, make the PersistentVolume by hand.
+The controller reports the result in events of the `LocalPathVolume`:
 
-Who may annotate a `LocalPathVolume` gives its data to a claim of the recorded name. That is
-what [approving a restored volume](volume-lifecycle.md#approve-a-restored-volume) gives; an agent
-can write neither annotation.
+| State of the volume | What the controller does | Event |
+|---|---|---|
+| `Ready`, has a claim on record, has no PersistentVolume, is not being migrated | Creates the PersistentVolume. | `PersistentVolumeRecreated` |
+| Has a PersistentVolume (also one that is being deleted) | Removes the annotation. | `PersistentVolumeExists` |
+| Not `Ready`, being deleted, being migrated, or restored and waiting for approval | Keeps the annotation and creates the PersistentVolume when this state ends. | `PersistentVolumeNotRecreated`, with the reason |
+| Has no claim on record | Keeps the annotation. Create the PersistentVolume by hand. | `PersistentVolumeNotRecreated`, with the reason |
+
+The PersistentVolume is reserved for the claim name that the volume was created for. If the
+workload will use another claim name, create the PersistentVolume by hand.
+
+Security: a user who can annotate a `LocalPathVolume` can give its data to a claim with the
+recorded name. This is the same right that is needed to
+[approve a restored volume](volume-lifecycle.md#approve-a-restored-volume). An agent cannot
+write either annotation.
 
 ## Permissions
 
-The chart adds the right to create and delete `LocalVolumeMigration` objects to the roles `admin`
-and `edit` of the cluster, and the right to read them to `view`.
+The chart adds these rights to the built-in cluster roles:
 
-Who may create a migration may make a volume of the namespace a volume of any StorageClass of the
-driver. A ResourceQuota that counts claims by StorageClass counts them by the StorageClass they
-name, which a migration does not change.
+- `admin` and `edit`: create and delete `LocalVolumeMigration` objects.
+- `view`: read them.
+
+A user who can create a migration can give a volume of the namespace any StorageClass of the
+driver. A ResourceQuota that counts claims per StorageClass still counts by the StorageClass
+that the claim names, and a migration does not change that name.

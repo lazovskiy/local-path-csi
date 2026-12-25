@@ -4,72 +4,154 @@
 
 | Command | What it checks |
 |---|---|
-| `cargo test` | Unit tests: the controller against an in-memory store, the labels of the nodes, the decisions of the agent, parsing. Integration tests in `tests/`: leader election and the store of the controller against a mock API server; custom names reaching everything built from them; a volume copied between two agents with a real rsync (needs `rsync` in `PATH`, or its path in `LOCAL_PATH_CSI_RSYNC`); the blocks of a volume sent between two agents, with files for devices; the process the agent runs under, which cleans up after an abandoned copy. |
-| `e2e/xfs-quota.sh` | Quota and volume directories on a real XFS filesystem, on a loop device in a privileged container. |
-| `e2e/thin-lvm.sh` | Volumes of a thin pool of LVM (`tests/thin_lvm.rs`) on a real volume group, on a loop device in a privileged container. It loads the kernel modules `dm_thin_pool` and `dm_snapshot` with `sudo` when they are missing. |
+| `cargo test` | The unit tests and the integration tests in `tests/`. See [What `cargo test` runs](#what-cargo-test-runs). |
+| `e2e/xfs-quota.sh` | Quota and volume directories on a real XFS filesystem. The filesystem is on a loop device in a privileged container. |
+| `e2e/thin-lvm.sh` | Volumes of a thin pool of LVM (`tests/thin_lvm.rs`) on a real volume group. The volume group is on a loop device in a privileged container. If the kernel modules `dm_thin_pool` and `dm_snapshot` are not loaded, the script loads them with `sudo`. |
 | `e2e/kind.sh` | The chart on a kind cluster with two storage nodes. See [End-to-end tests](#end-to-end-tests). |
-| `API_GROUP=example.com DRIVER_NAME=path.csi.example.com e2e/kind.sh` | The same, with the chart installed under names other than the defaults. |
+| `API_GROUP=example.com DRIVER_NAME=path.csi.example.com e2e/kind.sh` | The same test, but the chart is installed with an API group and a driver name that differ from the defaults. |
 | `e2e/kind-thin-lvm.sh` | The chart on a kind cluster with two storage nodes whose pools are thin pools of LVM. See [End-to-end tests](#end-to-end-tests). |
 | `e2e/alerts.sh` | The alerts, with promtool: the rule file is valid, and the alerts fire when they should. |
 
+### What `cargo test` runs
+
+Unit tests:
+
+- the controller, with an in-memory store instead of the API server;
+- the labels that the controller puts on the nodes;
+- the decisions of the agent;
+- parsing.
+
+Integration tests in `tests/`:
+
+- Leader election and the store of the controller, with a mock API server.
+- A custom API group and driver name: every name that is built from them uses the custom
+  values.
+- A volume is copied between two agents with a real rsync. This test needs `rsync` in `PATH`,
+  or the path of the binary in the variable `LOCAL_PATH_CSI_RSYNC`:
+
+  ```sh
+  LOCAL_PATH_CSI_RSYNC=/usr/local/bin/rsync cargo test
+  ```
+
+- The blocks of a volume are sent between two agents. Plain files are used instead of block
+  devices.
+- The init process that the agent runs under. It cleans up after a copy that was abandoned.
+
 ### End-to-end tests
 
-`e2e/kind.sh` covers:
+Both scripts build the image, create the cluster, run the tests and delete the cluster:
+
+```sh
+e2e/kind.sh             # the whole test
+KEEP=1 e2e/kind.sh      # keep the cluster after the test; the script prints the kubeconfig path
+DEBUG=1 e2e/kind.sh     # print objects, logs and events when a check fails
+```
+
+#### `e2e/kind.sh`
+
+Basic operations:
 
 - provisioning, quota, fsGroup, kubelet volume stats, expansion and capacity;
-- deletion, the trash, and a volume put back from the trash;
-- a node that lost its agent;
-- a `LocalPathVolume` lost while its PersistentVolume stays;
+- deletion, the trash, and a volume that is recovered from the trash;
+- metrics and events, checked at every step of the test.
+
+Failures and recovery:
+
+- a node whose agent is not running;
+- a `LocalPathVolume` object that is deleted while its PersistentVolume still exists;
 - a restored `Floating` volume that follows its pod to another node;
-- a node that leaves the cluster and returns;
-- metrics and events along the way;
-- `Floating` volumes: a move after `cordon`, the way back, a pod that cannot be scheduled, a node
-  without room, a cancelled move, an agent restarted and a node gone dark in the middle of a
-  copy, the queue, and a controller replica replaced;
-- the labels of the volumes on the nodes, and what the admission policies refuse to an agent and
-  to the controller;
-- migrations of `Pinned` and `Floating` volumes, and one that is called back;
-- a volume that becomes a volume of another StorageClass with its data where it is, and what
-  such a migration refuses;
-- the labels of the claim and the PersistentVolume of such a volume, and the two made again
-  around its data;
-- a volume that becomes a volume of a StorageClass of another pool of its node under a writing
-  pod, the way back, and a change that is called back.
+- a node that leaves the cluster and returns.
 
-`e2e/kind-thin-lvm.sh` covers a pool that is a thin pool of LVM:
+`Floating` volumes:
 
-- the state of the pool, and of one whose thin pool is not there;
-- volumes on ext4 and on XFS with mount options, fsGroup and kubelet volume stats;
+- a volume moves to another node after `kubectl cordon`;
+- the volume moves back;
+- a pod cannot be scheduled;
+- the target node does not have enough space;
+- a move is cancelled;
+- the agent is restarted in the middle of a copy;
+- the node with the data becomes unreachable in the middle of a copy;
+- several volumes wait in the queue of one node;
+- a controller replica is replaced.
+
+Node labels and admission policies:
+
+- the labels of the volumes on the nodes;
+- the requests of an agent and of the controller that the admission policies refuse.
+
+Migrations to another node:
+
+- a migration of a `Pinned` volume;
+- a migration of a `Floating` volume;
+- a migration that is cancelled.
+
+Migrations to another StorageClass:
+
+- a volume gets another StorageClass, and its data is not copied;
+- the requests that such a migration refuses;
+- the labels on the claim and on the PersistentVolume of such a volume;
+- the claim and the PersistentVolume are deleted and created again around the same data;
+- a volume gets a StorageClass of another pool of its node while a pod writes to it;
+- the same volume is changed back to the old StorageClass;
+- such a change is cancelled.
+
+#### `e2e/kind-thin-lvm.sh`
+
+This script tests a pool that is a thin pool of LVM.
+
+Basic operations:
+
+- the state of the pool, and the state of a pool whose thin pool does not exist;
+- volumes on ext4 and on XFS, with mount options, fsGroup and kubelet volume stats;
 - a second pod that gets a volume read-only;
-- expansion under pods and without a pod;
-- a restart of the agent under a pod;
-- what such a pool refuses: the mount option `nodiscard` and a volume too small for XFS;
-- deletion, the trash, and a volume put back from the trash;
-- a `Floating` volume that follows its pod to the thin pool of a second node, and back;
-- a migration under a pod that writes, and one that is called back;
-- a small thin pool that fills: a migration whose snapshot is removed for room, and a pool that
-  takes no more volumes until it has room again;
-- block volumes: a device given to two pods, one of them read-only, expansion under them, a
-  `Floating` one that follows its pod, and a migration under a pod that writes;
-- a volume that becomes a volume of a StorageClass of another thin pool of its node as blocks,
-  under a writing pod, the way back, and a change that is called back;
-- a volume of a pool of directories that becomes a volume of a thin pool under a writing pod,
-  gets another filesystem inside that thin pool, a change of filesystem that is called back,
-  and the volume becoming a directory again;
-- a volume that does not fit into the filesystem of its new StorageClass, by its bytes and by
-  the number of its files: the migration fails while its pod runs on;
-- the claim and the PersistentVolume of a StatefulSet made again around a volume that has
-  changed its pool, after which the claim names the new StorageClass and has no labels;
-- a volume whose `LocalPathVolume` is lost after such a change: it is brought back from its
-  data as a volume of the new StorageClass.
+- expansion while pods use the volume, and expansion without a pod;
+- a restart of the agent while a pod uses a volume;
+- the requests that such a pool refuses: the mount option `nodiscard`, and a volume that is too
+  small for XFS;
+- deletion, the trash, and a volume that is recovered from the trash.
 
-The nodes of kind share the kernel of the host, so the volume groups and their loop devices are
-those of the host. The script removes them at the end; with `KEEP=1` it prints what to remove.
+Moves and migrations to another node:
+
+- a `Floating` volume follows its pod to the thin pool of a second node, and back;
+- a migration while a pod writes to the volume;
+- a migration that is cancelled.
+
+A small thin pool that becomes full:
+
+- a migration whose snapshot the agent removes to free space;
+- a pool that accepts no more volumes until it has space again.
+
+Block volumes:
+
+- one device is given to two pods, one of them read-only;
+- the volume is expanded while both pods use it;
+- a `Floating` block volume follows its pod;
+- a migration while a pod writes to the volume.
+
+Migrations to another StorageClass:
+
+- A volume gets a StorageClass of another thin pool of its node while a pod writes to it. The
+  data is copied as blocks. Then the volume is changed back. Then such a change is cancelled.
+- A volume of a directory pool gets a StorageClass of a thin pool while a pod writes to it.
+  Then it gets another filesystem inside that thin pool. Then a change of the filesystem is
+  cancelled. Then the volume is changed back to the directory pool.
+- A volume does not fit into the filesystem of its new StorageClass: once because of its bytes,
+  and once because of the number of its files. The migration fails, and the pod keeps running.
+- A volume of a StatefulSet has changed its pool. Its claim and its PersistentVolume are
+  deleted and created again around the same data. After that the claim names the new
+  StorageClass and has no labels.
+- The `LocalPathVolume` object of a volume is deleted after such a change. The driver restores
+  the volume from its data, and the volume has the new StorageClass.
+
+The nodes of kind share the kernel of the host. So the volume groups and their loop devices
+are created on the host. The script removes them at the end. With `KEEP=1` it keeps them and
+prints what to remove by hand.
 
 ## Design
 
-Designs of larger changes are in [`docs/design`](design/): what is decided, who writes what, and
-what was tried on a cluster before the code that relies on it.
+The designs of larger changes are in [`docs/design`](design/). A design says what is decided,
+which component writes what, and what was tried on a cluster before the code that
+relies on it was written.
 
 - [Volume migration and agent operations](design/migration.md)
 - [The thin-LVM backend](design/thin-lvm.md)
@@ -84,22 +166,25 @@ what was tried on a cluster before the code that relies on it.
   cargo run -- crds --out chart/files/crds
   ```
 
-  `cargo test` fails while the chart has stale CRDs.
+  `cargo test` fails while the CRDs in the chart are out of date.
 
 - The CSI bindings are generated at build time from `proto/csi.proto` (CSI spec v1.12.0).
 
 ## Heap profile
 
-The binary allocates with jemalloc. The default allocator of musl, mallocng, kept the memory it
-had taken: an idle agent grew from 4 MiB to 19 MiB overnight while the program held 0.5 MiB.
+The binary uses jemalloc as its allocator. The default allocator of musl, mallocng, did not
+return the memory that it had taken: an idle agent grew from 4 MiB to 19 MiB overnight, while
+the program itself held 0.5 MiB.
 
-A build with the feature `heap-profiling` adds:
+A build with the feature `heap-profiling` adds two things:
 
-- the figures of jemalloc on `/metrics`: `jemalloc_allocated_bytes` is what the program holds,
-  `jemalloc_resident_bytes` what the allocator keeps in memory;
-- the heap profile at `/debug/pprof/heap`, in the pprof format and symbolized.
+- The jemalloc statistics on `/metrics`. `jemalloc_allocated_bytes` is the memory that the
+  program holds. `jemalloc_resident_bytes` is the memory that the allocator keeps.
+- The heap profile at `/debug/pprof/heap`, in the pprof format, with function names.
 
-Releases are built without the feature. To build an image with it:
+Releases are built without this feature.
+
+### 1. Build an image with the feature
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
@@ -107,12 +192,18 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   -t <registry>/local-path-csi:heap --push .
 ```
 
-`DEBUG_SYMBOLS=1` keeps the symbols and the frame pointers: without them the profile names no
-functions.
+`DEBUG_SYMBOLS=1` keeps the symbols and the frame pointers. Without them the profile does not
+name functions.
 
-The profile is collected only when the process starts with `MALLOC_CONF`, and it is written to a
-file before it is sent. The root filesystem of the containers is read-only, so the file needs a
-writable `/tmp`. Put the image into the agents, and the same way into the controller:
+### 2. Run the image
+
+Two conditions:
+
+- The process collects the profile only when it starts with the variable `MALLOC_CONF`.
+- The process writes the profile to a file before it sends it. The root filesystem of the
+  containers is read-only, so the container needs a writable `/tmp`.
+
+Patch the agents like this. Patch the controller in the same way.
 
 ```sh
 kubectl -n local-path-csi patch ds local-path-csi-agent --type strategic -p '{"spec":{"template":{"spec":{
@@ -123,10 +214,12 @@ kubectl -n local-path-csi patch ds local-path-csi-agent --type strategic -p '{"s
     "volumeMounts":[{"name":"heap-tmp","mountPath":"/tmp"}]}]}}}}'
 ```
 
-`lg_prof_sample:16` samples one allocation per 64 KiB allocated on average. The next upgrade of
-the release puts its own image back.
+`lg_prof_sample:16` means: on average, jemalloc samples one allocation per 64 KiB of allocated
+memory. The next upgrade of the Helm release restores the image of the release.
 
-Take two profiles some hours apart and compare them:
+### 3. Take two profiles and compare them
+
+Take the two profiles some hours apart:
 
 ```sh
 kubectl -n local-path-csi port-forward pod/<agent> 9753 &
@@ -136,31 +229,58 @@ curl -so after.pb.gz localhost:9753/debug/pprof/heap
 go tool pprof -top -inuse_space -diff_base before.pb.gz after.pb.gz
 ```
 
-The first profile costs the process about 20 MiB once: the symbol tables of the binary are loaded
-into memory to name the functions, and they stay there.
+The first profile costs the process about 20 MiB, once. To name the functions, the process
+loads the symbol tables of the binary into memory, and they stay there.
 
 ## CI
 
-CI runs on GitHub Actions; the workflows are in `.github/workflows/`.
+CI runs on GitHub Actions. The workflows are in `.github/workflows/`.
 
-- **Every push to `main` and every pull request** runs `cargo fmt`, `clippy -D warnings` (with the
-  feature `heap-profiling` and without it), `cargo test`, `e2e/xfs-quota.sh`, `e2e/thin-lvm.sh`, `e2e/alerts.sh`, `helm lint` and `shellcheck`. A pull request
-  can be merged only when `checks / lint` and `checks / unit` pass.
-- **A pull request from this repository** also publishes:
-  - the image `ghcr.io/lazovskiy/local-path-csi:prN`;
-  - the chart `oci://ghcr.io/lazovskiy/charts/local-path-csi` of version `X.Y.Z-prN`, which uses
-    that image.
+### Every push to `main` and every pull request
 
-  A comment in the pull request shows the install command. Every push moves the tag `prN`, so
-  install with `image.pullPolicy: Always`. Closing the pull request deletes the image and the
-  chart.
-- **The label `run-e2e`** on a pull request runs `e2e/kind.sh` on its image, with the default
-  names and with other ones, and `e2e/kind-thin-lvm.sh`. They run on every push while the label
-  is on.
-- **The layer cache** of image builds is `ghcr.io/lazovskiy/local-path-csi:buildcache`. Pull
-  requests and releases share it. Only the files that `.dockerignore` lets in reach the build. A
-  change anywhere else reuses the image as it is, and a change of the code rebuilds the crate but
-  not its dependencies.
+These checks run:
+
+- `cargo fmt`;
+- `clippy -D warnings`, with the feature `heap-profiling` and without it;
+- `cargo test`;
+- `e2e/xfs-quota.sh`, `e2e/thin-lvm.sh` and `e2e/alerts.sh`;
+- `helm lint`;
+- `shellcheck`.
+
+A pull request can be merged only when `checks / lint` and `checks / unit` pass.
+
+### A pull request from this repository
+
+CI also publishes:
+
+- the image `ghcr.io/lazovskiy/local-path-csi:prN`;
+- the chart `oci://ghcr.io/lazovskiy/charts/local-path-csi` of version `X.Y.Z-prN`, which uses
+  that image.
+
+A comment in the pull request shows the install command. Every push moves the tag `prN` to the
+new image, so install with `image.pullPolicy: Always`. When the pull request is closed, CI
+deletes the image and the chart.
+
+### The label `run-e2e`
+
+When a pull request has the label `run-e2e`, CI runs these tests on the image of the pull
+request:
+
+- `e2e/kind.sh` with the default names;
+- `e2e/kind.sh` with other names;
+- `e2e/kind-thin-lvm.sh`.
+
+They run on every push while the pull request has the label.
+
+### The layer cache
+
+The layer cache of image builds is `ghcr.io/lazovskiy/local-path-csi:buildcache`. Pull
+requests and releases share it.
+
+Only the files that `.dockerignore` lets through reach the build. So:
+
+- a change in any other file reuses the image as it is;
+- a change in the code rebuilds the crate, but not its dependencies.
 
 ## Release
 
@@ -170,10 +290,11 @@ CI runs on GitHub Actions; the workflows are in `.github/workflows/`.
 2. Merge the change.
 3. Push a tag `vX.Y.Z` on a commit of `main` or of a `release-*` branch.
 
-The release workflow then:
+The release workflow then does this:
 
-1. refuses a tag that does not match the versions in those files;
-2. runs the checks;
-3. pushes the image by its digest and runs the e2e tests on it;
-4. tags the image `X.Y.Z`, and `latest` unless a higher version is already out;
-5. publishes the chart and the GitHub release.
+1. It refuses a tag that does not match the versions in those files.
+2. It runs the checks.
+3. It pushes the image by its digest and runs the e2e tests on that image.
+4. It tags the image `X.Y.Z`. It also tags it `latest`, unless a higher version is already
+   released.
+5. It publishes the chart and the GitHub release.
