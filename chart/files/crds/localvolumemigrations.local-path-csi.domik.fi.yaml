@@ -64,7 +64,7 @@
                     "type": "array"
                   },
                   "cutoverTimeout": {
-                    "description": "How long the pods may take to release the volumes after they are evicted, for example\n`30s`, `30m`, `1h`. If the pods do not release the volumes in time, the migration is\ncancelled. Default: `30m`.",
+                    "description": "How long the pods may take to stop using the volumes after they are evicted, for example\n`30s`, `30m`, `1h`. If the pods still use the volumes after this time, the migration is\ncancelled. Default: `30m`.",
                     "nullable": true,
                     "type": "string"
                   },

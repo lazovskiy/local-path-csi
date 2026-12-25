@@ -197,8 +197,8 @@ mod compiled {
         /// Set `targetNode` or `targetStorageClass`, not both.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub target_storage_class: Option<String>,
-        /// How long the pods may take to release the volumes after they are evicted, for example
-        /// `30s`, `30m`, `1h`. If the pods do not release the volumes in time, the migration is
+        /// How long the pods may take to stop using the volumes after they are evicted, for example
+        /// `30s`, `30m`, `1h`. If the pods still use the volumes after this time, the migration is
         /// cancelled. Default: `30m`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cutover_timeout: Option<String>,
