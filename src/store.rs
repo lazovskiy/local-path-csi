@@ -1,4 +1,5 @@
-//! Where the controller keeps volumes: custom resources in the cluster, a map in tests.
+//! The store where the controller keeps volumes: custom resources in the cluster, a map in memory
+//! in tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -21,21 +22,22 @@ use tokio::time::Instant;
 
 use crate::{api, sightings};
 
-/// Why the store could not do what it was asked. What whoever asked is to do about it differs
-/// by the kind: see `From<StoreError>` for the answer to a CSI call.
+/// Why the store could not do what it was asked. The caller reacts differently to each kind: see
+/// `From<StoreError>` for the answer to a CSI call.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// The API server answered, and with a refusal: `code` is the HTTP status of the answer.
+    /// The API server answered with a refusal. `code` is the HTTP status of the answer.
     #[error("{reason} ({}): {message}", .code.as_u16())]
     Refused { code: StatusCode, reason: String, message: String },
-    /// The API server could not be asked, or its answer could not be read.
+    /// The request did not reach the API server, or its answer could not be read.
     #[error(transparent)]
     Client(kube::Error),
-    /// The write went through, and the watch has not shown it in time: what is read next may
-    /// be older than what was written.
+    /// The write succeeded, but the watch did not show it in time. The next read may return data
+    /// that is older than the write.
     #[error("volume {volume} is written, but the watch has not shown that for {waited:?}")]
     NotShown { volume: String, waited: Duration },
-    /// A conditional write of a volume that carries no version to be the condition.
+    /// A conditional write was asked for a volume that has no resource version to use as the
+    /// condition.
     #[error("volume {volume} was read without a resource version")]
     Unversioned { volume: String },
     #[error("volume without a name")]
@@ -47,7 +49,7 @@ impl From<kube::Error> for StoreError {
         match error {
             kube::Error::Api(status) => match StatusCode::from_u16(status.code) {
                 Ok(code) => Self::Refused { code, reason: status.reason.clone(), message: status.message.clone() },
-                // Not an HTTP status: an answer that cannot be read.
+                // The code is not an HTTP status: the answer cannot be read.
                 Err(_) => Self::Client(kube::Error::Api(status)),
             },
             other => Self::Client(other),
@@ -55,8 +57,8 @@ impl From<kube::Error> for StoreError {
     }
 }
 
-/// The volumes and the nodes as they are: what everything that reads them needs, and all the
-/// metrics page does.
+/// Read access to the volumes and the nodes. Every reader needs it, and the metrics page needs
+/// nothing else.
 pub trait Inventory: Send + Sync + 'static {
     fn volume(&self, name: &str) -> impl Future<Output = Result<Option<api::LocalPathVolume>, StoreError>> + Send;
     fn volumes(&self) -> impl Future<Output = Result<Vec<api::LocalPathVolume>, StoreError>> + Send;
@@ -64,65 +66,68 @@ pub trait Inventory: Send + Sync + 'static {
     fn nodes(&self) -> impl Future<Output = Result<Vec<api::LocalPathNode>, StoreError>> + Send;
 }
 
-/// What the controller decides about a volume.
+/// The decisions of the controller about a volume.
 pub trait Volumes: Send + Sync + 'static {
-    /// Creates the volume with the data finalizer; its data is to appear on `spec.node`. A volume
-    /// of this name that is there already is left as it is, and the call fails.
+    /// Creates the volume with the data finalizer. The agent of `spec.node` then creates its data.
+    /// If a volume with this name already exists, it is left as it is and the call fails.
     fn create_volume(
         &self,
         name: &str,
         spec: api::LocalPathVolumeSpec,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Records the node that holds the data of the volume.
+    /// Records the node that holds the data of the volume, in `status.node`.
     fn set_data_node(&self, name: &str, node: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Asks for removal of the volume; a volume that is not there is removed already.
+    /// Requests the deletion of the volume. Succeeds when the volume does not exist.
     fn delete_volume(&self, name: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Lets a volume marked for deletion go although no agent has removed its data.
+    /// Removes the finalizer from a volume that is marked for deletion, so that it is deleted
+    /// although no agent has removed its data.
     fn release_volume(&self, name: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Sets the size the volume has to have. Like the calls below it changes the volume
-    /// only if nothing has changed it since `volume` was read, and returns `false` otherwise:
-    /// two calls that decide about one volume must not undo each other.
+    /// Sets the size that the volume must have, in `spec.sizeBytes`. Like the methods below, it
+    /// changes the volume only if nothing has changed it since `volume` was read, and returns
+    /// `false` otherwise. This way two calls that decide about one volume cannot undo each other.
     fn set_size(
         &self,
         volume: &api::LocalPathVolume,
         size_bytes: u64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Sends the volume to `node`: the agent there starts fetching its data.
+    /// Sets `spec.node` to `node`: the volume starts to move there, and the agent of `node` starts
+    /// to copy its data.
     fn set_target(
         &self,
         volume: &api::LocalPathVolume,
         node: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Makes `spec` the description of the volume, whole: what it has and `spec` has not goes.
+    /// Replaces the whole spec of the volume with `spec`. A field that the volume has and `spec`
+    /// does not have is removed.
     fn set_description(
         &self,
         volume: &api::LocalPathVolume,
         spec: &api::LocalPathVolumeSpec,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Puts on record how the data of the volume is kept, for the time that is not what its spec
-    /// says, or takes that off the record.
+    /// Sets `status.from`: how the data of the volume is kept, for the time when that differs from
+    /// its spec. `None` clears the field.
     fn set_from(
         &self,
         volume: &api::LocalPathVolume,
         from: Option<&api::Described>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Hands the volume over to `node`, which has a complete copy: from now on the data is there,
-    /// kept as the spec says.
+    /// Hands the volume over to `node`, which has a complete copy. From now on the data is on
+    /// `node` and is kept as the spec says.
     fn commit_move(
         &self,
         volume: &api::LocalPathVolume,
         node: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Records that the volume is published to `node`.
+    /// Records that the volume is published to `node`, in `status.attachedNode`.
     fn attach(
         &self,
         volume: &api::LocalPathVolume,
         node: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Records that the volume is published nowhere.
+    /// Records that the volume is published to no node.
     fn detach(&self, volume: &api::LocalPathVolume) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Records the node that holds the data of a volume that is not new: unlike `set_data_node`
-    /// it must not undo a handover that has happened since `volume` was read.
+    /// Records the node that holds the data of a volume that is not new. Unlike `set_data_node`, it
+    /// is conditional: it must not undo a hand over that happened after `volume` was read.
     fn record_data_node(
         &self,
         volume: &api::LocalPathVolume,
@@ -130,22 +135,24 @@ pub trait Volumes: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }
 
-/// What the rest of the cluster says: its nodes, its claims, and who waits for a volume.
+/// What the rest of the cluster knows: its Nodes, its claims, and whether something waits for a
+/// volume.
 pub trait Cluster: Send + Sync + 'static {
-    /// Whether something waits for the volume on `node`: the cluster wants it attached there,
-    /// and a pod that uses its claim is placed there and is not on its way out. Kubernetes gives
-    /// up on an attachment only when the attach in flight has timed out, minutes after its pod
-    /// is gone; the pods tell at once.
+    /// Returns whether something waits for the volume on `node`: the cluster wants the volume
+    /// attached there, and a pod that uses its claim is bound to `node` and is alive. The pods are
+    /// checked too, because Kubernetes removes an attachment only after the running attach call has
+    /// timed out, minutes after its pod is deleted. The pods show the change immediately.
     fn attachment_wanted(&self, volume: &str, node: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Whether the cluster has a Node of this name.
+    /// Returns whether the cluster has a Node with this name.
     fn node_exists(&self, name: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// StorageClass of a PersistentVolumeClaim; `None` when the claim is gone or names no class.
+    /// Returns the StorageClass of a PersistentVolumeClaim. `None` when the claim does not exist or
+    /// names no StorageClass.
     fn claim_storage_class(
         &self,
         namespace: &str,
         name: &str,
     ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
-    /// PersistentVolume a PersistentVolumeClaim is bound to.
+    /// Returns the name of the PersistentVolume that a PersistentVolumeClaim is bound to.
     fn claim_volume(
         &self,
         namespace: &str,
@@ -153,65 +160,67 @@ pub trait Cluster: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
 }
 
-/// The work the controller gives the agents.
+/// The work that the controller gives to the agents.
 pub trait Operations: Send + Sync + 'static {
-    /// Every operation there is.
+    /// Returns all operations.
     fn operations(&self) -> impl Future<Output = Result<Vec<api::LocalCSIAgentOperation>, StoreError>> + Send;
-    /// Creates the operation. One of its name that is there already counts as created: the
-    /// name says what it is for. Returns when what is read next shows it.
+    /// Creates the operation. If an operation with this name already exists, the call succeeds: the
+    /// name says what the operation is for. Returns when the next read shows the operation.
     fn create_operation(
         &self,
         operation: &api::LocalCSIAgentOperation,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Deletes the operation; one that is not there is deleted already.
+    /// Deletes the operation. Succeeds when the operation does not exist.
     fn delete_operation(&self, name: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
-/// What an eviction came to.
+/// The result of an eviction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Eviction {
-    /// The pod is on its way out, or was gone already.
+    /// The pod is being deleted, or it did not exist.
     Evicted,
-    /// The API server refused it for now, a PodDisruptionBudget most of all: why, in its words.
+    /// The API server refused the eviction for now, in most cases because of a PodDisruptionBudget.
+    /// The string is the message of the API server.
     Refused(String),
 }
 
-/// Migrations and the pods they move: what the loop of migrations works with.
+/// Migrations and the pods that they move. The migration loop works with this.
 pub trait Migrations: Send + Sync + 'static {
-    /// Every migration there is.
+    /// Returns all migrations.
     fn migrations(&self) -> impl Future<Output = Result<Vec<api::LocalVolumeMigration>, StoreError>> + Send;
     /// Writes the status of the migration, unless the migration has changed since it was read.
-    /// Returns when what is read next shows the write; `false` when it lost to another.
+    /// Returns `true` when the next read shows the write, and `false` when another write came
+    /// first.
     fn set_migration_status(
         &self,
         migration: &api::LocalVolumeMigration,
         status: &api::LocalVolumeMigrationStatus,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// The pods of a namespace.
+    /// Returns the pods of a namespace.
     fn pods(
         &self,
         namespace: &str,
     ) -> impl Future<Output = Result<Vec<k8s_openapi::api::core::v1::Pod>, StoreError>> + Send;
-    /// Evicts the pod through the Eviction API, which keeps to its PodDisruptionBudgets; with
-    /// `dry_run` only asks whether it would.
+    /// Evicts the pod through the Eviction API, which respects PodDisruptionBudgets. With `dry_run`
+    /// it only asks whether the eviction would be allowed.
     fn evict(
         &self,
         namespace: &str,
         pod: &str,
         dry_run: bool,
     ) -> impl Future<Output = Result<Eviction, StoreError>> + Send;
-    /// Whether the cluster has the Node and lets pods be scheduled to it.
+    /// Returns whether the cluster has the Node and pods can be scheduled to it.
     fn schedulable(&self, node: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// The PersistentVolume of this driver with the name, as the watch has shown it.
+    /// Returns the PersistentVolume of this driver with this name, from the cache of the watch.
     fn persistent_volume(
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<PersistentVolume>, StoreError>> + Send;
-    /// The StorageClass of the name, of whatever provisioner.
+    /// Returns the StorageClass with this name, whatever its provisioner is.
     fn storage_class(&self, name: &str) -> impl Future<Output = Result<Option<StorageClass>, StoreError>> + Send;
 }
 
-/// A StorageClass, as far as the description of a volume goes.
+/// The fields of a StorageClass that describe a volume.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StorageClass {
     pub provisioner: String,
@@ -219,8 +228,9 @@ pub struct StorageClass {
     pub mount_options: Vec<String>,
 }
 
-/// The merge patch that makes `new` the spec of a volume whose spec is `old`: every field of
-/// `new`, and nothing for the fields `old` has and `new` leaves out.
+/// Returns the merge patch that changes the spec of a volume from `old` to `new`. It sets every
+/// field of `new`, and sets to `null` the fields that `old` has and `new` leaves out, which removes
+/// them.
 fn description_patch(old: &api::LocalPathVolumeSpec, new: &api::LocalPathVolumeSpec) -> serde_json::Value {
     let (old, mut new) = (json!(old), json!(new));
     if let (Some(old), Some(new)) = (old.as_object(), new.as_object_mut()) {
@@ -231,88 +241,93 @@ fn description_patch(old: &api::LocalPathVolumeSpec, new: &api::LocalPathVolumeS
     json!({"spec": new})
 }
 
-/// A Node of the cluster, as far as the placement of volumes goes.
+/// The fields of a Node of the cluster that the placement of volumes uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClusterNode {
     pub name: String,
-    /// Closed for scheduling: `spec.unschedulable`.
+    /// Pods cannot be scheduled to the node: `spec.unschedulable`.
     pub closed: bool,
-    /// The volumes whose label the node carries.
+    /// The volumes whose label the node has.
     pub volumes: BTreeSet<String>,
-    /// The volumes whose label key the node carries with a value no PersistentVolume asks for.
+    /// The volumes whose label key the node has with a value that no PersistentVolume requires.
     pub mislabelled: BTreeSet<String>,
 }
 
-/// A pod that mounts volumes of this driver and has not finished, as far as the placement of
-/// the volumes goes.
+/// A pod that mounts volumes of this driver and has not finished: the fields that the placement of
+/// the volumes uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Claimant {
     pub namespace: String,
     pub name: String,
     /// The node the pod is bound to.
     pub node: Option<String>,
-    /// The scheduler has found no node for the pod.
+    /// The scheduler found no node for the pod.
     pub unschedulable: bool,
-    /// The volumes its claims are bound to.
+    /// The volumes that its claims are bound to.
     pub volumes: Vec<String>,
 }
 
-/// Where pods of the volumes may be scheduled: the labels of the nodes, and what decides them.
+/// Where the pods of the volumes may be scheduled: the node labels of volumes, and the data that
+/// decides them.
 pub trait Placement: Send + Sync + 'static {
-    /// The Nodes of the cluster with the volume labels they carry, as the watch has shown them.
+    /// Returns the Nodes of the cluster with the volume labels that they have, from the cache of
+    /// the watch.
     fn cluster_nodes(&self) -> impl Future<Output = Result<Vec<ClusterNode>, StoreError>> + Send;
-    /// Gives `node` the labels of the volumes in `add` and takes the ones in `remove` off it. A
-    /// node that is gone has no labels to change.
+    /// Adds the labels of the volumes in `add` to `node` and removes the labels of the volumes in
+    /// `remove`. Succeeds when the node does not exist.
     fn label_node(
         &self,
         node: &str,
         add: &[String],
         remove: &[String],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// The attachments the cluster wants of this driver, as `(volume, node)`.
+    /// Returns the attachments of this driver that the cluster wants, as `(volume, node)`.
     fn attachments(&self) -> impl Future<Output = Result<Vec<(String, String)>, StoreError>> + Send;
-    /// The pods that mount volumes of this driver and have not finished, in the order of their
-    /// namespaces and names, as the watch has shown them.
+    /// Returns the pods that mount volumes of this driver and have not finished, from the cache of
+    /// the watch, sorted by namespace and name.
     fn claimants(&self) -> impl Future<Output = Result<Vec<Claimant>, StoreError>> + Send;
-    /// Whether the API server has the volume now. The watch is not asked: another replica may
-    /// have created the volume a moment ago.
+    /// Returns whether the API server has the volume now. It does not use the cache, because
+    /// another replica may have created the volume a moment ago.
     fn volume_exists(&self, name: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// Returns when something placement goes by has changed since the last call.
+    /// Returns when something that placement depends on has changed since the last call.
     fn placement_changed(&self) -> impl Future<Output = ()> + Send;
 }
 
-/// All of the above: what the CSI controller works with.
+/// `Inventory`, `Volumes`, `Cluster`, `Operations` and `Placement` together: what the CSI
+/// controller works with.
 pub trait Store: Inventory + Volumes + Cluster + Operations + Placement {}
 
 impl<T: Inventory + Volumes + Cluster + Operations + Placement> Store for T {}
 
-/// The claims of its namespace a pod mounts: its own and the ones made for it from a template.
+/// Returns the names of the claims of its namespace that a pod mounts: the claims it names, and the
+/// claims that are created for it from a template.
 pub fn pod_claims(pod: &Pod) -> Vec<String> {
     let pod_name = pod.metadata.name.as_deref().unwrap_or_default();
     let volumes = pod.spec.iter().flat_map(|spec| spec.volumes.iter().flatten());
     volumes
         .filter_map(|volume| match (&volume.persistent_volume_claim, &volume.ephemeral) {
             (Some(source), _) => Some(source.claim_name.clone()),
-            // The claim of a generic ephemeral volume is named after the pod and the volume.
+            // The claim of a generic ephemeral volume has the name `<pod>-<volume>`.
             (None, Some(_)) => Some(format!("{pod_name}-{}", volume.name)),
             _ => None,
         })
         .collect()
 }
 
-/// Whether the pod runs or is to: it has not finished and is not being deleted.
+/// Returns whether the pod runs or is going to run: it has not finished and is not being deleted.
 fn pod_alive(pod: &Pod) -> bool {
     let phase = pod.status.as_ref().and_then(|status| status.phase.as_deref());
     pod.metadata.deletion_timestamp.is_none() && !matches!(phase, Some("Succeeded" | "Failed"))
 }
 
-/// Whether `pod` is alive and mounts the claim `claim` of its namespace.
+/// Returns whether `pod` is alive and mounts the claim `claim` of its namespace.
 pub fn pod_waits_for(pod: &Pod, claim: &str) -> bool {
     pod_alive(pod) && pod_claims(pod).iter().any(|mounted| mounted == claim)
 }
 
-/// What placement goes by of `pod`: `None` for a pod that is not alive or mounts no volume of
-/// this driver. `bound` tells the volume a claim, given by namespace and name, is bound to.
+/// Returns the fields of `pod` that placement uses. Returns `None` for a pod that is not alive or
+/// mounts no volume of this driver. `bound` returns the volume that a claim, given by namespace and
+/// name, is bound to.
 pub fn claimant(pod: &Pod, bound: impl Fn(&str, &str) -> Option<String>) -> Option<Claimant> {
     let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
     let volumes: Vec<String> = pod_claims(pod).iter().filter_map(|claim| bound(namespace, claim)).collect();
@@ -335,33 +350,33 @@ pub fn claimant(pod: &Pod, bound: impl Fn(&str, &str) -> Option<String>) -> Opti
     })
 }
 
-/// The condition of a pod the scheduler writes: whether it has found a node for the pod.
+/// The pod condition that the scheduler writes: whether it has found a node for the pod.
 const POD_SCHEDULED: &str = "PodScheduled";
 
-/// What the watches of the controller have seen: every read of a volume or a node is a look in
-/// here, and no request.
+/// The data that the watches of the controller have received. Every read of a volume or a node
+/// reads from here and sends no request.
 pub struct Caches {
     pub volumes: reflector::Store<api::LocalPathVolume>,
     pub nodes: reflector::Store<api::LocalPathNode>,
-    /// The attachments of this driver only.
+    /// Only the attachments of this driver.
     pub attachments: reflector::Store<VolumeAttachment>,
     pub operations: reflector::Store<api::LocalCSIAgentOperation>,
     pub migrations: reflector::Store<api::LocalVolumeMigration>,
-    /// The PersistentVolumes of this driver only.
+    /// Only the PersistentVolumes of this driver.
     pub persistent_volumes: reflector::Store<PersistentVolume>,
-    /// The Nodes of the cluster, each cut down to its name, whether it is closed for scheduling
-    /// and the labels of volumes.
+    /// The Nodes of the cluster. Each is reduced to its name, whether pods can be scheduled to it,
+    /// and the node labels of volumes.
     pub cluster_nodes: reflector::Store<Node>,
-    /// The pods of the cluster that mount claims, each cut down to its name, its claims, its
-    /// node and what the scheduler says of it.
+    /// The pods of the cluster that mount claims. Each is reduced to its name, its claims, its node
+    /// and what the scheduler says about it.
     pub pods: reflector::Store<Pod>,
-    /// When the agents of the nodes were seen to report.
+    /// When the agent of each node was last seen to report.
     sightings: Arc<sightings::Sightings>,
-    /// Told when a watch placement goes by has shown something.
+    /// Notified when a watch that placement depends on has received something.
     changed: Arc<tokio::sync::Notify>,
 }
 
-/// What fills the caches: the watches of `KubeStore::start`, or a test.
+/// The writers that fill the caches. The watches of `KubeStore::start` use them, or a test does.
 pub struct Feeds {
     pub volumes: Writer<api::LocalPathVolume>,
     pub nodes: Writer<api::LocalPathNode>,
@@ -371,9 +386,9 @@ pub struct Feeds {
     pub persistent_volumes: Writer<PersistentVolume>,
     pub cluster_nodes: Writer<Node>,
     pub pods: Writer<Pod>,
-    /// Told of every node before the node is put into the cache.
+    /// Is told about every `LocalPathNode` before the node is put into the cache.
     pub sightings: Arc<sightings::Sightings>,
-    /// To be told of every change placement goes by.
+    /// Must be notified about every change that placement depends on.
     pub changed: Arc<tokio::sync::Notify>,
 }
 
@@ -415,9 +430,9 @@ pub fn caches() -> (Caches, Feeds) {
     (caches, feeds)
 }
 
-/// What of a Node placement goes by: its name, whether it is closed for scheduling, and the
-/// labels of volumes. The rest of a Node - its images, its conditions - is most of it and
-/// changes all the time.
+/// Reduces a Node to the fields that placement uses: its name, whether pods can be scheduled to it,
+/// and the node labels of volumes. The rest of a Node, such as its images and its conditions, is
+/// most of the object and changes all the time.
 pub fn trimmed(node: &mut Node) {
     let prefix = crate::placement_prefix();
     let labels = node.metadata.labels.take().unwrap_or_default();
@@ -432,9 +447,9 @@ pub fn trimmed(node: &mut Node) {
     node.spec = Some(k8s_openapi::api::core::v1::NodeSpec { unschedulable, ..Default::default() });
 }
 
-/// What of a Pod placement goes by: its name, the claims it mounts, the node it is bound to,
-/// whether it has finished or is being deleted, and whether the scheduler has found it a node.
-/// The rest of a Pod - its containers, their state - is most of it.
+/// Reduces a Pod to the fields that placement uses: its name, the claims it mounts, the node it is
+/// bound to, whether it has finished or is being deleted, and whether the scheduler has found a
+/// node for it. The rest of a Pod, such as its containers and their state, is most of the object.
 pub fn trimmed_pod(pod: &mut Pod) {
     use k8s_openapi::api::core::v1::{PodCondition, PodSpec, PodStatus, Volume};
     let metadata = std::mem::take(&mut pod.metadata);
@@ -463,9 +478,9 @@ pub fn trimmed_pod(pod: &mut Pod) {
     pod.status = Some(PodStatus { phase: status.phase, conditions: Some(scheduled.collect()), ..Default::default() });
 }
 
-/// Watches the objects of `api` that `config` selects into the cache behind `feed`, until the
-/// process is stopped. Each is cut down by `trim` first; only what `kept` lets through is kept,
-/// and `seen` is told of it before the cache has it.
+/// Starts a task that watches the objects of `api` that `config` selects and writes them into the
+/// cache behind `feed`, until the process stops. `trim` reduces each object first. Only the objects
+/// that `kept` accepts are stored. `seen` is called with each event before the cache has it.
 fn follow<K>(
     api: Api<K>,
     config: watcher::Config,
@@ -480,7 +495,8 @@ fn follow<K>(
 {
     tokio::spawn(async move {
         let events = watcher(api, config).default_backoff();
-        // Who has written which field is a large part of an object, and nothing reads it here.
+        // `managedFields`, the record of who wrote which field, is a large part of an object, and
+        // nothing here reads it.
         let events = events.modify(move |object| {
             object.meta_mut().managed_fields = None;
             trim(object);
@@ -503,9 +519,9 @@ fn follow<K>(
     });
 }
 
-/// Whether a cache that holds a volume at version `cached` has caught up with a write that left
-/// the volume at `written`. Versions grow with every change in the cluster; one that is not a
-/// number can only be compared for being the same.
+/// Returns whether a cache that holds a volume at resource version `cached` has caught up with a
+/// write that left the volume at version `written`. Versions grow with every change in the cluster.
+/// A version that is not a number can only be compared for equality.
 fn caught_up(cached: Option<&str>, written: Option<&str>) -> bool {
     match (cached, written) {
         (Some(cached), Some(written)) => match (cached.parse::<u64>(), written.parse::<u64>()) {
@@ -516,29 +532,29 @@ fn caught_up(cached: Option<&str>, written: Option<&str>) -> bool {
     }
 }
 
-/// Volumes and nodes as custom resources. They are read from the caches of watches and written
+/// Volumes and nodes as custom resources. Reads come from the caches of the watches, and writes go
 /// to the API server.
 ///
-/// A call reads, decides and writes, and the next call must read what the last has written:
-/// the room of a pool is counted from the volumes that are read. So a write returns only when
-/// the cache shows it.
+/// A call reads, decides and writes, and the next call must read what the previous call wrote: for
+/// example, the free space of a pool is counted from the volumes that are read. So a write returns
+/// only when the cache shows it.
 pub struct KubeStore {
     client: kube::Client,
     volumes: Api<api::LocalPathVolume>,
     caches: Caches,
-    /// How long a write waits for the watch to show it.
+    /// How long a write waits until the watch shows it.
     shown_within: Duration,
-    /// How long a write that lost to another waits for the watch to show that other.
+    /// How long a write that lost to another write waits until the watch shows that other write.
     moved_within: Duration,
-    /// Told of every change of a volume, a PersistentVolume or a migration.
+    /// Notified about every change of a volume, a PersistentVolume or a migration.
     objects: Arc<tokio::sync::Notify>,
 }
 
-/// What the claims and the PersistentVolumes are kept in line with, see `objects`: the caches,
-/// and what is told when one of them has changed.
+/// The data that `objects` needs to keep the claims and the PersistentVolumes consistent with the
+/// volumes: the caches, and `changed`, which is notified when one of them has changed.
 pub struct Watched {
     pub volumes: reflector::Store<api::LocalPathVolume>,
-    /// The PersistentVolumes of this driver only.
+    /// Only the PersistentVolumes of this driver.
     pub persistent_volumes: reflector::Store<PersistentVolume>,
     pub migrations: reflector::Store<api::LocalVolumeMigration>,
     pub changed: Arc<tokio::sync::Notify>,
@@ -570,17 +586,18 @@ impl KubeStore {
         self
     }
 
-    /// Starts the watches and returns when each has listed what there is.
+    /// Starts the watches and returns when each of them has listed the objects that exist.
     pub async fn start(client: kube::Client) -> Self {
         let (caches, feeds) = caches();
         let all = watcher::Config::default;
-        // Placement goes by most of what is watched: it looks again when any of it has changed.
+        // Placement depends on most of the watched objects: it runs again when any of them has
+        // changed.
         let changed = feeds.changed;
         fn tells<K>(changed: &Arc<tokio::sync::Notify>) -> impl Fn(&watcher::Event<K>) + Send + 'static {
             let changed = changed.clone();
             move |_| changed.notify_one()
         }
-        // The labels and the PersistentVolumes made on request go by fewer of them.
+        // The labels and the requested PersistentVolumes, see `objects`, depend on fewer of them.
         let objects = Arc::new(tokio::sync::Notify::new());
         fn and<K>(
             first: impl Fn(&watcher::Event<K>) + Send + 'static,
@@ -604,7 +621,8 @@ impl KubeStore {
         };
         let nodes = Api::<api::LocalPathNode>::all(client.clone());
         follow(nodes, all(), feeds.nodes, "LocalPathNodes", |_| {}, |_| true, report);
-        // Every driver of the cluster has its attachments among them.
+        // The watch returns the attachments of every driver of the cluster. Only the ones of this
+        // driver are kept.
         let own = |attachment: &VolumeAttachment| attachment.spec.attacher == crate::driver_name();
         let attachments = Api::<VolumeAttachment>::all(client.clone());
         follow(attachments, all(), feeds.attachments, "VolumeAttachments", |_| {}, own, tells(&changed));
@@ -628,12 +646,13 @@ impl KubeStore {
         );
         let cluster_nodes = Api::<Node>::all(client.clone());
         follow(cluster_nodes, all(), feeds.cluster_nodes, "Nodes", trimmed, |_| true, tells(&changed));
-        // The pods of every namespace: which of them mount volumes of this driver is told by
-        // their claims, and a pod never changes the claims it mounts.
+        // The watch covers the pods of every namespace, and the pods that mount claims are kept.
+        // Which of them mount volumes of this driver is found from their claims later. A pod never
+        // changes the claims it mounts.
         let mounts = |pod: &Pod| !pod_claims(pod).is_empty();
         let pods = Api::<Pod>::all(client.clone());
         follow(pods, all(), feeds.pods, "Pods", trimmed_pod, mounts, tells(&changed));
-        // The feeds live in tasks that never end.
+        // The writers live in tasks that never end, so these waits do not fail.
         let _ = caches.volumes.wait_until_ready().await;
         let _ = caches.nodes.wait_until_ready().await;
         let _ = caches.attachments.wait_until_ready().await;
@@ -645,9 +664,9 @@ impl KubeStore {
         Self { objects, ..Self::new(client, caches) }
     }
 
-    /// The node with the time of its report as this process saw it: when the report was seen to
-    /// change, in the clock of this process. The agent wrote it by the clock of its node, and
-    /// what asks how old a report is must not compare the two.
+    /// Returns the node with the time of its report replaced by the time when this process saw the
+    /// report change, by the clock of this process. The agent wrote the time by the clock of its
+    /// node, and code that asks how old a report is must not compare the two clocks.
     fn as_seen(&self, node: &api::LocalPathNode) -> api::LocalPathNode {
         let mut node = node.clone();
         let name = node.metadata.name.as_deref().unwrap_or_default();
@@ -662,7 +681,8 @@ impl KubeStore {
         self.caches.volumes.get(&ObjectRef::new(name))
     }
 
-    /// Waits until the cache holds what `seen` accepts, for at most `within`.
+    /// Waits until the cache holds a volume that `seen` accepts, for at most `within`. Returns
+    /// whether that happened in time.
     async fn until_cached(
         &self,
         name: &str,
@@ -681,14 +701,15 @@ impl KubeStore {
         }
     }
 
-    /// Returns when the cache shows the write that left the volume as `written`.
+    /// Returns when the cache shows the write that left the volume as `written`. Fails with
+    /// `NotShown` when that takes longer than `shown_within`.
     async fn shown(&self, written: &api::LocalPathVolume, write: Write) -> Result<(), StoreError> {
         let name = written.metadata.name.as_deref().unwrap_or_default();
         let version = written.metadata.resource_version.as_deref();
         let seen = |cached: Option<&api::LocalPathVolume>| match cached {
             Some(cached) => caught_up(cached.metadata.resource_version.as_deref(), version),
-            // A volume that was there before the write and is gone from the cache has been
-            // deleted since: the cache is past the write then.
+            // The volume existed before the write and is not in the cache now: it was deleted after
+            // the write, so the cache is past the write.
             None => matches!(write, Write::Change),
         };
         if self.until_cached(name, self.shown_within, seen).await {
@@ -698,14 +719,14 @@ impl KubeStore {
     }
 }
 
-/// What a write did to a volume.
+/// The kind of a write to a volume.
 #[derive(Clone, Copy)]
 enum Write {
     Create,
     Change,
 }
 
-/// The part of a volume a patch is for: the status is written through a request of its own.
+/// The part of a volume that a patch changes. The status is written through a request of its own.
 #[derive(Clone, Copy)]
 enum Part {
     Spec,
@@ -716,9 +737,9 @@ fn not_found(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(status) if status.is_not_found())
 }
 
-/// Adds to a merge patch the condition that the volume is still as `volume` was read: the
-/// resource version in a patch is a condition to the API server. A volume without one cannot
-/// be patched this way: `null` in its place is no condition at all, and the patch would be
+/// Adds a condition to a merge patch: the volume must still be as `volume` was read. The API server
+/// takes the resource version in a patch as this condition. Fails with `Unversioned` for a volume
+/// without a resource version: `null` in its place is no condition at all, and the patch would be
 /// applied whatever has happened to the volume.
 fn unless_changed(
     volume: &api::LocalPathVolume,
@@ -733,7 +754,7 @@ fn unless_changed(
 
 impl KubeStore {
     /// Applies a merge patch to the volume or to its status, unless the volume has changed since
-    /// `volume` was read.
+    /// `volume` was read. Returns `false` when it has changed or was deleted.
     async fn patch_unchanged(
         &self,
         volume: &api::LocalPathVolume,
@@ -750,8 +771,9 @@ impl KubeStore {
         match written {
             Ok(written) => self.shown(&written, Write::Change).await.map(|()| true),
             Err(kube::Error::Api(status)) if status.is_conflict() || status.is_not_found() => {
-                // The caller reads the volume again and decides anew: it must not read the one it
-                // has just lost with. When the watch is slow it does, and loses once more.
+                // The caller will read the volume again and decide again. Wait a moment until the
+                // cache has another version of the volume: when the watch is slow, the caller would
+                // read the same old volume and lose again.
                 let read = volume.metadata.resource_version.as_deref();
                 let moved = |cached: Option<&api::LocalPathVolume>| {
                     cached.is_none_or(|cached| cached.metadata.resource_version.as_deref() != read)
@@ -839,7 +861,8 @@ impl Volumes for KubeStore {
 
     async fn release_volume(&self, name: &str) -> Result<(), StoreError> {
         let Some(volume) = self.volumes.get_opt(name).await? else { return Ok(()) };
-        // Fails when the finalizers have changed since the read: the sidecar repeats the call.
+        // The patch fails when the finalizers have changed since the read. The sidecar then repeats
+        // the call.
         let Some(patch) = volume.without_finalizer() else { return Ok(()) };
         match self.volumes.patch(name, &PatchParams::default(), &Patch::Json::<()>(patch)).await {
             Ok(_) => Ok(()),
@@ -865,8 +888,9 @@ impl Volumes for KubeStore {
     }
 
     async fn commit_move(&self, volume: &api::LocalPathVolume, node: &str) -> Result<bool, StoreError> {
-        // What the agent of the former node reported does not describe the copy on the new one.
-        // `transfer` is where agents of earlier versions reported a copy.
+        // The status that the agent of the old node reported is cleared: it does not describe the
+        // copy on the new node. `transfer` is the field where agents of earlier versions reported a
+        // copy.
         let status = json!({
             "node": node, "moves": volume.moves() + 1, "transfer": null,
             "phase": "Pending", "capacityBytes": null, "usedBytes": null, "message": null, "reportedBy": null,
@@ -901,15 +925,16 @@ impl Cluster for KubeStore {
                 && a.spec.source.persistent_volume_name.as_deref() == Some(volume)
         };
         if self.caches.attachments.find(|a| wanted(a)).is_none() {
-            // The attacher calls for an attachment it has seen, and this watch may be behind
-            // its: before a move is given up for an attachment that is not there, the API
-            // server is asked.
+            // The attacher makes its call for an attachment that it has seen, and this watch may be
+            // behind the watch of the attacher. So the API server is asked before a move is given
+            // up because the attachment is missing.
             let attachments: Api<VolumeAttachment> = Api::all(self.client.clone());
             if !attachments.list(&ListParams::default()).await?.items.iter().any(wanted) {
                 return Ok(false);
             }
         }
-        // The claim as the PersistentVolume has it now: a volume may have been bound anew.
+        // The claim is read from the PersistentVolume as it is now: the volume may have been bound
+        // to another claim.
         let volumes: Api<k8s_openapi::api::core::v1::PersistentVolume> = Api::all(self.client.clone());
         let claim = volumes.get_opt(volume).await?.and_then(|pv| pv.spec).and_then(|spec| spec.claim_ref);
         let Some((namespace, claim)) = claim.and_then(|c| Some((c.namespace?, c.name?))) else { return Ok(true) };
@@ -952,8 +977,8 @@ impl Migrations for KubeStore {
             return Err(StoreError::Unversioned { volume: name.to_string() });
         }
         let api = Api::<api::LocalVolumeMigration>::namespaced(self.client.clone(), namespace);
-        // The whole object with the version it was read at: the API server takes it only while
-        // the migration is still at that version.
+        // The whole object is sent with the resource version it was read at. The API server accepts
+        // it only while the migration still has that version.
         let mut written = migration.clone();
         written.status = Some(status.clone());
         let written = match api.replace_status(name, &PostParams::default(), &written).await {
@@ -966,7 +991,8 @@ impl Migrations for KubeStore {
         let deadline = Instant::now() + self.shown_within;
         loop {
             let cached = self.caches.migrations.get(&reference);
-            // Gone from the cache: deleted since, which is past the write.
+            // The migration is not in the cache: it was deleted after the write, so the cache is
+            // past the write.
             if cached.as_ref().is_none_or(|cached| caught_up(cached.metadata.resource_version.as_deref(), version)) {
                 return Ok(true);
             }
@@ -991,7 +1017,8 @@ impl Migrations for KubeStore {
         match pods.evict(pod, &params).await {
             Ok(_) => Ok(Eviction::Evicted),
             Err(e) if not_found(&e) => Ok(Eviction::Evicted),
-            // A PodDisruptionBudget does not allow it now; with several budgets, an internal error.
+            // A PodDisruptionBudget does not allow the eviction now. When several budgets cover the
+            // pod, the API server answers with an internal error.
             Err(kube::Error::Api(status))
                 if status.code == StatusCode::TOO_MANY_REQUESTS || status.code == StatusCode::INTERNAL_SERVER_ERROR =>
             {
@@ -1041,7 +1068,7 @@ impl Placement for KubeStore {
 
     async fn label_node(&self, node: &str, add: &[String], remove: &[String]) -> Result<(), StoreError> {
         let mut labels = serde_json::Map::new();
-        // In a merge patch `null` takes a key away.
+        // In a merge patch `null` removes a key.
         for volume in remove {
             labels.insert(crate::placement_label(volume), serde_json::Value::Null);
         }
@@ -1070,7 +1097,8 @@ impl Placement for KubeStore {
     }
 
     async fn claimants(&self) -> Result<Vec<Claimant>, StoreError> {
-        // The claim a PersistentVolume is bound to now: a volume may have been bound anew.
+        // The claim that a PersistentVolume is bound to now is used: the volume may have been bound
+        // to another claim.
         let binding = |volume: &Arc<PersistentVolume>| {
             let bound = volume.status.as_ref().and_then(|status| status.phase.as_deref()) == Some("Bound");
             let spec = volume.spec.as_ref().filter(|_| bound)?;
@@ -1122,7 +1150,7 @@ mod tests {
         let spec = serde_json::from_value(json!({"pool": "default", "sizeBytes": 1, "node": "a", "dirMode": "0770"}));
         let mut volume = api::LocalPathVolume::new("pv-1", spec.unwrap());
         let patch = || json!({"status": {"attachedNode": "b"}});
-        // An object that did not come from the API server, or came without its version.
+        // An object that did not come from the API server, or came without its resource version.
         for missing in [None, Some(String::new())] {
             volume.metadata.resource_version = missing;
             let refusal = unless_changed(&volume, patch()).unwrap_err();
@@ -1170,7 +1198,7 @@ mod tests {
         }))
         .unwrap();
         super::trimmed(&mut node);
-        // What the object is always goes with it when it is written.
+        // `apiVersion` and `kind` are always written with the object.
         let kept = json!({
             "apiVersion": "v1", "kind": "Node",
             "metadata": {"name": "a", "uid": "uid-a", "resourceVersion": "7", "labels": {label.as_str(): "true"}},
@@ -1222,7 +1250,8 @@ mod tests {
 
     #[test]
     fn pod_counts_for_placement_while_it_is_alive_and_mounts_volumes_of_the_driver() {
-        // Claim data is bound to pvc-1; the claim made for the pod from a template, to pvc-2.
+        // The claim `data` is bound to pvc-1. The claim that is created for the pod from a template
+        // is bound to pvc-2.
         let bound = |namespace: &str, claim: &str| match (namespace, claim) {
             ("shop", "data") => Some("pvc-1".to_string()),
             ("shop", "app-0-scratch") => Some("pvc-2".to_string()),
@@ -1261,9 +1290,10 @@ mod tests {
     }
 }
 
-/// A store in memory. With `agent` it also plays the agents of all nodes: a created volume
-/// becomes ready, a resized one gets its new size, a deleted one disappears, a volume sent to
-/// another node is copied there and, once handed over, becomes ready there - all at once.
+/// A store in memory. With `agent` set it also acts as the agents of all nodes, and they do
+/// everything immediately: a created volume becomes ready, a resized volume gets its new size, a
+/// deleted volume disappears, and a volume that is moved to another node is copied there and
+/// becomes ready there after the hand over.
 #[cfg(test)]
 pub mod memory {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1271,7 +1301,7 @@ pub mod memory {
 
     use super::*;
 
-    /// A refusal as the API server words one.
+    /// Builds a refusal in the form that the API server returns.
     fn refusal(code: StatusCode, reason: &str, message: String) -> StoreError {
         StoreError::Refused { code, reason: reason.to_string(), message }
     }
@@ -1283,37 +1313,37 @@ pub mod memory {
         pub nodes: Mutex<BTreeMap<String, api::LocalPathNode>>,
         /// Names of the Node objects of the cluster.
         pub cluster_nodes: Mutex<BTreeSet<String>>,
-        /// StorageClass of claims, by (namespace, name).
+        /// The StorageClass of each claim, by (namespace, name).
         pub claims: Mutex<BTreeMap<(String, String), String>>,
-        /// PersistentVolume of bound claims, by (namespace, name).
+        /// The PersistentVolume of each bound claim, by (namespace, name).
         pub bound: Mutex<BTreeMap<(String, String), String>>,
         /// The StorageClasses of the cluster, by name.
         pub classes: Mutex<BTreeMap<String, StorageClass>>,
-        /// Attachments the cluster has given up on, as (volume, node).
+        /// Attachments that the cluster no longer wants, as (volume, node).
         pub unwanted: Mutex<BTreeSet<(String, String)>>,
         pub operations: Mutex<BTreeMap<String, api::LocalCSIAgentOperation>>,
-        /// Counts the changes: every one gives the volume a new resource version.
+        /// A counter of changes. Every change gives the volume a new resource version.
         pub version: Mutex<u64>,
-        /// What somebody else does between a read of a call and the write that follows it: run
-        /// once, right before the next write.
+        /// What another writer does between the read of a call and the write that follows it. It
+        /// runs once, right before the next write.
         pub meanwhile: Mutex<Option<Interference>>,
         /// Migrations by (namespace, name).
         pub migrations: Mutex<BTreeMap<(String, String), api::LocalVolumeMigration>>,
         /// Pods by (namespace, name).
         pub pods: Mutex<BTreeMap<(String, String), k8s_openapi::api::core::v1::Pod>>,
-        /// Pods evicted, in order, as (namespace, name).
+        /// The evicted pods, in order, as (namespace, name).
         pub evicted: Mutex<Vec<(String, String)>>,
-        /// Pods a PodDisruptionBudget keeps from eviction.
+        /// Pods that a PodDisruptionBudget protects from eviction.
         pub guarded: Mutex<BTreeSet<(String, String)>>,
-        /// Pods that take their time to stop: evicted, they stay, terminating.
+        /// Pods that are slow to stop: after an eviction they stay, with a deletion timestamp.
         pub lingering: Mutex<BTreeSet<(String, String)>>,
-        /// Nodes closed for scheduling.
+        /// Nodes that pods cannot be scheduled to.
         pub cordoned: Mutex<BTreeSet<String>>,
         /// PersistentVolumes by name.
         pub persistent_volumes: Mutex<BTreeMap<String, PersistentVolume>>,
-        /// The volumes whose label a node carries, by node.
+        /// The volumes whose label a node has, by node.
         pub labels: Mutex<BTreeMap<String, BTreeSet<String>>>,
-        /// Attachments the cluster wants, as (volume, node).
+        /// Attachments that the cluster wants, as (volume, node).
         pub attachments: Mutex<BTreeSet<(String, String)>>,
     }
 
@@ -1351,8 +1381,8 @@ pub mod memory {
             });
         }
 
-        /// Adds a node with one ready pool of `allocatable_bytes` that is thin pool `lvm`,
-        /// `<volume group>/<thin pool>`, of the node.
+        /// Adds a node with one ready pool of `allocatable_bytes` that is an LVM thin pool. `lvm`
+        /// is `<volume group>/<thin pool>` on the node.
         pub fn add_thin_pool(&self, node: &str, pool: &str, lvm: &str, allocatable_bytes: u64) {
             self.add_pool(node, pool, allocatable_bytes);
             let mut nodes = self.nodes.lock().unwrap();
@@ -1363,7 +1393,8 @@ pub mod memory {
             added.fs_type = None;
         }
 
-        /// Makes the last report of the agent of `node` this old; `None` erases it.
+        /// Sets the age of the last report of the agent of `node` to `seconds`. `None` removes the
+        /// report.
         pub fn age_report(&self, node: &str, seconds: Option<u64>) {
             let mut nodes = self.nodes.lock().unwrap();
             let status = nodes.get_mut(node).and_then(|n| n.status.as_mut()).expect("node with a report");
@@ -1374,12 +1405,12 @@ pub mod memory {
             self.volumes.lock().unwrap().get(name).cloned()
         }
 
-        /// Changes a volume the way another writer would: with a new resource version.
+        /// Changes a volume as another writer would: the volume gets a new resource version.
         pub fn change(&self, name: &str, change: impl FnOnce(&mut api::LocalPathVolume)) {
             self.update(name, change).expect("the volume");
         }
 
-        /// Lets `meanwhile` happen, when something is to.
+        /// Runs `meanwhile` once, when it is set.
         fn interfere(&self) {
             let meanwhile = self.meanwhile.lock().unwrap().take();
             if let Some(meanwhile) = meanwhile {
@@ -1391,7 +1422,7 @@ pub mod memory {
             self.update_held(&mut self.volumes.lock().unwrap(), name, change)
         }
 
-        /// `update` by a caller that holds the volumes.
+        /// Does what `update` does, for a caller that already holds the lock of `volumes`.
         fn update_held(
             &self,
             volumes: &mut BTreeMap<String, api::LocalPathVolume>,
@@ -1404,7 +1435,7 @@ pub mod memory {
             let spec = volume.spec.clone();
             change(volume);
             if volume.spec != spec {
-                // As the API server does: a new generation with every change of the spec.
+                // Like the API server: every change of the spec gives the volume a new generation.
                 volume.metadata.generation = Some(volume.metadata.generation.unwrap_or(0) + 1);
             }
             if self.agent {
@@ -1424,14 +1455,15 @@ pub mod memory {
             volume.metadata.resource_version = Some(version.to_string());
         }
 
-        /// `update`, unless the volume has changed since `read` was read.
+        /// Does what `update` does, unless the volume has changed since `read` was read. Returns
+        /// `false` in that case.
         fn update_unchanged(
             &self,
             read: &api::LocalPathVolume,
             change: impl FnOnce(&mut api::LocalPathVolume),
         ) -> Result<bool, StoreError> {
             let name = read.metadata.name.as_deref().unwrap_or_default();
-            // As the API server does: the version is compared and the volume written in one step.
+            // Like the API server: the version is compared and the volume is written in one step.
             let mut volumes = self.volumes.lock().unwrap();
             let current = volumes.get(name).map(|v| v.metadata.resource_version.clone());
             if current != Some(read.metadata.resource_version.clone()) {
@@ -1440,7 +1472,7 @@ pub mod memory {
             self.update_held(&mut volumes, name, change).map(|()| true)
         }
 
-        /// What the agent of the node a volume is sent to reports about its copy, in the
+        /// Sets what the agent of the target node reports about its copy. The report goes into the
         /// operation that asks for the copy of the volume as it is now.
         pub fn report_transfer(&self, name: &str, state: api::TransferState, message: Option<&str>) {
             let volume = self.get(name).expect("the volume");
@@ -1453,8 +1485,8 @@ pub mod memory {
                 Some(api::LocalCSIAgentOperationStatus { state: Some(state), message, ..Default::default() });
         }
 
-        /// What an agent of today writes with the phase: the condition `Ready`, about the
-        /// generation the volume has now less `behind`.
+        /// Writes what a current agent writes together with the phase: the condition `Ready`, for
+        /// the generation of the volume minus `behind`.
         pub fn report_condition(&self, name: &str, status: &str, reason: &str, behind: i64) {
             let mut volumes = self.volumes.lock().unwrap();
             let volume = volumes.get_mut(name).expect("the volume");
@@ -1473,7 +1505,8 @@ pub mod memory {
             self.stamp(volume);
         }
 
-        /// What the agent of `node` does once the volume is handed over to it.
+        /// Does what the agent of `node` does after the volume is handed over to it: reports the
+        /// volume as ready.
         pub fn report_ready(&self, name: &str, node: &str) {
             let mut volumes = self.volumes.lock().unwrap();
             let volume = volumes.get_mut(name).expect("the volume");
@@ -1485,8 +1518,9 @@ pub mod memory {
         }
     }
 
-    /// Every call to the API server is a round trip, and other calls run meanwhile: without it
-    /// two calls made at the same time in a test would run one after the other.
+    /// Yields once, as a round trip to the API server does. Other calls run during a real round
+    /// trip. Without this, two calls that a test makes at the same time would run one after the
+    /// other.
     async fn round_trip() {
         tokio::task::yield_now().await;
     }
@@ -1518,7 +1552,7 @@ pub mod memory {
             round_trip().await;
             self.interfere();
             let mut volumes = self.volumes.lock().unwrap();
-            // As the API server does: 409 AlreadyExists, and the volume stays as it was.
+            // Like the API server: 409 AlreadyExists, and the volume stays as it was.
             if volumes.contains_key(name) {
                 return Err(refusal(
                     StatusCode::CONFLICT,
@@ -1585,7 +1619,8 @@ pub mod memory {
         ) -> Result<bool, StoreError> {
             round_trip().await;
             self.interfere();
-            // Through the patch the API server gets: a field it would keep is kept here.
+            // The same patch that the API server gets is applied here, so a field that the API
+            // server would keep is kept here too.
             let patch = description_patch(&volume.spec, spec);
             let mut merged = json!(volume.spec);
             json_patch::merge(&mut merged, &patch["spec"]);
@@ -1658,7 +1693,7 @@ pub mod memory {
             round_trip().await;
             let mut operation = operation.clone();
             if self.agent {
-                // The agent of the node copies at once.
+                // The agent of the node finishes the copy immediately.
                 let state = Some(api::TransferState::Copied);
                 operation.status = Some(api::LocalCSIAgentOperationStatus { state, ..Default::default() });
             }
@@ -1697,7 +1732,7 @@ pub mod memory {
     }
 
     impl MemoryStore {
-        /// Adds a migration as a user creates it: with a uid and a version.
+        /// Adds a migration as a user creates it: with a uid and a resource version.
         pub fn add_migration(&self, mut migration: api::LocalVolumeMigration) {
             let namespace = migration.metadata.namespace.get_or_insert_with(|| "default".into()).clone();
             let name = migration.metadata.name.clone().unwrap_or_default();
@@ -1729,7 +1764,7 @@ pub mod memory {
             self.persistent_volumes.lock().unwrap().get(name).cloned()
         }
 
-        /// The nodes that carry the label of the volume.
+        /// Returns the nodes that have the label of the volume.
         pub fn labelled(&self, volume: &str) -> BTreeSet<String> {
             let labels = self.labels.lock().unwrap();
             labels.iter().filter(|(_, volumes)| volumes.contains(volume)).map(|(node, _)| node.clone()).collect()
@@ -1859,7 +1894,8 @@ pub mod memory {
             Ok(self.volumes.lock().unwrap().contains_key(name))
         }
 
-        /// Nothing tells: whoever waits looks again in its own time.
+        /// Never returns: nothing notifies in this store, and a caller that waits runs again on its
+        /// own timer.
         async fn placement_changed(&self) {
             std::future::pending().await
         }
@@ -1876,7 +1912,7 @@ pub mod memory {
             serde_json::from_value(spec).unwrap()
         }
 
-        /// The API server answers 409 AlreadyExists, and the object stays as it was.
+        /// Like the API server: the answer is 409 AlreadyExists, and the object stays as it was.
         #[tokio::test]
         async fn volume_that_exists_is_not_created_again() {
             let store = MemoryStore::default();
@@ -1890,8 +1926,8 @@ pub mod memory {
             assert_eq!(store.get("pv-1").unwrap(), first, "the volume is as the first call made it");
         }
 
-        /// The API server compares the version and writes in one step: of the writes that were
-        /// decided on one read, one goes through.
+        /// The API server compares the version and writes in one step. So of several writes that
+        /// were decided on one read, exactly one succeeds.
         #[test]
         fn of_the_writes_based_on_one_read_one_goes_through() {
             const WRITERS: usize = 8;

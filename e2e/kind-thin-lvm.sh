@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# End-to-end test of a pool that is a thin pool of LVM, on a kind cluster: two workers, each with
-# a volume group of its own on a loop device, the chart installed with plain helm. The second
-# worker is a storage node only for the last part, where volumes move between the two and a
-# small thin pool is filled.
+# End-to-end test of a thin LVM pool (backend thinLvm) on a kind cluster. The cluster has two
+# workers. Each worker has its own volume group on a loop device. The chart is installed with
+# plain helm. The second worker becomes a storage node only in the last part of the test. In
+# that part volumes move between the two workers, and a small thin pool is filled.
 #
 #   e2e/kind-thin-lvm.sh             # build the image, create the cluster, test, delete the cluster
-#   KEEP=1 e2e/kind-thin-lvm.sh      # leave the cluster for a look around (kubeconfig path is printed)
+#   KEEP=1 e2e/kind-thin-lvm.sh      # keep the cluster after the test (prints the kubeconfig path)
 #   DEBUG=1 e2e/kind-thin-lvm.sh     # print objects, logs and events when a check fails
 #
-# The nodes of kind share the kernel of the host: the volume groups are ones of the host, named
-# after the nodes of the test and removed at the end. The kernel needs the thin-provisioning
-# target and the snapshot target: the script loads dm_thin_pool and dm_snapshot when they are
-# not there, which takes root.
+# The kind nodes share the kernel of the host, so the volume groups are volume groups of the
+# host. They are named after the nodes of the test, and the script removes them at the end. The
+# kernel needs the thin-provisioning target and the snapshot target. The script loads the modules
+# dm_thin_pool and dm_snapshot when they are not loaded. Loading a module needs root.
 #
-# Env: BUILDER (buildx builder for the image), PREBUILT (test this image instead of building one: a local
-# image or a reference to pull), KIND_IMAGE (node image, selects the Kubernetes version).
+# Env:
+#   BUILDER      the buildx builder that builds the image
+#   PREBUILT     test this image instead of building one: a local image or a reference to pull
+#   KIND_IMAGE   the node image; it selects the Kubernetes version
 set -Eeuo pipefail
 
 cd "$(dirname "$0")/.."
@@ -23,21 +25,24 @@ IMAGE=local-path-csi:e2e
 WORK="$(mktemp -d -t local-path-csi-thin.XXXXXX)"
 export KUBECONFIG="$WORK/kubeconfig"
 NODE="$CLUSTER-worker"
-# The chart is given "vg-{node}": the agent puts the name of its node there.
+# The chart gets the value "vg-{node}". The agent replaces {node} with the name of its node.
 GROUP="vg-$NODE"
-# The node that volumes move to and from, and its group.
+# The second node, which volumes move to and from, and its volume group.
 OTHER="$CLUSTER-worker2"
 OTHER_GROUP="vg-$OTHER"
 HELPER=docker.io/library/alpine:3.22
-# What the agent tells every command of LVM: a container has no udev.
+# The configuration that the agent passes to every LVM command. It turns udev off, because a
+# container has no udev.
 LVM_CONFIG='activation{udev_sync=0 udev_rules=0 monitoring=0} backup{backup=0 archive=0}'
 LOOP=
 OTHER_LOOP=
 FAILED=0
 
-# lvm_of_image <command> <arguments...>: LVM of the image of the driver, on the devices of the host.
-# It warns of what a container of its own lacks - the device nodes that an earlier one made, a
-# place for backups of the metadata: that goes to a file, shown when a command fails.
+# lvm_of_image <command> <arguments...>: runs LVM from the driver image on the devices of the
+# host. Every call runs in a new container, so LVM warns about what this container does not
+# have: the device nodes that an earlier container created, and a directory for metadata
+# backups. The output on stderr goes to a log file. When a command fails, the end of the file is
+# printed.
 lvm_of_image() {
   local command="$1"; shift
   docker run --rm --privileged --user 0 --entrypoint /sbin/lvm "$IMAGE" "$command" --config "$LVM_CONFIG" "$@" 2>>"$WORK/lvm.log" \
@@ -50,7 +55,8 @@ cleanup() {
     echo "then: volume groups $GROUP on $LOOP and $OTHER_GROUP on $OTHER_LOOP are to be removed by hand (vgremove -ff <group>; losetup -d <device>)"
     return
   fi
-  # The filesystems of the volumes are mounted in the nodes: they go with them, and the groups can be let go.
+  # The filesystems of the volumes are mounted inside the nodes. Deleting the cluster unmounts
+  # them, and then the volume groups can be removed.
   kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
   local group loop
   for group in "$GROUP:$LOOP" "$OTHER_GROUP:$OTHER_LOOP"; do
@@ -66,39 +72,45 @@ trap cleanup EXIT
 
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILED=1; }
-# check <description> <command...>: the command must succeed.
+# check <description> <command...>: runs the command. Prints PASS with the description when the
+# command succeeds, and FAIL when it does not.
 check() { local what="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi; }
-# eventually <seconds> <command...>: retries the command until it succeeds.
+# eventually <seconds> <command...>: runs the command once a second until it succeeds. Fails when
+# the command has not succeeded in that many tries.
 eventually() { local n="$1"; shift; for _ in $(seq "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 node_sh() { docker exec "$NODE" sh -c "$1"; }
 pod_sh() { kubectl exec "$1" -- sh -c "$2"; }
-# jp <jsonpath> <kubectl get arguments...>
+# jp <jsonpath> <kubectl get arguments...>: prints the jsonpath of the object.
 jp() { local path="$1"; shift; kubectl get "$@" -o "jsonpath=$path"; }
-# is <operator> <expected> <command...>: compares the output of the command, run anew on every
-# retry of `eventually`.
+# is <operator> <expected> <command...>: runs the command and compares its output with the
+# expected value, using the operator of `test`. Under `eventually` the command runs again on
+# every retry.
 is() { local operator="$1" expected="$2"; shift 2; test "$("$@" 2>/dev/null)" "$operator" "$expected"; }
-# gone <kubectl get arguments...>: the object does not exist.
+# gone <kubectl get arguments...>: succeeds when the object does not exist.
 gone() { ! kubectl get "$@" >/dev/null 2>&1; }
-# agent_lvm <command> <arguments...>: LVM in the container of the agent.
+# agent_lvm <command> <arguments...>: runs LVM in the container of the agent.
 agent_lvm() {
   local command="$1"; shift
   kubectl -n local-path-csi exec daemonset/local-path-csi-agent -c local-path-csi -- /sbin/lvm "$command" --config "$LVM_CONFIG" "$@"
 }
-# lvs <fields> [<logical volume>]: what LVM of the agent says of the group, or of one volume of
-# it: the fields of a volume one after another, a line per volume.
+# lvs <fields> [<logical volume>]: prints the fields that LVM in the container of the agent
+# reports for every logical volume of the volume group, or for one logical volume. Each logical
+# volume is one line, and its fields follow each other without spaces.
 lvs() { agent_lvm lvs --noheadings --units b --nosuffix -o "$1" "$GROUP${2:+/$2}" 2>/dev/null | tr -d ' '; }
-# mounted <pod> <pattern...>: the filesystem and the mount options of the volume in the pod, as
-# "<filesystem> <options>", match every pattern.
+# mounted <pod> <pattern...>: succeeds when the mount of the volume in the pod matches every
+# pattern. The patterns are matched against the line "<filesystem> <mount options>".
 mounted() {
   local line pattern
   line="$(pod_sh "$1" "awk '\$2 == \"/data\" {print \$3, \$4}' /proc/mounts")"
   shift
   for pattern in "$@"; do grep -Eq -- "$pattern" <<<"$line" || return 1; done
 }
-# megabytes <pod>: the size of the filesystem of the volume as the pod sees it. The name of the
-# device is long, and df puts the figures on a line of their own.
+# megabytes <pod>: prints the size in megabytes of the filesystem of the volume, as the pod sees
+# it. The device name is long, so df prints the numbers on a separate line. That is why the
+# script reads the last line of the output.
 megabytes() { pod_sh "$1" "df -m /data | tail -1 | awk '{print \$(NF - 4)}'"; }
-# pod <name> <claim> [<extra fields of the volume>]: a pod of another user than root with the claim at /data.
+# pod <name> <claim> [<extra fields of the volume>]: creates a pod that mounts the claim at
+# /data. The pod runs as a non-root user.
 pod() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -112,7 +124,7 @@ spec:
   volumes: [{name: data, persistentVolumeClaim: {claimName: $2${3:+, $3}}}]
 YAML
 }
-# claim <name> <storage class> <size>
+# claim <name> <storage class> <size>: creates a PersistentVolumeClaim.
 claim() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -140,7 +152,8 @@ fi
 
 echo "== volume group"
 mkdir "$WORK/disks"
-# loop_device <file>: a loop device over a new file of 4 GiB in the directory of the disks.
+# loop_device <file>: creates a file of 4 GiB in the disks directory and attaches a loop device
+# to it. Prints the name of the loop device.
 loop_device() {
   docker run --rm --privileged -v "$WORK/disks:/disks" "$HELPER" sh -ec '
   truncate -s 4G "/disks/$1"
@@ -150,14 +163,16 @@ loop_device() {
   losetup "$loop" "/disks/$1"
   echo "$loop"' sh "$1"
 }
-# Before the nodes are there: a node of kind gets the devices that the host has when it starts.
+# The loop devices are created before the nodes, because a kind node gets the devices that the
+# host has when the node starts.
 LOOP="$(loop_device thin.img)"
 OTHER_LOOP="$(loop_device other.img)"
-# The administrator makes the group and the thin pool: here with LVM of the image, a node of kind has none.
-# Up to three times: in CI the same lvcreate of e2e/thin-lvm.sh once failed with "Unable to
-# deactivate pool metadata spare LV" and passed in the runs after it. lvm_of_image shows what
-# LVM said of a failure.
-# prepare_group <group> <loop device> [<options of the thin pool>]
+# The administrator creates the volume group and the thin pool. The script does it with LVM from
+# the driver image, because a kind node has no LVM.
+# prepare_group <group> <loop device> [<options of the thin pool>]: creates the volume group and
+# a thin pool of 3 GiB named "pool" in it. It tries up to three times: in CI the same lvcreate of
+# e2e/thin-lvm.sh once failed with "Unable to deactivate pool metadata spare LV" and passed in
+# the next runs. When a command fails, lvm_of_image prints what LVM reported.
 prepare_group() {
   local group="$1" loop="$2"; shift 2
   for _ in 1 2 3; do
@@ -172,10 +187,10 @@ prepare_group() {
   return 1
 }
 prepare_group "$GROUP" "$LOOP" || exit 1
-# The pool of the other node keeps its blocks in chunks of another size: two pools of one
-# cluster need not be made alike.
+# The thin pool of the second node has another chunk size. Two pools of one cluster do not have
+# to be created with the same options.
 prepare_group "$OTHER_GROUP" "$OTHER_LOOP" --chunksize 256k || exit 1
-# A logical volume that is not of the driver: it is not to be touched.
+# A logical volume that does not belong to the driver. The driver must not touch it.
 lvm_of_image lvcreate -qq -V 8M -T "$GROUP/pool" -n keep-me
 echo "groups $GROUP on $LOOP and $OTHER_GROUP on $OTHER_LOOP, $(lvm_of_image version 2>/dev/null | head -1 | xargs)"
 
@@ -192,7 +207,8 @@ kind create cluster --name "$CLUSTER" --config "$WORK/kind.yaml" ${KIND_IMAGE:+-
   || { cat "$WORK/kind.log"; exit 1; }
 kind load docker-image "$IMAGE" --name "$CLUSTER" >/dev/null 2>&1
 kubectl label node "$NODE" local-path-csi.domik.fi/storage= >/dev/null
-# The other node takes no pod and runs no agent until volumes are to move.
+# Until the part where volumes move, the second node is cordoned, so it gets no pods. It also
+# has no storage label yet, so no agent runs on it.
 kubectl cordon "$OTHER" >/dev/null
 echo "kubernetes $(kubectl version -o json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["serverVersion"]["gitVersion"])'), kernel $(uname -r)"
 
@@ -222,7 +238,8 @@ check "the thin pool of the group named after the node is Ready" eventually 60 i
 check "it is reported as a thin pool of LVM, with its place in the group" is = "ThinLvm $GROUP/pool" sh -c "echo \$(kubectl get localpathnode $NODE -o jsonpath='{.status.pools[?(@.name==\"thin\")].backend} {.status.pools[?(@.name==\"thin\")].path}')"
 check "volumes may add up to its size" is = 3221225472 pool_field thin allocatableBytes
 check "a thin pool that is not in the group is Missing" is = Missing pool_field nowhere state
-# metric <series>: the value of a series of the agent, read from its metrics page through the API server.
+# metric <series>: prints the value of a series of the agent. It reads the metrics page of the
+# agent pod through the API server.
 metric() {
   local pod
   pod="$(kubectl -n local-path-csi get pods -l app.kubernetes.io/component=agent -o jsonpath='{.items[0].metadata.name}')"
@@ -295,7 +312,8 @@ check "the pod starts" running app-xfs
 XFS_PV="$(jp '{.spec.volumeName}' pvc data-xfs)"
 check "the filesystem is XFS, with the options of the StorageClass and discard" mounted app-xfs '^xfs rw,' '[ ,]noatime(,|$)' '[ ,]discard(,|$)'
 check "the filesystem and the options are kept with the volume" is = 'xfs/["noatime"]' jp '{.spec.fsType}/{.spec.mountOptions}' localpathvolume "$XFS_PV"
-# tagged <volume> <pattern>: the logical volume of the volume has a tag that matches.
+# tagged <volume> <pattern>: succeeds when a tag of the logical volume of the volume matches the
+# pattern.
 tagged() { lvs lv_tags "vol.$1" | tr ',' '\n' | grep -Eqx -- "$2"; }
 check "and in the tags of its logical volume" tagged "$XFS_PV" 'fs=xfs'
 check "the options in a form that a tag takes" tagged "$XFS_PV" 'options=[A-Za-z0-9+/=]+'
@@ -330,7 +348,8 @@ check "and writes" pod_sh app-kept 'echo kept > /data/file'
 KEPT_PV="$(jp '{.spec.volumeName}' pvc kept)"
 kubectl delete pod app-kept --wait >/dev/null
 kubectl delete pvc kept --wait >/dev/null
-# trashed: the entry of the volume in the trash, when it is there and not active.
+# trashed: prints the name of the logical volume that keeps the deleted volume in the trash.
+# Succeeds only when this logical volume exists and is not active.
 trashed() { lvs lv_name,lv_active | grep -Ex "trash\.$KEPT_PV\.[0-9]+"; }
 check "its deleted volume waits in the trash of the group, not active" eventually 120 trashed
 check "and is gone from the cluster" eventually 60 gone localpathvolume "$KEPT_PV"
@@ -355,30 +374,35 @@ A="$NODE"; B="$OTHER"
 agent_of() { kubectl -n local-path-csi get pods -l app.kubernetes.io/component=agent --field-selector "spec.nodeName=$1" -o jsonpath='{.items[0].metadata.name}'; }
 check "an agent starts on the second node" eventually 240 kubectl -n local-path-csi wait pods -l app.kubernetes.io/component=agent --field-selector "spec.nodeName=$B" --for=condition=Ready --timeout=5s
 check "the thin pool of the group named after that node is Ready" eventually 60 is = "Ready ThinLvm $OTHER_GROUP/pool" jp '{.status.pools[?(@.name=="thin")].state} {.status.pools[?(@.name=="thin")].backend} {.status.pools[?(@.name=="thin")].path}' localpathnode "$B"
-# lvs_on <node> <fields> [<logical volume>]: what LVM of the agent of the node says of the group
-# of the node, or of one volume of it.
+# lvs_on <node> <fields> [<logical volume>]: the same as lvs, but for the agent and the volume
+# group of the given node.
 lvs_on() {
   kubectl -n local-path-csi exec "$(agent_of "$1")" -c local-path-csi -- /sbin/lvm lvs --config "$LVM_CONFIG" --noheadings --units b --nosuffix -o "$2" "vg-$1${3:+/$3}" 2>/dev/null | tr -d ' '
 }
-# has <node> <pattern>: the group of the node has a logical volume whose name matches.
+# has <node> <pattern>: succeeds when the volume group of the node has a logical volume whose
+# name matches the pattern.
 has() { lvs_on "$1" lv_name | grep -Eqx -- "$2"; }
-# lacks <node> <pattern>: the volumes of the group of the node are listed, and none matches.
+# lacks <node> <pattern>: succeeds when the logical volumes of the volume group of the node can
+# be listed and no name matches the pattern.
 lacks() { local all; all="$(lvs_on "$1" lv_name)" && grep -qx pool <<<"$all" && ! grep -Eqx -- "$2" <<<"$all"; }
-# clean <volume> <node...>: none of the nodes has a copy that is being made of the volume, or a
-# snapshot of it.
+# clean <volume> <node...>: succeeds when none of the nodes has an unfinished copy of the volume
+# (incoming.<volume>) or a snapshot of the volume (snap.<volume>).
 clean() {
   local volume="$1" node; shift
   for node in "$@"; do lacks "$node" "(incoming|snap)\.$volume(\..*)?" || return 1; done
 }
 lv() { jp "$1" localpathvolume "$2"; }
-# sync_of <volume> <jsonpath>: the operation that brought the volume where it is sent now.
+# sync_of <volume> <jsonpath>: prints the jsonpath of the Sync operation of the volume at its
+# current generation. This operation moved the volume to the node where it is now.
 sync_of() { jp "$2" localcsiagentoperation "$1-sync-$(lv '{.metadata.generation}' "$1")"; }
-# fingerprint <pod>: names, modes, owners, times, link counts and contents of everything in /data.
+# fingerprint <pod>: prints a hash of everything in /data: names, modes, owners, times, link
+# counts and contents.
 fingerprint() {
   kubectl exec "$1" -- sh -c 'cd /data && { find . 2>/dev/null | sort | while read -r f; do stat -c "%n %a %u %g %Y %h %F" "$f"; done
     find . -type f 2>/dev/null | sort | while read -r f; do stat -c "%s" "$f"; md5sum "$f"; done; }' | md5sum | cut -d" " -f1
 }
-# pod_on <name> <claim> <node>: a pod with the claim at /data that runs on the node only.
+# pod_on <name> <claim> <node>: creates a pod that mounts the claim at /data and can run only on
+# this node.
 pod_on() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -400,8 +424,9 @@ pod_on roam roam "$A"
 check "a pod with a Floating volume of a thin pool starts" running roam
 ROAM_PV="$(jp '{.spec.volumeName}' pvc roam)"
 check "its volume is a thin logical volume of the node of the pod" has "$A" "vol\.$ROAM_PV"
-# The modes are ones the kubelet leaves alone: with fsGroup it gives the group read and write on
-# every file (and setgid and search on every directory) each time a pod mounts the volume.
+# The files get modes that the kubelet does not change. With fsGroup the kubelet adds group read
+# and write to every file, and setgid and search to every directory, each time a pod mounts the
+# volume.
 pod_sh roam 'umask 002 && cd /data && echo payload > file && mkdir -p dir/sub && dd if=/dev/urandom of=dir/blob bs=1M count=60 2>/dev/null &&
   ln -s ../file dir/link && ln file dir/hard && chmod 2771 dir/sub && chmod 661 file && touch -d "2020-01-02 03:04:05" old && sync' || true
 BEFORE="$(fingerprint roam)" || true
@@ -421,7 +446,8 @@ check "not as the volume" lacks "$A" "vol\.$ROAM_PV"
 check "and no snapshot of it" eventually 90 clean "$ROAM_PV" "$A"
 
 echo "== thin volume that goes back"
-# Blocks are freed and others written: the copy the first node keeps in its trash is not the volume any more.
+# The pod frees some blocks and writes other blocks. After that, the copy that the first node
+# keeps in its trash differs from the volume.
 pod_sh roam 'umask 002 && cd /data && rm dir/blob && dd if=/dev/urandom of=other bs=1M count=20 2>/dev/null && echo changed > file && sync' || true
 CHANGED="$(fingerprint roam)" || true
 kubectl delete pod roam --wait >/dev/null
@@ -433,8 +459,8 @@ check "neither node keeps anything half-done" eventually 90 clean "$ROAM_PV" "$A
 kubectl delete pod roam --wait >/dev/null
 
 echo "== migration of a thin volume under a pod that writes"
-# mover <grace seconds>: a Deployment whose pod appends a line to /data/log five times a second,
-# and whose shell does not stop on SIGTERM: it is killed when its grace period is over.
+# mover <grace seconds>: creates a Deployment whose pod appends a line to /data/log five times a
+# second. Its shell does not stop on SIGTERM, so the pod is killed when its grace period ends.
 mover() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
@@ -457,7 +483,8 @@ spec:
       volumes: [{name: data, persistentVolumeClaim: {claimName: mover}}]
 YAML
 }
-# migrate <name> <target> [extra spec]: a LocalVolumeMigration of the pods of the Deployment.
+# migrate <name> <target> [extra spec]: creates a LocalVolumeMigration that moves the volumes of
+# the pods of the Deployment to the target node.
 migrate() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: local-path-csi.domik.fi/v1alpha1
@@ -472,7 +499,7 @@ YAML
 lvmig() { jp "$1" localvolumemigration "$2"; }
 mover_ready_on() { kubectl wait pods -l app=mover --for=condition=Ready --timeout=5s && test "$(kubectl get pods -l app=mover -o jsonpath='{.items[*].spec.nodeName}')" = "$1"; }
 mover_sh() { kubectl exec deploy/mover -- sh -c "$1"; }
-# A Pinned volume, on XFS.
+# The volume is Pinned and has XFS.
 claim mover thin-xfs 400Mi
 kubectl cordon "$B" >/dev/null
 mover 1
@@ -524,11 +551,12 @@ no_volume_of() { lacks "$A" "vol\.($1|$2)" && lacks "$B" "vol\.($1|$2)"; }
 check "and their logical volumes from the groups of both nodes" eventually 90 no_volume_of "$MOVER_PV" "$ROAM_PV"
 
 echo "== small thin pools"
-# A thin pool of 512 MiB in each group, with twice its size to allocate: one that a volume can
-# fill. The driver learns of it with an upgrade, so the checks above ran with the pools they
-# were written for.
-# small_pool <node>: made with LVM of the agent of the node, which then waits for its turn at
-# the group as any command of the agent does. Up to three times, as the pools above.
+# Each volume group gets a thin pool of 512 MiB. The driver may allocate twice the size of the
+# pool (overcommit: 2), so one volume can fill the pool. The driver gets the new pool with a helm
+# upgrade, so all checks above ran with the pools that they were written for.
+# small_pool <node>: creates the pool with LVM in the container of the agent of the node. There
+# the command waits for its turn at the volume group, as every LVM command of the agent does. It
+# tries up to three times, as prepare_group does.
 small_pool() {
   local agent
   agent="$(agent_of "$1")"
@@ -557,25 +585,26 @@ YAML
 helm upgrade local-path-csi chart --namespace local-path-csi -f "$WORK/values.yaml" -f "$WORK/room.yaml" >/dev/null || true
 kubectl -n local-path-csi rollout status daemonset/local-path-csi-agent --timeout=240s >/dev/null || true
 kubectl -n local-path-csi rollout status deployment/local-path-csi-controller --timeout=240s >/dev/null || true
-# small_field <node> <field>: a field of what the node reports of its small pool.
+# small_field <node> <field>: prints a field of the status that the node reports for its small
+# pool.
 small_field() { jp "{.status.pools[?(@.name==\"small\")].$2}" localpathnode "$1"; }
 check "the small pool of node A is Ready, with twice its size to allocate" eventually 120 is = "Ready 1073741824" jp '{.status.pools[?(@.name=="small")].state} {.status.pools[?(@.name=="small")].allocatableBytes}' localpathnode "$A"
 check "and so is the one of node B" eventually 120 is = "Ready 1073741824" jp '{.status.pools[?(@.name=="small")].state} {.status.pools[?(@.name=="small")].allocatableBytes}' localpathnode "$B"
-# metric_of <node> <series>: the value of a series of the agent of the node.
+# metric_of <node> <series>: prints the value of a series of the agent of the node.
 metric_of() {
   kubectl get --raw "/api/v1/namespaces/local-path-csi/pods/$(agent_of "$1"):9753/proxy/metrics" | awk -v series="$2" 'index($0, series " ") == 1 {print $2}'
 }
 check "the agent exports the size of the metadata of the pool" is = "$(lvs_on "$A" lv_metadata_size small)" metric_of "$A" "local_path_csi_pool_metadata_capacity_bytes{node=\"$A\",pool=\"small\"}"
-# metadata_left <node>: the agent of the node exports less than the whole of the metadata of its
-# small pool as not written, and more than nothing.
+# metadata_left <node>: succeeds when the free metadata space that the agent of the node exports
+# for its small pool is more than zero and less than the whole metadata size.
 metadata_left() {
   local left
   left="$(metric_of "$1" "local_path_csi_pool_metadata_available_bytes{node=\"$1\",pool=\"small\"}")"
   test "$left" -gt 0 && test "$left" -lt "$(lvs_on "$1" lv_metadata_size small)"
 }
 check "and what of it is not written" metadata_left "$A"
-# megabytes_short_of <node> <percent>: megabytes to write for the data of the small pool of the
-# node to be that full.
+# megabytes_short_of <node> <percent>: prints how many megabytes must be written so that the
+# data of the small pool of the node is that many percent full.
 megabytes_short_of() {
   local size written
   size="$(lvs_on "$1" lv_size small)"; written="$(lvs_on "$1" data_percent small)"
@@ -583,8 +612,8 @@ megabytes_short_of() {
 }
 
 echo "== migration from a thin pool that fills"
-# The pod takes two and a half minutes to stop: for that long the migration waits for it, and
-# node A keeps the snapshot that the last pass is to start from.
+# The pod takes two and a half minutes to stop. The migration waits for the pod that long, and
+# during this time node A keeps the snapshot that the last pass must start from.
 claim mover thin-small 450Mi
 kubectl cordon "$B" >/dev/null
 mover 150
@@ -597,7 +626,8 @@ migrate squeeze "$B"
 SQUEEZE="$SQUEEZED_PV-copy-$(lvmig '{.metadata.uid}' squeeze | cut -c1-8)"
 check "a migration copies the volume to node B while the pod writes" eventually 180 is = Copied jp '{.status.state}' localcsiagentoperation "$SQUEEZE"
 check "node A keeps the snapshot the copy equals" has "$A" "snap\.$SQUEEZED_PV\.[0-9]+"
-# Written over what the snapshot holds: every block written takes a new one of the pool.
+# The pod overwrites data that the snapshot holds. Every block that it overwrites takes a new
+# block of the pool.
 OVER="$(megabytes_short_of "$A" 96.5)" || OVER=0
 check "the pod can write over enough of its file to fill the pool" test "$OVER" -gt 0 -a "$OVER" -le 200
 kubectl exec "$SQUEEZED_POD" -- sh -c "dd if=/dev/urandom of=/data/big bs=1M count=$OVER conv=notrunc 2>/dev/null && sync" || true
@@ -639,7 +669,7 @@ kubectl delete pod fill late --wait >/dev/null
 kubectl delete pvc fill late --wait >/dev/null
 
 echo "== block volume"
-# block_claim <name> <storage class> <size>
+# block_claim <name> <storage class> <size>: creates a claim with volumeMode Block.
 block_claim() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -648,8 +678,9 @@ metadata: {name: $1}
 spec: {accessModes: [ReadWriteOnce], volumeMode: Block, storageClassName: $2, resources: {requests: {storage: $3}}}
 YAML
 }
-# block_pod_on <name> <claim> <node> [<extra fields of the volume>]: a pod of root with the claim
-# as the device /dev/vol, on the node only. The node of a device is of root, whatever fsGroup says.
+# block_pod_on <name> <claim> <node> [<extra fields of the volume>]: creates a pod that gets the
+# claim as the device /dev/vol and can run only on this node. The pod runs as root, because the
+# device node belongs to root whatever fsGroup is set.
 block_pod_on() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -663,14 +694,17 @@ spec:
   volumes: [{name: data, persistentVolumeClaim: {claimName: $2${4:+, $4}}}]
 YAML
 }
-# tagged_on <node> <volume> <pattern>: the logical volume of the volume has a tag that matches.
+# tagged_on <node> <volume> <pattern>: succeeds when a tag of the logical volume of the volume
+# on the node matches the pattern.
 tagged_on() { lvs_on "$1" lv_tags "vol.$2" | tr ',' '\n' | grep -Eqx -- "$3"; }
-# untagged_on <node> <volume> <pattern>: it has tags, and none of them matches.
+# untagged_on <node> <volume> <pattern>: succeeds when the logical volume has tags and none of
+# them matches the pattern.
 untagged_on() { local tags; tags="$(lvs_on "$1" lv_tags "vol.$2")" && [ -n "$tags" ] && ! tr ',' '\n' <<<"$tags" | grep -Eqx -- "$3"; }
-# device_md5 <pod> <megabytes>: what the first megabytes of the device read as.
+# device_md5 <pod> <megabytes>: prints the md5 of the first megabytes of the device.
 device_md5() { kubectl exec "$1" -- sh -c "dd if=/dev/vol bs=1M count=$2 2>/dev/null | md5sum | cut -d' ' -f1"; }
-# kubelet_metric <node> <series>: the value of a series of the kubelet of the node, which writes
-# it with an exponent. In the C locale: elsewhere awk may read the number up to its point.
+# kubelet_metric <node> <series>: prints the value of a series of the kubelet of the node. The
+# kubelet writes the value with an exponent. awk runs in the C locale, because in another locale
+# it may read the number only up to the decimal point.
 kubelet_metric() { kubectl get --raw "/api/v1/nodes/$1/proxy/metrics" | LC_ALL=C awk -v series="$2" 'index($0, series) == 1 {printf "%.0f\n", $2}'; }
 block_claim raw thin 100Mi
 block_pod_on raw raw "$A"
@@ -721,8 +755,8 @@ check "neither node keeps anything half-done" eventually 90 clean "$RAW_ROAM_PV"
 kubectl delete pod raw-roam --wait >/dev/null
 
 echo "== migration of a block volume under a pod that writes"
-# raw_mover: a Deployment whose pod writes 60 MiB to its device once, and then a counter to one
-# block of it five times a second.
+# raw_mover: creates a Deployment whose pod writes 60 MiB to its device once. Then the pod
+# writes a counter to one block of the device five times a second.
 raw_mover() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
@@ -753,7 +787,8 @@ spec:
       volumes: [{name: data, persistentVolumeClaim: {claimName: raw-mover}}]
 YAML
 }
-# What the pod wrote once, and the counter it writes.
+# raw_blob prints the md5 of the 60 MiB that the pod wrote once. raw_counter prints the counter
+# that the pod keeps writing.
 raw_blob() { mover_sh 'dd if=/dev/vol bs=1M skip=1 count=60 2>/dev/null | md5sum | cut -d" " -f1'; }
 raw_counter() { mover_sh 'dd if=/dev/vol bs=4k skip=20000 count=1 2>/dev/null | head -1'; }
 block_claim raw-mover thin 200Mi
@@ -792,9 +827,10 @@ kubectl uncordon "$B" >/dev/null
 SICK_PV="$(jp '{.spec.volumeName}' pvc sick)"
 kubectl delete pod sick --wait >/dev/null
 check "and leaves it: nothing has its device open" eventually 90 is = "" lvs_on "$A" lv_device_open "vol.$SICK_PV"
-# feature <octal byte>: the highest byte of the incompatible features in the superblock of ext4
-# of the volume. With a bit set there, and the checksum of the superblock as it was, no kernel
-# takes the filesystem, as an older kernel does not take the one of a newer.
+# feature <octal byte>: writes the highest byte of the incompatible feature flags in the ext4
+# superblock of the volume. When a bit is set there and the checksum of the superblock is not
+# updated, no kernel mounts the filesystem. An older kernel refuses a filesystem made by a newer
+# kernel in the same way.
 feature() {
   docker exec "$A" sh -c "printf '\\$1' | dd of='/dev/mapper/${GROUP//-/--}-vol.${SICK_PV//-/--}' bs=1 seek=$((1024 + 0x60 + 3)) conv=notrunc,fsync 2>/dev/null"
 }
@@ -813,7 +849,7 @@ check "node B says that it does not mount the copy of the volume" eventually 180
 sick_snapshots() { lvs_on "$A" lv_name | grep "^snap\.$SICK_PV\." | sort | xargs; }
 SICK_SNAPSHOTS="$(sick_snapshots)" || true
 check "node A has made one snapshot for it" test "$(wc -w <<<"$SICK_SNAPSHOTS")" = 1
-# The agent tries again every 15 seconds.
+# Wait 35 seconds: the agent tries again every 15 seconds.
 sleep 35
 check "and is asked for no other while node B tries its copy again" is = "$SICK_SNAPSHOTS" sick_snapshots
 check "the copy still does not mount" eventually 30 copy_says '^Failed: .* does not mount the copy read-only'
@@ -829,15 +865,16 @@ kubectl delete pvc sick --wait >/dev/null
 check "the volume is removed with its claim" eventually 120 lacks "$A" "vol\.$SICK_PV"
 
 echo "== copies in parts"
-# Four parts of a volume at a time. The driver learns of it with an upgrade, so the checks
-# above ran with one part, which is what a cluster has unless it is told otherwise.
+# The agents now copy four parts of a volume at the same time. The setting is applied with a
+# helm upgrade, so all checks above ran with one part, which is the default of the chart.
 helm upgrade local-path-csi chart --namespace local-path-csi -f "$WORK/values.yaml" -f "$WORK/room.yaml" --set transfer.parallelism=4 >/dev/null || true
 kubectl -n local-path-csi rollout status daemonset/local-path-csi-agent --timeout=240s >/dev/null || true
 kubectl -n local-path-csi rollout status deployment/local-path-csi-controller --timeout=240s >/dev/null || true
 says_parts() { jp '{.status.capabilities}' localpathnode "$1" | grep -q '"parts"'; }
 both_say_parts() { says_parts "$A" && says_parts "$B"; }
 check "the agents of both nodes say that they copy in parts" eventually 60 both_say_parts
-# agent_said <node> <pattern>: a line of the log of the agent of the node matches.
+# agent_said <node> <pattern>: succeeds when a line of the log of the agent of the node matches
+# the pattern.
 agent_said() { local log; log="$(kubectl -n local-path-csi logs "$(agent_of "$1")" -c local-path-csi)" && grep -Eq -- "$2" <<<"$log"; }
 claim mover thin-xfs 400Mi
 kubectl cordon "$B" >/dev/null
@@ -846,7 +883,7 @@ check "a pod of a Deployment writes to a volume of the thin pool of node A" even
 kubectl uncordon "$B" >/dev/null
 WIDE_PV="$(jp '{.spec.volumeName}' pvc mover)"
 check "it has written what the copy is to bring" eventually 60 mover_sh 'test "$(stat -c %s /data/blob)" = 104857600'
-# With the blob of the Deployment, more than three chunks of 64 MiB.
+# Together with the blob of the Deployment this is more than three chunks of 64 MiB.
 check "and more, enough for four parts" mover_sh 'dd if=/dev/urandom of=/data/more bs=1M count=120 2>/dev/null && sync'
 WIDE="$(mover_sh 'cat /data/blob /data/more | md5sum')" || true
 migrate wide "$B"
@@ -869,7 +906,8 @@ claim wide-roam thin-floating 400Mi
 pod_on wide-roam wide-roam "$A"
 check "a pod with a Floating volume of a thin pool starts" running wide-roam
 WIDE_ROAM_PV="$(jp '{.spec.volumeName}' pvc wide-roam)"
-# With modes the kubelet leaves alone, as the volume that follows its pod above.
+# The files get modes that the kubelet does not change, as in the section "thin volume that
+# follows its pod" above.
 pod_sh wide-roam 'umask 002 && cd /data && dd if=/dev/urandom of=blob bs=1M count=150 2>/dev/null && echo payload > file && sync' || true
 BEFORE="$(fingerprint wide-roam)" || true
 WIDE_ROAM="$(pod_sh wide-roam 'md5sum < /data/blob')" || true
@@ -886,8 +924,8 @@ kubectl delete pod wide-roam --wait >/dev/null
 kubectl delete pvc wide-roam --wait >/dev/null
 
 echo "== parts a migration asks for"
-# The agents are set to four parts; a migration that says two is copied in two, the warm copy
-# and the last pass alike.
+# The agents are configured for four parts. A migration that sets parallelism: 2 is copied in
+# two parts, both in the warm copy and in the last pass.
 claim mover thin-xfs 400Mi
 kubectl cordon "$B" >/dev/null
 mover 1
@@ -897,14 +935,16 @@ ASKED_PV="$(jp '{.spec.volumeName}' pvc mover)"
 check "it has written what the copy is to bring" eventually 60 mover_sh 'test "$(stat -c %s /data/blob)" = 104857600'
 check "and more, enough for several parts" mover_sh 'dd if=/dev/urandom of=/data/more bs=1M count=120 2>/dev/null && sync'
 ASKED="$(mover_sh 'cat /data/blob /data/more | md5sum')" || true
-# refused_with <parallelism>: the API server does not take a migration that asks for so many.
+# refused_with <parallelism>: succeeds when the API server rejects a migration with this
+# parallelism and the error names spec.parallelism.
 refused_with() { local said; said="$(migrate out-of-range "$B" "parallelism: $1" 2>&1)" && return 1; grep -q "spec.parallelism" <<<"$said"; }
 check "a migration that asks for no part at all is not taken" refused_with 0
 check "nor one that asks for more than a pass is given out in" refused_with 65
 check "neither was made" gone localvolumemigration out-of-range
 migrate asked "$B" "parallelism: 2"
 check "a migration that asks for two parts succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' asked
-# asked_of <type>: what the operations of that type about the volume carry, one of each kind.
+# asked_of <type>: prints the spec.parallelism of the operations of that type on the volume.
+# Each distinct value is printed once.
 asked_of() { kubectl get localcsiagentoperations -l "local-path-csi.domik.fi/volume=$ASKED_PV" -o jsonpath="{range .items[?(@.spec.type==\"$1\")]}{.spec.parallelism}{\"\n\"}{end}" | sort -u; }
 check "its warm copy carries what it asked for" is = 2 asked_of Copy
 check "and so does its last pass" is = 2 asked_of Sync
@@ -922,7 +962,8 @@ kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || tr
 kubectl delete pvc mover --wait >/dev/null
 
 echo "== thin volume that becomes a volume of a StorageClass of another thin pool"
-# to_class <migration> <claim> <StorageClass> [more of the spec]
+# to_class <migration> <claim> <StorageClass> [more of the spec]: creates a LocalVolumeMigration
+# that changes the StorageClass of the volume of the claim.
 to_class() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: local-path-csi.domik.fi/v1alpha1
@@ -934,11 +975,14 @@ spec:
   ${4:-}
 YAML
 }
-# The pod of the Deployment is ready, on the node its volume was on when the section began.
+# swap_ready: succeeds when the pod of the Deployment is ready on the node where its volume was
+# when the section began.
 swap_ready() { mover_ready_on "$SWAP_NODE"; }
-# in_thin_pool <thin pool>: the logical volume of the volume is of that thin pool of its node.
+# in_thin_pool <thin pool>: succeeds when the logical volume of the volume is in that thin pool
+# of its node.
 in_thin_pool() { test "$(lvs_on "$SWAP_NODE" pool_lv "vol.$SWAP_PV")" = "$1"; }
-# trashed_in <thin pool>: the trash of that thin pool of the node has the volume.
+# trashed_in <thin pool>: succeeds when the volume is in the trash of that thin pool of the
+# node.
 trashed_in() { lvs_on "$SWAP_NODE" lv_name,pool_lv | grep -Eqx -- "trash\.$SWAP_PV\.[0-9]+$1"; }
 claim mover thin 300Mi
 mover 1
@@ -967,7 +1011,7 @@ check "and goes on writing" sh -c "sleep 2; test \"\$(kubectl exec deploy/mover 
 check "the migration says how long the volume could not be mounted" test "$(lvmig '{.status.downtimeSeconds}' swap-small)" -ge 0
 check "the node keeps no copy half-done and no snapshot of the volume" eventually 90 clean "$SWAP_PV" "$SWAP_NODE"
 
-# The way back.
+# Change the StorageClass back.
 to_class swap-thin mover thin
 check "a migration back to the StorageClass of the claim succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' swap-thin
 check "the volume is in the thin pool of before, after two hand overs" is = "thin/thin/$SWAP_NODE/2/Ready" lv '{.spec.storageClass}/{.spec.pool}/{.status.node}/{.status.moves}/{.status.phase}' "$SWAP_PV"
@@ -977,7 +1021,7 @@ check "the pod is back" eventually 180 swap_ready
 check "with every byte" is = "$SWAP_BLOB" mover_sh 'md5sum < /data/blob'
 check "the node keeps no copy half-done and no snapshot of the volume" eventually 90 clean "$SWAP_PV" "$SWAP_NODE"
 
-# A change that is called back.
+# A change of StorageClass that is cancelled.
 mover 60
 check "a pod that takes a minute to stop runs on the node" eventually 180 swap_ready
 to_class swap-late mover thin-small "cutoverTimeout: 15s"
@@ -1011,7 +1055,8 @@ kubectl delete pvc mover --wait >/dev/null
 check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$SWAP_PV"
 
 echo "== volume that goes between a pool of directories and a thin pool, and to another filesystem"
-# A pool of directories on each node, without quotas. The driver learns of it with an upgrade.
+# Each node gets a directory pool without quotas. The driver gets the new pool with a helm
+# upgrade.
 cat >"$WORK/tree.yaml" <<YAML
 pools:
   - {name: thin, backend: thinLvm, volumeGroup: "vg-{node}", thinPool: pool}
@@ -1034,11 +1079,13 @@ kubectl -n local-path-csi rollout status deployment/local-path-csi-controller --
 dirs_ready() { test "$(jp '{.status.pools[?(@.name=="dirs")].state}' localpathnode "$1")" = Ready; }
 both_have_dirs() { dirs_ready "$A" && dirs_ready "$B"; }
 check "the pool of directories is Ready on both nodes" eventually 120 both_have_dirs
-# in_dirs: the volume is a directory of the pool of directories of its node, and no logical volume.
+# in_dirs: succeeds when the volume is a directory in the directory pool of its node and has no
+# logical volume.
 in_dirs() { docker exec "$SWAP_NODE" test -d "/var/lib/local-path-csi-dirs/volumes/$SWAP_PV" && lacks "$SWAP_NODE" "vol\.$SWAP_PV"; }
-# trashed_in_dirs: the trash of the pool of directories of the node has the volume, with its data.
+# trashed_in_dirs: succeeds when the volume is in the trash of the directory pool of the node,
+# with its data, and no longer among the volumes of the pool.
 trashed_in_dirs() { docker exec "$SWAP_NODE" sh -c "test ! -e /var/lib/local-path-csi-dirs/volumes/$SWAP_PV && test -f /var/lib/local-path-csi-dirs/trash/$SWAP_PV.*/data/blob"; }
-# whole_log: every line of the log is whole.
+# whole_log: succeeds when every line of the log is complete.
 whole_log() { mover_sh '! grep -v "^first$" /data/log | grep -qv "[0-9][0-9]:[0-9][0-9]:[0-9][0-9] .* 20[0-9][0-9]$"'; }
 claim mover dirs 300Mi
 mover 1
@@ -1047,12 +1094,13 @@ SWAP_PV="$(jp '{.spec.volumeName}' pvc mover)"
 SWAP_NODE="$(lv '{.status.node}' "$SWAP_PV")"
 check "it has written what the copy is to bring" eventually 60 mover_sh 'test "$(stat -c %s /data/blob)" = 104857600'
 SWAP_BLOB="$(mover_sh 'md5sum < /data/blob')" || true
-# A mode the kubelet leaves alone: with fsGroup it gives the group read and write on every file
-# each time a pod mounts the volume.
+# The file gets a mode that the kubelet does not change. With fsGroup the kubelet adds group
+# read and write to every file each time a pod mounts the volume.
 SWAP_OWNER="$(mover_sh 'chmod 660 /data/blob && stat -c "%u %g %a" /data/blob')" || true
 check "its volume is a directory" in_dirs
 
-# Into the thin pool: a filesystem is made for the copy, and the files go into it.
+# Move the volume into the thin pool. The agent makes a filesystem for the copy and copies the
+# files into it.
 to_class tree-thin mover thin
 SWAP_COPY="$SWAP_PV-copy-$(lvmig '{.metadata.uid}' tree-thin | cut -c1-8)"
 check "a migration copies the directory into a thin pool of its node while the pod writes" eventually 240 is = "Copied/$SWAP_NODE/$SWAP_NODE/thin" jp '{.status.state}/{.spec.node}/{.spec.copy.sourceNode}/{.spec.copy.description.pool}' localcsiagentoperation "$SWAP_COPY"
@@ -1071,8 +1119,9 @@ LINES="$(mover_sh 'wc -l < /data/log')" || LINES=0
 check "and goes on writing" sh -c "sleep 2; test \"\$(kubectl exec deploy/mover -- sh -c 'wc -l < /data/log')\" -gt $LINES"
 check "the node keeps no copy half-done and no snapshot of the volume" eventually 90 clean "$SWAP_PV" "$SWAP_NODE"
 
-# Another filesystem, in the thin pool the volume is in: the files are read from a snapshot of
-# the volume while the pod writes, and from the volume itself once the pod is stopped.
+# Change the filesystem inside the thin pool that the volume is in. While the pod writes, the
+# files are read from a snapshot of the volume. After the pod has stopped, they are read from
+# the volume itself.
 to_class tree-xfs mover thin-xfs
 check "a migration to a StorageClass of another filesystem in the same thin pool succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' tree-xfs
 check "the volume is of that StorageClass, in its thin pool, after two hand overs" is = "thin-xfs/thin/xfs/$SWAP_NODE/2/Ready" lv '{.spec.storageClass}/{.spec.pool}/{.spec.fsType}/{.status.node}/{.status.moves}/{.status.phase}' "$SWAP_PV"
@@ -1086,7 +1135,7 @@ check "the lost+found of the ext4 it was did not come along" mover_sh 'test ! -e
 check "every line of the log is whole" whole_log
 check "the node keeps no copy half-done and no snapshot of the volume" eventually 90 clean "$SWAP_PV" "$SWAP_NODE"
 
-# A change of filesystem that is called back: the copy lies next to the volume, in its thin pool.
+# A change of filesystem that is cancelled. The copy is in the same thin pool as the volume.
 mover 60
 check "a pod that takes a minute to stop runs on the node" eventually 180 swap_ready
 to_class tree-late mover thin "cutoverTimeout: 15s"
@@ -1101,7 +1150,7 @@ check "with its data" is = "$SWAP_BLOB" mover_sh 'md5sum < /data/blob'
 mover 1
 check "a pod that stops at once takes its place" eventually 240 swap_ready
 
-# And out of the thin pool, into a directory again.
+# Move the volume out of the thin pool, into a directory again.
 to_class tree-dirs mover dirs
 check "a migration back to the StorageClass of the pool of directories succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' tree-dirs
 check "the volume is of that StorageClass, with no filesystem of its own, after three hand overs" is = "dirs/dirs//$SWAP_NODE/3/Ready" lv '{.spec.storageClass}/{.spec.pool}/{.spec.fsType}/{.status.node}/{.status.moves}/{.status.phase}' "$SWAP_PV"
@@ -1118,8 +1167,8 @@ kubectl delete pvc mover --wait >/dev/null
 check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$SWAP_PV"
 
 echo "== volume that does not fit into the filesystem of its new StorageClass"
-# 146 MiB of files in a volume of 150 MiB: a directory holds them, and an ext4 made on 150 MiB
-# does not.
+# 146 MiB of files in a volume of 150 MiB. A directory holds them, but an ext4 filesystem made
+# on 150 MiB does not.
 claim mover dirs 150Mi
 mover 1
 check "a pod of a Deployment writes to a volume of a pool of directories" eventually 180 kubectl wait pods -l app=mover --for=condition=Ready --timeout=5s
@@ -1139,9 +1188,10 @@ check "the pod has its data" is = 48234496 mover_sh 'stat -c %s /data/more'
 kubectl delete localvolumemigration tree-full --wait >/dev/null
 
 echo "== volume of more files than the filesystem of its new StorageClass holds"
-# The bytes fit now, and the files do not: an ext4 is made with a number of them to give.
+# The bytes fit now, but the files do not: an ext4 filesystem is made with a fixed number of
+# inodes, and each file takes one.
 check "the pod frees the bytes that did not fit" mover_sh 'rm /data/more && sync'
-# An ext4 of 150 MiB is made with some 38 thousand files to give.
+# An ext4 filesystem of 150 MiB is made with about 38 thousand inodes.
 check "the pod makes more files than an ext4 of the size of the volume holds" mover_sh 'mkdir /data/many && cd /data/many && seq 60000 | xargs touch && sync'
 to_class tree-files mover thin
 check "a migration into a thin pool fails" eventually 300 is = Failed lvmig '{.status.phase}' tree-files
@@ -1159,7 +1209,7 @@ check "the volume is removed when its claim is" eventually 120 gone localpathvol
 
 echo "== claim and PersistentVolume made again for a volume that changed its pool"
 GROUP_KEY="local-path-csi.domik.fi"
-# database <StorageClass>: a StatefulSet whose claim template names the StorageClass.
+# database <StorageClass>: creates a StatefulSet whose claim template names the StorageClass.
 database() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
@@ -1185,10 +1235,11 @@ spec:
 YAML
 }
 db_ready() { kubectl wait pod/db-0 --for=condition=Ready --timeout=5s; }
-# labelled <kind> <name>: the labels of the object that say what its volume is of.
+# labelled <kind> <name>: prints the labels of the object that name the StorageClass and the
+# pool of its volume, as "<storage-class>/<pool>".
 labelled() { jp "{.metadata.labels.${GROUP_KEY//./\\.}/storage-class}/{.metadata.labels.${GROUP_KEY//./\\.}/pool}" "$1" "$2"; }
-# without_database: the StatefulSet, its claim and its PersistentVolume are removed; the
-# PersistentVolume is one that keeps its volume.
+# without_database: deletes the StatefulSet, its claim and its PersistentVolume. The
+# PersistentVolume has the reclaim policy Retain, so the volume itself stays.
 without_database() {
   kubectl delete statefulset db --wait >/dev/null
   kubectl wait pod/db-0 --for=delete --timeout=120s >/dev/null 2>&1 || true
@@ -1205,7 +1256,7 @@ check "a migration makes the volume one of a StorageClass of a thin pool" eventu
 check "the pod is back" eventually 180 db_ready
 check "the claim names the StorageClass of before, and says the one of its volume in labels" eventually 60 is = "dirs thin/thin" sh -c "kubectl get pvc data-db-0 -o 'jsonpath={.spec.storageClassName} '; kubectl get pvc data-db-0 -o 'jsonpath={.metadata.labels.${GROUP_KEY//./\\.}/storage-class}/{.metadata.labels.${GROUP_KEY//./\\.}/pool}'"
 check "and so does the PersistentVolume" eventually 60 is = thin/thin labelled pv "$LINE_PV"
-# The sequence of docs/migration.md, "Make the claim and the PersistentVolume again".
+# These are the steps of docs/migration.md, "Make the claim and the PersistentVolume again".
 kubectl patch pv "$LINE_PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null
 without_database
 check "the volume stays when its objects are removed, a logical volume of the thin pool" sh -c "sleep 5; test \"\$(kubectl get localpathvolume $LINE_PV -o 'jsonpath={.status.phase}/{.spec.storageClass}')\" = Ready/thin"
@@ -1218,7 +1269,7 @@ check "the StatefulSet whose template names the new StorageClass starts" eventua
 check "its claim is of that StorageClass and has the volume of before" is = "thin/$LINE_PV" jp '{.spec.storageClassName}/{.spec.volumeName}' pvc data-db-0
 check "the pod finds its data" is = kept pod_sh db-0 'cat /data/file'
 check "on the filesystem of the thin volume" mounted db-0 '^ext4 rw,'
-# Longer than the controller takes to look at every volume.
+# Wait 15 seconds: this is longer than the controller needs to check every volume.
 sleep 15
 check "the claim needs no labels now" is = "/" labelled pvc data-db-0
 check "nor does the PersistentVolume" is = "/" labelled pv "$LINE_PV"
@@ -1226,8 +1277,8 @@ check "nor does the PersistentVolume" is = "/" labelled pv "$LINE_PV"
 echo "== volume that changed its pool and is brought back from its data"
 without_database
 check "the volume is given to nobody" eventually 60 is = "" lv '{.status.attachedNode}' "$LINE_PV"
-# Removed by force while its agent is stopped: an agent that runs would put its finalizer back,
-# or take the deletion for one that is meant and remove the data.
+# The LocalPathVolume is deleted by force while its agent is paused. A running agent would put
+# its finalizer back, or would treat the deletion as intended and remove the data.
 docker pause "$LINE_NODE" >/dev/null
 kubectl patch localpathvolume "$LINE_PV" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null
 kubectl delete localpathvolume "$LINE_PV" --wait >/dev/null

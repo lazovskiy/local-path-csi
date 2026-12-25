@@ -50,13 +50,13 @@
         "name": "v1alpha1",
         "schema": {
           "openAPIV3Schema": {
-            "description": "One step of work for the agent of one node, created by the controller.",
+            "description": "One task for the agent of one node. The controller creates it.",
             "properties": {
               "spec": {
-                "description": "One step of work for the agent of one node: the controller creates it, the agent does it\nonce and reports in the status. The spec does not change.",
+                "description": "One task for the agent of one node. The controller creates the object. The agent does the\ntask once and reports the result in the status. The spec cannot be changed.",
                 "properties": {
                   "clientRef": {
-                    "description": "The object the work is done for.",
+                    "description": "The object that the task is done for: a `LocalVolumeMigration`, or the `LocalPathVolume`\nitself when the volume moves to the node of its pod.",
                     "properties": {
                       "apiVersion": {
                         "type": "string"
@@ -84,16 +84,16 @@
                     "type": "object"
                   },
                   "copy": {
-                    "description": "What `type: Copy` copies.",
+                    "description": "Parameters of the copy. Set when `type` is `Copy`.",
                     "nullable": true,
                     "properties": {
                       "description": {
-                        "description": "Of a copy that is made on the node of the data, for a volume that changes its\nStorageClass: the volume as it is to be. The copy is made by it, in its pool.",
+                        "description": "The spec that the volume will have after the change. Set only when the volume changes its\nStorageClass and the copy is made on the node that already holds the data. The agent\ncreates the copy according to this spec, in the pool that this spec names.",
                         "nullable": true,
                         "properties": {
                           "accessMode": {
                             "default": "ReadWriteOnce",
-                            "description": "Access mode of the claim a volume was created for.",
+                            "description": "Access mode of the PersistentVolumeClaim: `ReadWriteOnce` or `ReadWriteOncePod`.\nDefault: `ReadWriteOnce`.",
                             "enum": [
                               "ReadWriteOnce",
                               "ReadWriteOncePod"
@@ -101,7 +101,7 @@
                             "type": "string"
                           },
                           "claim": {
-                            "description": "The PersistentVolumeClaim the volume was created for.",
+                            "description": "The PersistentVolumeClaim that the volume was created for.",
                             "nullable": true,
                             "properties": {
                               "name": {
@@ -119,30 +119,30 @@
                           },
                           "deleteGraceSeconds": {
                             "default": 0,
-                            "description": "Seconds a deleted volume is kept in the trash of its pool before its data is removed.",
+                            "description": "How many seconds the driver keeps a deleted volume in the trash of its pool before it\nremoves the data. Default: `0`.",
                             "format": "uint64",
                             "minimum": 0.0,
                             "type": "integer"
                           },
                           "dirMode": {
-                            "description": "Permissions of the volume directory, octal, for example `0770`.",
+                            "description": "Permissions of the root directory of the volume, as an octal string, for example `0770`.",
                             "type": "string"
                           },
                           "fsType": {
-                            "description": "Filesystem of the volume, in a pool that makes one for every volume.",
+                            "description": "Filesystem of the volume, for example `ext4`. Set only in a pool that creates a separate\nfilesystem for every volume.",
                             "nullable": true,
                             "type": "string"
                           },
                           "inodesPerGiB": {
                             "default": 0,
-                            "description": "Files and directories allowed per GiB of size; zero means unlimited.",
+                            "description": "Maximum number of files and directories per GiB of the volume size. `0` means no limit.\nDefault: `0`.",
                             "format": "uint64",
                             "minimum": 0.0,
                             "type": "integer"
                           },
                           "mobility": {
                             "default": "Pinned",
-                            "description": "Whether a volume stays on its node or follows its pod.",
+                            "description": "`Pinned`: the volume stays on its node. `Floating`: the volume moves to the node of its\npod. Default: `Pinned`.",
                             "enum": [
                               "Pinned",
                               "Floating"
@@ -150,33 +150,33 @@
                             "type": "string"
                           },
                           "mountOptions": {
-                            "description": "Mount options of the PersistentVolume, in a pool that mounts a filesystem for every\nvolume.",
+                            "description": "Mount options of the PersistentVolume, for example `[\"noatime\"]`. Used only in a pool\nthat mounts a separate filesystem for every volume.",
                             "items": {
                               "type": "string"
                             },
                             "type": "array"
                           },
                           "node": {
-                            "description": "Node the volume has to be on.",
+                            "description": "Node that the volume must be on. While the volume moves to this node, `status.node`\nstill names the node that holds the data.",
                             "type": "string"
                           },
                           "pool": {
-                            "description": "Pool that holds the volume.",
+                            "description": "Name of the pool that holds the volume, for example `default`.",
                             "type": "string"
                           },
                           "sizeBytes": {
-                            "description": "Size of the volume: the quota limit, or the reservation in a pool without quota.",
+                            "description": "Size of the volume in bytes. In a pool with quota it is the quota limit of the volume.\nIn a pool without quota it is the space that the driver reserves for the volume.",
                             "format": "uint64",
                             "minimum": 0.0,
                             "type": "integer"
                           },
                           "storageClass": {
-                            "description": "StorageClass of the claim.",
+                            "description": "Name of the StorageClass of the PersistentVolumeClaim.",
                             "nullable": true,
                             "type": "string"
                           },
                           "volumeMode": {
-                            "description": "What a pod is given: a filesystem or a block device.",
+                            "description": "What a pod gets: a mounted filesystem (`Filesystem`) or a raw block device (`Block`).\nDefault: `Filesystem`.",
                             "enum": [
                               "Filesystem",
                               "Block",
@@ -194,11 +194,11 @@
                         "type": "object"
                       },
                       "pool": {
-                        "description": "Pool of the volume on both nodes.",
+                        "description": "Name of the pool of the volume. The pool has this name on both nodes.",
                         "type": "string"
                       },
                       "retainForSeconds": {
-                        "description": "How long the copy is kept after it is complete, waiting for the `Sync` of its chain.\nThe room it takes stays reserved until the chain is closed.",
+                        "description": "How many seconds the agent keeps the copy after it is complete, while the copy waits for\nthe `Sync` of its chain. The space for the volume stays reserved on the node until the\nchain is closed.",
                         "format": "uint64",
                         "minimum": 0.0,
                         "type": "integer"
@@ -216,11 +216,11 @@
                     "type": "object"
                   },
                   "node": {
-                    "description": "Node whose agent does the work.",
+                    "description": "Node whose agent does the task.",
                     "type": "string"
                   },
                   "parallelism": {
-                    "description": "How many parts of the volume travel at a time, when who asked for the work said so;\nwhat the agent is configured with when not given.",
+                    "description": "How many parts of the volume are copied at the same time, from 1 to 64. Set only when\nthe creator of the task asked for a value. Default: the value that the agent is\nconfigured with.",
                     "format": "uint32",
                     "maximum": 64.0,
                     "minimum": 1.0,
@@ -228,11 +228,11 @@
                     "type": "integer"
                   },
                   "sync": {
-                    "description": "What `type: Sync` copies.",
+                    "description": "Parameters of the copy. Set when `type` is `Sync`.",
                     "nullable": true,
                     "properties": {
                       "pool": {
-                        "description": "Pool of the volume on both nodes.",
+                        "description": "Name of the pool of the volume. The pool has this name on both nodes.",
                         "type": "string"
                       },
                       "sourceNode": {
@@ -240,7 +240,7 @@
                         "type": "string"
                       },
                       "verify": {
-                        "description": "How a copy tells a file that differs from the one at the source.",
+                        "description": "How the agent decides that a file of the copy differs from the file on the source node.",
                         "enum": [
                           "QuickCheck",
                           "Checksum",
@@ -257,7 +257,7 @@
                     "type": "object"
                   },
                   "type": {
-                    "description": "What an operation does.\n\nThe operations done for one client on one volume at one node are a chain: see\n[`LocalCSIAgentOperation::chain_open`].",
+                    "description": "What the agent does: `Sync`, `Copy` or `Cancel`.",
                     "enum": [
                       "Sync",
                       "Copy",
@@ -267,11 +267,11 @@
                     "type": "string"
                   },
                   "volume": {
-                    "description": "The LocalPathVolume the work is about.",
+                    "description": "Name of the `LocalPathVolume` that the task works on.",
                     "type": "string"
                   },
                   "volumeGeneration": {
-                    "description": "`metadata.generation` of the volume the work is for: a volume whose spec has changed\nsince is not the one the work was asked for.",
+                    "description": "`metadata.generation` of the volume at the moment the task was created. If the spec of\nthe volume has changed since then, the task no longer applies to the volume.",
                     "format": "int64",
                     "type": "integer"
                   }
@@ -292,42 +292,43 @@
                 ]
               },
               "status": {
-                "description": "What the agent that does an operation reports.",
+                "description": "The result of an operation, reported by the agent that does it.",
                 "nullable": true,
                 "properties": {
                   "completedAt": {
-                    "description": "When the copy was complete, RFC 3339.",
+                    "description": "When the copy became complete, RFC 3339.",
                     "format": "date-time",
                     "nullable": true,
                     "type": "string"
                   },
                   "message": {
-                    "description": "Why the copy is not being made, or why the last attempt failed.",
+                    "description": "Why the agent is not copying now, or why the last attempt failed.",
                     "nullable": true,
                     "type": "string"
                   },
                   "reason": {
-                    "description": "Why the last attempt failed, in a word, where the controller acts on it: see the\n`REASON_` constants of an operation.",
+                    "description": "A one-word code for the failure of the last attempt, for example `NoRoom` or `NoFiles`.\nSet only for the failures that the controller reacts to.",
                     "nullable": true,
                     "type": "string"
                   },
                   "receivedBytes": {
-                    "description": "Bytes the copy occupies so far, when the pool accounts them.",
+                    "description": "Bytes that the copy takes on disk so far. Reported only when the pool counts the usage of\nthe copy.",
                     "format": "uint64",
                     "minimum": 0.0,
                     "nullable": true,
                     "type": "integer"
                   },
                   "startedAt": {
-                    "description": "When the agent started on the operation, RFC 3339.",
+                    "description": "When the agent started to work on the operation, RFC 3339.",
                     "format": "date-time",
                     "nullable": true,
                     "type": "string"
                   },
                   "state": {
+                    "description": "State of the operation: `Queued`, `Copying`, `Copied`, `Failed` or `Completed`.",
                     "enum": [
-                      "Copying",
                       "Queued",
+                      "Copying",
                       "Copied",
                       "Failed",
                       "Completed",
@@ -337,12 +338,12 @@
                     "type": "string"
                   },
                   "token": {
-                    "description": "Of a copy that is made as blocks: the snapshot on the node with the data that the copy\nequals, its uuid.",
+                    "description": "Set only for a volume that is copied block by block. The UUID of the snapshot on the source\nnode that the copy is identical to.",
                     "nullable": true,
                     "type": "string"
                   },
                   "verifiedAt": {
-                    "description": "Of a copy that is made as blocks: when the whole of it was compared with that snapshot,\nRFC 3339.",
+                    "description": "Set only for a volume that is copied block by block. When the agent compared the whole\ncopy with that snapshot, RFC 3339.",
                     "format": "date-time",
                     "nullable": true,
                     "type": "string"

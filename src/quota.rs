@@ -1,20 +1,21 @@
 //! Project quota of a volume directory.
 //!
 //! A volume directory gets a project id of its own and the inherit flag, so everything created
-//! below it is charged to that project. The kernel then enforces the limit (for root as well on
-//! XFS) and keeps the usage counters: reading them is one syscall, no tree walk.
+//! below it is charged to that project. The kernel then enforces the limit (on XFS for root as
+//! well) and keeps the usage counters. Reading them takes one syscall and no walk over the tree.
 //!
-//! Limits go through the generic quota commands, which XFS and ext4 both implement, and through
-//! `quotactl_fd` (Linux 5.14): it addresses the filesystem by an open directory, so the block
-//! device does not have to be visible in the container of the agent.
+//! Limits are set with the generic quota commands, which both XFS and ext4 implement. The commands
+//! are sent with `quotactl_fd` (Linux 5.14), which addresses the filesystem by an open directory.
+//! So the block device does not have to be visible in the container of the agent.
 
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-// The numbers of the ioctls below are written out as the architectures the driver is built for
-// encode them; some others put the direction of an ioctl into other bits.
+// The ioctl numbers below are written as x86_64 and aarch64 encode them: these are the
+// architectures the driver is built for. Some other architectures put the direction of an ioctl
+// into other bits.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("the ioctl numbers of the quota module are those of x86_64 and aarch64");
 
@@ -27,7 +28,7 @@ const Q_GETQUOTA: u32 = 0x80_0007;
 const Q_SETQUOTA: u32 = 0x80_0008;
 const QIF_BLIMITS: u32 = 1;
 const QIF_ILIMITS: u32 = 4;
-/// Block limits of the generic quota interface are counted in units of this size.
+/// The generic quota interface counts block limits in units of this many bytes.
 const QUOTA_BLOCK: u64 = 1024;
 
 /// `struct fsxattr` of linux/fs.h.
@@ -57,15 +58,15 @@ struct DqBlk {
     valid: u32,
 }
 
-/// Project of a file or directory.
+/// The project of a file or of a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Project {
     pub id: u32,
-    /// New entries of the directory get the same project.
+    /// Whether new entries of the directory get the same project.
     pub inherit: bool,
 }
 
-/// Hard limits of a project; zero means unlimited.
+/// Hard limits of a project. Zero means unlimited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Limits {
     pub bytes: u64,
@@ -73,13 +74,14 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The limits as the quota keeps them: the bytes rounded up to the quota block.
+    /// Returns the limits as the quota stores them: the bytes are rounded up to a whole quota
+    /// block.
     pub fn as_kept(self) -> Self {
         Self { bytes: self.bytes.div_ceil(QUOTA_BLOCK).saturating_mul(QUOTA_BLOCK), ..self }
     }
 }
 
-/// Limits and current usage of a project; a zero limit means unlimited.
+/// Limits and current usage of a project. A zero limit means unlimited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {
     pub limit_bytes: u64,
@@ -90,7 +92,8 @@ pub struct Usage {
 
 fn get_attr(file: &File) -> io::Result<FsXAttr> {
     let mut attr = FsXAttr::default();
-    // SAFETY: the ioctl fills a `struct fsxattr`, and `attr` is one that lives across the call.
+    // SAFETY: the ioctl fills a `struct fsxattr` through the pointer. `attr` has that layout and
+    // lives across the call.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FSGETXATTR as _, &mut attr as *mut FsXAttr) };
     if rc == 0 { Ok(attr) } else { Err(io::Error::last_os_error()) }
 }
@@ -101,7 +104,7 @@ pub fn project(path: &Path) -> io::Result<Project> {
     Ok(Project { id: attr.projid, inherit: attr.xflags & FS_XFLAG_PROJINHERIT != 0 })
 }
 
-/// Puts `path` into project `id`. A directory also gets the inherit flag; a file does not:
+/// Puts `path` into project `id`. A directory also gets the inherit flag. A file does not, because
 /// ext4 rejects the flag on anything but a directory.
 pub fn set_project(path: &Path, id: u32) -> io::Result<()> {
     let file = File::open(path)?;
@@ -110,7 +113,8 @@ pub fn set_project(path: &Path, id: u32) -> io::Result<()> {
     if file.metadata()?.is_dir() {
         attr.xflags |= FS_XFLAG_PROJINHERIT;
     }
-    // SAFETY: the ioctl reads a `struct fsxattr`, and `attr` is one that lives across the call.
+    // SAFETY: the ioctl reads a `struct fsxattr` through the pointer. `attr` has that layout and
+    // lives across the call.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FSSETXATTR as _, &attr as *const FsXAttr) };
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
@@ -118,8 +122,8 @@ pub fn set_project(path: &Path, id: u32) -> io::Result<()> {
 fn quotactl(command: u32, filesystem: &Path, project: u32, block: &mut DqBlk) -> io::Result<()> {
     let directory = File::open(filesystem)?;
     let command = (command << 8) | PRJQUOTA;
-    // SAFETY: quotactl_fd takes a descriptor, two integers and a pointer to a `struct if_dqblk`;
-    // `directory` and `block` outlive the call.
+    // SAFETY: quotactl_fd takes a descriptor, two integers and a pointer to a `struct if_dqblk`.
+    // `block` has that layout, and `directory` and `block` outlive the call.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_quotactl_fd,

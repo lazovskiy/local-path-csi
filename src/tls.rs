@@ -1,4 +1,4 @@
-//! TLS of the driver: the agents of two nodes prove who they are to each other.
+//! TLS of the driver: the agents of two nodes prove their identity to each other.
 
 use std::sync::Arc;
 
@@ -16,21 +16,22 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Name the agents put into their certificates and ask each other for. It identifies nobody:
-/// an agent is recognised by its whole certificate.
+/// The name that the agents put into their certificates and ask each other for. It identifies
+/// nobody: an agent is recognised by its whole certificate.
 pub const AGENT_NAME: &str = "local-path-csi-agent";
 
-/// Tells whether a certificate (DER) is the one of an agent of the cluster. Asked in the
-/// handshake: a client it does not know gets no further.
+/// Returns whether a certificate (DER) is the one of an agent of the cluster. It is called in the
+/// handshake: a client with a certificate that it does not know is rejected there.
 pub type Admits = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
-/// The first certificate of a PEM text.
+/// Returns the first certificate of a PEM text, or `None` when the text has none.
 pub fn certificate(pem: &str) -> Option<CertificateDer<'static>> {
     CertificateDer::from_pem_slice(pem.as_bytes()).ok()
 }
 
-/// Key and self-signed certificate of an agent. Made anew every time the agent starts and
-/// published in the LocalPathNode of its node: nothing is stored and nothing has to be renewed.
+/// The key and the self-signed certificate of an agent. They are generated every time the agent
+/// starts, and the certificate is published in the LocalPathNode of its node. Nothing is stored,
+/// and nothing has to be renewed.
 pub struct Identity {
     certificate_pem: String,
     certificate: CertificateDer<'static>,
@@ -58,9 +59,9 @@ impl Identity {
         PrivateKeyDer::Pkcs8(self.key.clone_key())
     }
 
-    /// For the side that serves volumes. A client must present a certificate `admits` knows:
-    /// the handshake ends there for anybody else. Which agent it is, the caller decides after
-    /// the handshake, when the client has named its node.
+    /// Builds the TLS configuration of the side that serves volumes. A client must present a
+    /// certificate that `admits` accepts. For anybody else the handshake fails. The caller decides
+    /// which agent the client is after the handshake, when the client has named its node.
     pub fn server_config(&self, admits: Admits) -> Result<Arc<ServerConfig>, Error> {
         let verifier = Arc::new(Pinned { expected: None, admits: Some(admits), provider: provider() });
         let config = ServerConfig::builder_with_provider(provider())
@@ -70,8 +71,8 @@ impl Identity {
         Ok(Arc::new(config))
     }
 
-    /// For the side that fetches a volume: the server must present exactly `peer_pem`, the
-    /// certificate its LocalPathNode shows.
+    /// Builds the TLS configuration of the side that fetches a volume. The server must present
+    /// exactly `peer_pem`, the certificate that its LocalPathNode shows.
     pub fn client_config(&self, peer_pem: &str) -> Result<Arc<ClientConfig>, Error> {
         let expected = certificate(peer_pem).ok_or("the certificate of the peer is not a PEM certificate")?;
         let verifier = Arc::new(Pinned { expected: Some(expected), admits: None, provider: provider() });
@@ -84,12 +85,13 @@ impl Identity {
     }
 }
 
-/// Accepts a peer by its whole certificate instead of a chain to an authority. The handshake
-/// signature is verified as usual: the peer owns the key of the certificate it presents.
+/// Accepts a peer by its whole certificate instead of a chain to a certificate authority. The
+/// handshake signature is verified as usual. It proves that the peer owns the key of the
+/// certificate that it presents.
 struct Pinned {
-    /// The only certificate a server may present; `None` on the serving side.
+    /// The only certificate that a server may present. `None` on the serving side.
     expected: Option<CertificateDer<'static>>,
-    /// The certificates a client may present; `None` on the fetching side.
+    /// Decides which certificates a client may present. `None` on the fetching side.
     admits: Option<Admits>,
     provider: Arc<CryptoProvider>,
 }

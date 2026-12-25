@@ -1,15 +1,19 @@
-//! Leader election through a `coordination.k8s.io` Lease, after the `leaderelection` package of
-//! client-go: the candidates poll the Lease every retry period; a Lease whose holder has not
-//! renewed it for its lease duration (measured by the local clock, from the moment the record
-//! was last seen to change) can be taken over; a leader that fails to renew for the renew
-//! deadline gives up. Unlike client-go there is no optimistic fast path: every attempt reads
-//! the Lease and writes it with the read `resourceVersion`, so a lost race ends in 409 and is
-//! retried on the next tick.
+//! Leader election through a `coordination.k8s.io` Lease. It follows the `leaderelection` package
+//! of client-go:
 //!
-//! What the leader does it does with writes that carry a condition, so two replicas that both
-//! take themselves for the leader for a moment undo nothing of each other. That is why a leader
-//! that has lost the Lease stands for it again instead of ending the process, which serves CSI
-//! calls as well.
+//! - The candidates poll the Lease every retry period.
+//! - A candidate may take over a Lease whose holder has not renewed it for its lease duration. The
+//!   duration is measured by the local clock, from the moment the candidate last saw the record
+//!   change.
+//! - A leader that fails to renew the Lease within the renew deadline gives up leadership.
+//!
+//! Unlike client-go there is no optimistic fast path. Every attempt reads the Lease and writes it
+//! with the `resourceVersion` that it read, so a lost race ends in 409 and is retried on the next
+//! tick.
+//!
+//! Every write of the leader carries a condition. So two replicas that both consider themselves the
+//! leader for a moment do not undo each other's work. That is why a leader that has lost the Lease
+//! tries to get it again and does not end the process: the process serves CSI calls as well.
 
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -21,11 +25,12 @@ use kube::Client;
 use kube::api::{Api, PostParams};
 use tokio::sync::watch;
 
-/// client-go defaults, as used by the Kubernetes controllers.
+/// The timings of the election. The defaults are those of client-go, as the Kubernetes controllers
+/// use them.
 #[derive(Clone, Debug)]
 pub struct Timings {
-    /// How long a candidate waits after the last change of the Lease it has seen before it takes
-    /// the Lease over. Written to the Lease as `leaseDurationSeconds` (whole seconds).
+    /// How long a candidate waits after the last change of the Lease that it has seen, before it
+    /// takes the Lease over. It is written to the Lease as `leaseDurationSeconds` (whole seconds).
     pub lease_duration: Duration,
     /// How long the leader keeps trying to renew before it gives up leadership.
     pub renew_deadline: Duration,
@@ -55,7 +60,8 @@ pub struct Elector {
     api: Api<Lease>,
     lease: LeaseRef,
     timings: Timings,
-    /// The last Lease spec seen, and when it was first seen in this form.
+    /// The last Lease spec that this process has seen. `observed_at` is the moment when the process
+    /// first saw the spec in this form.
     observed: Option<LeaseSpec>,
     observed_at: Instant,
 }
@@ -66,19 +72,20 @@ impl Elector {
         Elector { api, lease, timings, observed: None, observed_at: Instant::now() }
     }
 
-    /// Whether the last observed record names this process as the holder.
+    /// Returns whether the last observed record names this process as the holder.
     pub fn is_leader(&self) -> bool {
         self.observed.as_ref().and_then(|s| s.holder_identity.as_deref()) == Some(self.lease.identity.as_str())
     }
 
-    /// `isLeaseValid`: the observed record has not expired by the local clock. The duration is
-    /// the one written by its holder.
+    /// `isLeaseValid` of client-go. Returns whether the observed record has not expired by the
+    /// local clock. The duration is the one that its holder wrote.
     fn observed_lease_valid(&self, now: Instant) -> bool {
         let secs = self.observed.as_ref().and_then(|s| s.lease_duration_seconds).unwrap_or(0).max(0) as u64;
         self.observed_at + Duration::from_secs(secs) > now
     }
 
-    /// A record read from the API server: the observation time moves only when it changed.
+    /// Stores a record that was read from the API server. The observation time changes only when
+    /// the record has changed.
     fn observe_remote(&mut self, spec: LeaseSpec) {
         if self.observed.as_ref() != Some(&spec) {
             self.observed = Some(spec);
@@ -86,7 +93,7 @@ impl Elector {
         }
     }
 
-    /// A record this process has just written.
+    /// Stores a record that this process has just written.
     fn observe_own(&mut self, spec: LeaseSpec) {
         self.observed = Some(spec);
         self.observed_at = Instant::now();
@@ -104,7 +111,8 @@ impl Elector {
         }
     }
 
-    /// `tryAcquireOrRenew`: one attempt; `true` when this process holds the Lease afterwards.
+    /// `tryAcquireOrRenew` of client-go. Makes one attempt and returns `true` when this process
+    /// holds the Lease after it.
     pub async fn try_acquire_or_renew(&mut self) -> bool {
         let name = self.lease.name.clone();
         let now = MicroTime(Timestamp::now());
@@ -162,9 +170,9 @@ impl Elector {
         }
     }
 
-    /// `release`: a leader that stops writes the Lease without a holder, so the next candidate
-    /// has it at its next attempt and not a lease duration later. A Lease that names another
-    /// holder by now is left alone.
+    /// `release` of client-go. A leader that stops writes the Lease without a holder. The next
+    /// candidate then gets the Lease at its next attempt, and not a lease duration later. A Lease
+    /// that names another holder by now is not changed.
     pub async fn release(&mut self) {
         if !self.is_leader() {
             return;
@@ -198,9 +206,10 @@ impl Elector {
     }
 }
 
-/// Stands for the Lease until `stopping` ends. `leading` is `true` while this process holds the
-/// Lease: from the attempt that got it until one that came a renew deadline after the last
-/// that renewed it. A leader that is told to stop gives the Lease up before this returns.
+/// Tries to get and keep the Lease until `stopping` completes. `leading` is `true` while this
+/// process holds the Lease: from the attempt that got it until an attempt that comes a renew
+/// deadline after the last successful renewal. A leader that is told to stop releases the Lease
+/// before this function returns.
 pub async fn run(
     client: Client,
     lease: LeaseRef,
@@ -235,7 +244,8 @@ pub async fn run(
                 }
                 _ = tick.tick() => {}
             }
-            // Not past the deadline: one attempt may hang for the rest of it, no longer.
+            // While the deadline has not passed, one attempt may take the rest of it, and no
+            // longer.
             let remaining = timings.renew_deadline.saturating_sub(renewed.elapsed());
             if !remaining.is_zero()
                 && matches!(tokio::time::timeout(remaining, elector.try_acquire_or_renew()).await, Ok(true))

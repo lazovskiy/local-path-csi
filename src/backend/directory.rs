@@ -1,4 +1,5 @@
-//! A pool whose volumes are directories, limited by project quota: see [`crate::volumes`].
+//! A pool whose volumes are directories. A project quota limits the size of each volume. See
+//! [`crate::volumes`].
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,8 @@ use crate::{agent, api, config, pool, quota, volumes};
 
 pub struct Directory {
     pool: config::Pool,
-    /// All pools of the node: project ids are unique across them, two pools may share a
-    /// filesystem.
+    /// All pools of the node. Project ids must be unique across all of them, because two pools may
+    /// be on the same filesystem.
     all: Arc<[config::Pool]>,
     project_id_base: u32,
 }
@@ -21,8 +22,8 @@ impl Directory {
     }
 }
 
-/// Whether `path` is a directory. `Err` only when that cannot be told: a path that is missing,
-/// or that goes through something that is no directory, is not one.
+/// Returns whether `path` is a directory. Returns `Ok(false)` when the path does not exist, or when
+/// a part of the path is not a directory. Returns `Err` only when the check itself fails.
 fn is_directory(path: &Path) -> io::Result<bool> {
     match std::fs::metadata(path) {
         Ok(metadata) => Ok(metadata.is_dir()),
@@ -131,7 +132,8 @@ impl Backend for Directory {
 mod tests {
     use super::*;
 
-    /// A pool without quota works on any filesystem, the one of the temporary directory included.
+    /// Creates a pool without quota in the temporary directory. Such a pool works on any
+    /// filesystem.
     fn plain(test: &str) -> Directory {
         let path = std::env::temp_dir().join(format!("local-path-csi-directory-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -160,7 +162,7 @@ mod tests {
     #[test]
     fn pool_that_cannot_be_read_does_not_say_the_volume_is_gone() {
         use std::os::unix::fs::PermissionsExt;
-        // Root reads a directory whatever its permissions say.
+        // Root can read a directory whatever its permissions are, so the test cannot run as root.
         if rustix::process::geteuid().is_root() {
             return;
         }

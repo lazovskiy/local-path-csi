@@ -1,4 +1,5 @@
-//! Creating and deleting a volume: the controller records what it wants and waits for the agent.
+//! Creating and deleting a volume. The controller writes the request into a `LocalPathVolume` and
+//! waits until the agent of the node has done the work.
 
 use tokio::time::Instant;
 use tonic::Status;
@@ -9,18 +10,20 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 
 use crate::{api, csi, events, store, volumes};
 
-/// Whether the agent of the node that holds the volume has made it what its spec says.
+/// Returns `true` when the agent of the node that holds the volume has applied the current spec of
+/// the volume. Fails with `ABORTED` when the volume was deleted, and with `DATA_LOSS` when the
+/// agent reports that the volume directory is lost.
 pub(super) fn ready(volume: Option<&api::LocalPathVolume>) -> Result<bool, Status> {
     let Some(volume) = volume else { return Err(Status::aborted("the volume was deleted while it was being created")) };
     if let Some(condition) = volume.condition(api::READY) {
         return ready_by(volume, condition);
     }
-    // An agent of an earlier version writes no condition: its phase and the size it has applied
-    // are what there is.
+    // An agent of an older version writes no `Ready` condition. For such an agent the controller
+    // uses `status.phase` and the size that the agent has applied (`capacity_bytes`).
     let Some(status) = &volume.status else { return Ok(false) };
     match status.phase {
-        // A volume that was brought back is in place as well: its agent writes `Ready` once it
-        // sees that the volume is approved, and a pod may ask before that.
+        // A restored volume (`Orphaned`) also counts as ready. Its agent writes `Ready` only after
+        // it sees that the volume is approved, and a pod may ask for the volume before that.
         Some(api::Phase::Ready | api::Phase::Orphaned) => {
             Ok(status.capacity_bytes.is_some_and(|applied| applied >= volume.spec.size_bytes))
         }
@@ -31,9 +34,9 @@ pub(super) fn ready(volume: Option<&api::LocalPathVolume>) -> Result<bool, Statu
     }
 }
 
-/// `ready` by the condition of the agent. The condition names the generation of the volume it
-/// is about: what an agent said of a volume before its spec was changed says nothing of the
-/// volume as it has to be now.
+/// Does the work of `ready` from the `Ready` condition that the agent wrote. The condition counts
+/// only when its `observedGeneration` equals the generation of the volume. A condition that the
+/// agent wrote before the spec changed says nothing about the current spec.
 fn ready_by(volume: &api::LocalPathVolume, condition: &Condition) -> Result<bool, Status> {
     let of_this_spec = condition.observed_generation.is_some_and(|seen| Some(seen) == volume.metadata.generation);
     match (condition.status.as_str(), condition.reason.as_str()) {
@@ -41,20 +44,21 @@ fn ready_by(volume: &api::LocalPathVolume, condition: &Condition) -> Result<bool
             let gone = Some(condition.message.clone()).filter(|message| !message.is_empty());
             Err(Status::data_loss(gone.unwrap_or_else(|| "the volume directory is gone".into())))
         }
-        // A volume that was brought back is in place as well, as above.
+        // A restored volume that waits for approval also counts as ready, as in `ready`.
         ("True", _) | ("False", api::REASON_AWAITING_APPROVAL) => Ok(of_this_spec),
         _ => Ok(false),
     }
 }
 
-/// The volume, once the agent of its node has made it what its spec says: what `wait_for` waits
-/// for when a volume is created or resized.
+/// Returns the volume when the agent of its node has applied the current spec, and `None` until
+/// then. `wait_for` uses it to wait for a volume that is created or resized.
 pub(super) fn when_ready(volume: Option<&api::LocalPathVolume>) -> Result<Option<api::LocalPathVolume>, Status> {
     Ok(if ready(volume)? { volume.cloned() } else { None })
 }
 
 impl<S: store::Store> ControllerService<S> {
-    /// Polls the volume until `done` has something to return, for at most `self.wait`.
+    /// Polls the volume until `done` returns a value, and returns that value. Fails with `ABORTED`
+    /// after `self.wait`.
     pub(super) async fn wait_for<T>(
         &self,
         name: &str,
@@ -77,8 +81,9 @@ impl<S: store::Store> ControllerService<S> {
         }
     }
 
-    /// Records the volume a request asks for, unless it is recorded already, and waits for the
-    /// agent of its node to make the directory. Returns the volume under its name.
+    /// Creates the `LocalPathVolume` that the request describes, unless it already exists, and
+    /// waits until the agent of its node has created the directory. Returns the name of the volume
+    /// and the volume.
     pub(super) async fn create(
         &self,
         request: csi::CreateVolumeRequest,
@@ -95,8 +100,8 @@ impl<S: store::Store> ControllerService<S> {
             size_bytes,
             request::access_mode(&request.volume_capabilities),
         )?;
-        // What else a volume may be asked for depends on how its pool keeps volumes, and that
-        // is what the agent of the node reports.
+        // What else the request may ask for depends on the backend of the pool. The agent of the
+        // node reports the backend.
         let reported = self.store.node(&spec.node).await?;
         let pools = reported.as_ref().and_then(|node| node.status.as_ref()).map(|status| status.pools.as_slice());
         let pool = pools.unwrap_or_default().iter().find(|pool| pool.name == spec.pool);
@@ -105,7 +110,8 @@ impl<S: store::Store> ControllerService<S> {
             spec.storage_class = self.store.claim_storage_class(&claim.namespace, &claim.name).await?;
         }
         let name = request.name;
-        // The name is a part of the label the nodes of the volume carry.
+        // The name of the volume is a part of the node label of the volume, so it must be valid
+        // there.
         if !crate::placement_name(&name) {
             return Err(Status::invalid_argument(format!(
                 "volume name {name:?} cannot be a part of a node label: at most 63 letters, digits, '-', '_' and '.', a letter or a digit first and last"
@@ -114,7 +120,8 @@ impl<S: store::Store> ControllerService<S> {
 
         match self.store.volume(&name).await? {
             Some(existing) => {
-                // A retry of the same request; anything else under this name is a conflict.
+                // A volume with this name exists. With the same spec (the node is not compared)
+                // this is a retry of the same request. With another spec it is a conflict.
                 let same =
                     api::LocalPathVolumeSpec { node: existing.spec.node.clone(), ..spec.clone() } == existing.spec;
                 if !same {
@@ -137,14 +144,15 @@ impl<S: store::Store> ControllerService<S> {
                 self.store.create_volume(&name, spec.clone()).await?;
             }
         }
-        // Also repairs a volume whose creation was interrupted before its node was recorded.
+        // Record the node that holds the data in `status.node`. This also repairs a volume whose
+        // creation was interrupted before `status.node` was written.
         let current = self.store.volume(&name).await?;
         if let Some(current) = current.filter(|v| v.status.as_ref().and_then(|s| s.node.as_ref()).is_none()) {
             self.store.set_data_node(&name, &current.spec.node).await?;
         }
 
-        // Before the answer: the scheduler binds the pod only to a node that the new
-        // PersistentVolume lets it go to, and that is a node with the label.
+        // Label the node before the answer is sent. The scheduler binds the pod only to a node that
+        // the new PersistentVolume allows, and that is a node with the label of the volume.
         let node = self.store.volume(&name).await?.map(|volume| volume.data_node().to_string());
         if let Some(node) = node {
             self.admit_to(&name, &node).await?;
@@ -154,18 +162,22 @@ impl<S: store::Store> ControllerService<S> {
         Ok((name, volume))
     }
 
-    /// Asks for the removal of a volume and waits until its data is gone.
+    /// Deletes the `LocalPathVolume` and waits until the agent has removed its data. Fails with
+    /// `FAILED_PRECONDITION` while a migration works on the volume, and with `ABORTED` when the
+    /// agent has not removed the data in time.
     pub(super) async fn delete(&self, name: &str) -> Result<(), Status> {
         let Some(volume) = self.store.volume(name).await? else {
             return Ok(());
         };
-        // Its data is in two pools, and which one is the volume the migration decides.
+        // While the volume changes its StorageClass, its data is in two pools. Only the migration
+        // decides which of the two copies is the volume.
         if let Some(why) = self.changing_class(&volume).await? {
             return Err(Status::failed_precondition(format!(
                 "volume {name} {why}: it is deleted once the migration is over"
             )));
         }
-        // Its data is on two nodes, and which one is the volume the migration decides.
+        // While a migration moves the volume, its data is on two nodes. Only the migration decides
+        // which of the two copies is the volume.
         if let Some(migration) = self.migration_of(&volume).await? {
             let client = &migration.spec.client_ref;
             return Err(Status::failed_precondition(format!(
@@ -175,8 +187,9 @@ impl<S: store::Store> ControllerService<S> {
         }
         tracing::info!(volume = %name, "deleting volume");
         self.store.delete_volume(name).await?;
-        // A node that left the cluster for good has no agent to remove the data. Should the node
-        // come back, its agent finds the directory and brings the volume back.
+        // A node that was removed from the cluster has no agent that could remove the data, so the
+        // controller deletes the volume without it. If the node returns, its agent finds the
+        // directory and restores the volume.
         let node = volume.data_node();
         if !self.store.node_exists(node).await? {
             tracing::warn!(volume = %name, %node, "the node is gone from the cluster: the volume is deleted without removing its data");

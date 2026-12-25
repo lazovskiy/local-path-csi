@@ -1,5 +1,5 @@
-//! Mounts of volumes at the paths the kubelet gives to pods: bind mounts of volume directories,
-//! and mounts of the filesystems of volumes that are block devices.
+//! Mounts of volumes at the paths that the kubelet gives to pods: bind mounts of volume
+//! directories, and mounts of the filesystems of volumes that are block devices.
 
 use std::io;
 use std::path::Path;
@@ -7,8 +7,8 @@ use std::path::Path;
 use rustix::io::Errno;
 use rustix::mount::{MountFlags, UnmountFlags};
 
-/// Bind-mounts directory `source` onto directory `target`. The mount is there as it was asked
-/// for, or it is not there.
+/// Bind-mounts the directory `source` onto the directory `target`. When the function returns, the
+/// mount either exists exactly as requested or does not exist.
 pub fn bind(source: &Path, target: &Path, read_only: bool) -> io::Result<()> {
     bind_in_steps(
         read_only,
@@ -18,9 +18,10 @@ pub fn bind(source: &Path, target: &Path, read_only: bool) -> io::Result<()> {
     )
 }
 
-/// The kernel ignores MS_RDONLY on the bind itself, so a read-only mount takes two calls, and
-/// the second may fail. The mount of the first is then writable: left in place, it would be
-/// taken for the one that was asked for by the next call that finds the path mounted.
+/// Runs the steps of a bind mount. The kernel ignores MS_RDONLY on the bind itself, so a read-only
+/// mount takes two calls: `bind` and `protect`. The second call may fail, and the mount of the
+/// first call is then writable. If it stayed, the next call that finds the path mounted would take
+/// it for the requested mount. So `undo` removes it.
 fn bind_in_steps(
     read_only: bool,
     bind: impl FnOnce() -> io::Result<()>,
@@ -45,16 +46,16 @@ pub fn set_read_only(target: &Path, read_only: bool) -> io::Result<()> {
     Ok(rustix::mount::mount_remount(target, MountFlags::BIND | protection, "")?)
 }
 
-/// Mount options as the kernel takes them: the ones of a mount point as flags, the ones of the
-/// filesystem as text.
+/// Mount options in the form the kernel takes them: the options of a mount point as flags, the
+/// options of the filesystem as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// What holds for one mount point of a filesystem: `noatime`, `nodev` and the like.
+    /// The options that apply to one mount point of a filesystem: `noatime`, `nodev` and similar.
     pub flags: MountFlags,
-    /// What the filesystem is told, separated by commas. It holds for every mount point, and is
-    /// decided by the first mount.
+    /// The options that are passed to the filesystem, separated by commas. They apply to every
+    /// mount point of the filesystem, and the first mount decides them.
     pub data: String,
-    /// `ro` was among the options.
+    /// Whether `ro` was among the options.
     pub read_only: bool,
 }
 
@@ -64,12 +65,12 @@ impl Default for Options {
     }
 }
 
-/// Sorts mount options the way `mount(8)` does: the kernel takes the ones of a mount point as
-/// flags and knows nothing of their names.
+/// Splits mount options the way `mount(8)` does. The kernel takes the options of a mount point as
+/// flags and does not know their names.
 pub fn options<S: AsRef<str>>(options: &[S]) -> Options {
     let mut sorted = Options::default();
     let mut data: Vec<&str> = Vec::new();
-    // One entry of a list may carry several options: `mountOptions: ["noatime,nodiratime"]`.
+    // One entry of the list may contain several options: `mountOptions: ["noatime,nodiratime"]`.
     for option in options.iter().flat_map(|entry| entry.as_ref().split(',')).filter(|option| !option.is_empty()) {
         let (flag, set) = match option {
             "ro" => {
@@ -111,24 +112,23 @@ pub fn options<S: AsRef<str>>(options: &[S]) -> Options {
     sorted
 }
 
-/// Mounts the filesystem of `device` at directory `target`, writable unless the flags of
-/// `options` say otherwise. The filesystem may be
-/// mounted elsewhere already: the mount then shows the same one, and `options.data` is not
-/// looked at by the kernel.
+/// Mounts the filesystem of `device` at the directory `target`. The mount is writable unless the
+/// flags of `options` say otherwise. The filesystem may already be mounted elsewhere. The new mount
+/// then shows the same filesystem, and the kernel ignores `options.data`.
 pub fn filesystem(device: &Path, target: &Path, fs_type: &str, options: &Options) -> io::Result<()> {
     let data = std::ffi::CString::new(options.data.as_str())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a mount option has a zero byte in it"))?;
     Ok(rustix::mount::mount(device, target, fs_type, options.flags, data.as_c_str())?)
 }
 
-/// Makes the mount at `target` read-only, or writable again, with `flags` for its other
-/// options: a remount sets them all anew. The filesystem stays as it is for its other mounts.
+/// Makes the mount at `target` read-only, or writable again. `flags` are its other options: a
+/// remount sets all of them anew. The other mounts of the filesystem do not change.
 pub fn protect(target: &Path, flags: MountFlags, read_only: bool) -> io::Result<()> {
     let protection = if read_only { MountFlags::RDONLY } else { MountFlags::empty() };
     Ok(rustix::mount::mount_remount(target, MountFlags::BIND | flags | protection, "")?)
 }
 
-/// Unmounts `target`. A path that is not mounted, or does not exist, is already unmounted.
+/// Unmounts `target`. A path that is not mounted, or does not exist, counts as unmounted.
 pub fn unmount(target: &Path) -> io::Result<()> {
     match rustix::mount::unmount(target, UnmountFlags::empty()) {
         Ok(()) | Err(Errno::INVAL | Errno::NOENT) => Ok(()),
@@ -142,8 +142,8 @@ mod tests {
 
     use super::*;
 
-    /// Runs the steps of a bind with a second step that ends as `protected` says, and returns
-    /// the result with the steps that were taken.
+    /// Runs the steps of a bind mount. The second step returns `protected`, and the step that
+    /// removes the mount returns `undone`. Returns the result and the names of the steps that ran.
     fn steps(
         read_only: bool,
         protected: io::Result<()>,
@@ -171,7 +171,8 @@ mod tests {
         assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM), "the error is the one of the remount");
         assert_eq!(taken, ["bind", "protect", "undo"]);
 
-        // Nothing more can be done when the mount does not go away either: both reasons are told.
+        // When the mount cannot be removed either, nothing more can be done: the error has both
+        // reasons.
         let (result, taken) = steps(true, refused(), Err(io::Error::from_raw_os_error(libc::EBUSY)));
         let error = result.unwrap_err().to_string();
         assert!(error.contains("could not be removed"), "{error}");
@@ -185,7 +186,7 @@ mod tests {
         assert_eq!(sorted.data, "discard,commit=30");
         assert!(!sorted.read_only);
 
-        // The later of two that contradict each other wins, as with mount(8).
+        // When two options contradict each other, the later one wins, as with mount(8).
         assert_eq!(options(&["noatime", "atime"]).flags, MountFlags::empty());
         assert!(options(&["rw", "ro"]).read_only);
         assert!(!options(&["ro", "rw"]).read_only);

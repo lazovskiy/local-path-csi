@@ -1,4 +1,4 @@
-//! Serves gRPC services on the Unix socket the CSI sidecars and the kubelet connect to.
+//! Serves gRPC services on the Unix socket that the CSI sidecars and the kubelet connect to.
 
 use std::path::{Path, PathBuf};
 
@@ -6,12 +6,12 @@ use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::server::Router;
 
-/// Strips the `unix://` scheme sidecars put in front of the socket path.
+/// Strips the `unix://` scheme that sidecars put in front of the socket path.
 pub fn socket_path(endpoint: &str) -> &str {
     endpoint.strip_prefix("unix://").unwrap_or(endpoint)
 }
 
-/// Why the services are not served.
+/// Why the services cannot be served.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
     #[error("socket {}: {source}", .path.display())]
@@ -20,8 +20,8 @@ pub enum ServeError {
     Transport(#[from] tonic::transport::Error),
 }
 
-/// Serves `router` on the socket until SIGTERM or SIGINT. A stale socket file of a previous
-/// process is removed first: bind fails on an existing path.
+/// Serves `router` on the socket until SIGTERM or SIGINT. It first removes a stale socket file of a
+/// previous process, because bind fails on a path that exists.
 pub async fn serve(router: Router, endpoint: &str) -> Result<(), ServeError> {
     let path = Path::new(socket_path(endpoint));
     let socket = |source| ServeError::Socket { path: path.to_path_buf(), source };
@@ -40,7 +40,8 @@ pub async fn serve(router: Router, endpoint: &str) -> Result<(), ServeError> {
     Ok(())
 }
 
-/// Becomes `true` when the process is told to stop: what runs beside the server ends with it.
+/// Returns a channel whose value becomes `true` when the process is told to stop. The tasks that
+/// run beside the server use it to stop together with the server.
 pub fn stopping() -> tokio::sync::watch::Receiver<bool> {
     let (stop, stopping) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {

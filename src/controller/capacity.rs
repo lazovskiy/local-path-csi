@@ -1,4 +1,4 @@
-//! The room of a pool: what its volumes leave of it, and who takes of what is left.
+//! Space in a pool: how much is free, and which volumes count as taking space.
 
 use tonic::Status;
 
@@ -7,13 +7,13 @@ use super::provision;
 use crate::backend::thin_lvm;
 use crate::{api, store};
 
-/// Why a pool of a node takes no volumes.
+/// Why a pool on a node accepts no volumes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Closed {
     #[error("node {node} runs no agent")]
     NoAgent { node: String },
-    /// The report outlives the agent that wrote it: without a fresh one nobody is there to
-    /// create a directory or to change a limit.
+    /// The report stays in the cluster after its agent has stopped. Without a fresh report there is
+    /// no agent that could create a directory or change a limit.
     #[error("the agent on node {node} has not reported for {age} seconds")]
     Silent { node: String, age: u64 },
     #[error("the agent on node {node} has not reported yet")]
@@ -22,11 +22,11 @@ pub enum Closed {
     NoPool { node: String, pool: String },
     #[error("pool {pool} on node {node} is {state:?}")]
     NotReady { node: String, pool: String, state: api::PoolState },
-    /// A volume travels between two pools of one kind: as files into a directory, or as blocks
-    /// into a logical volume.
+    /// A volume moves only between two pools of the same backend: as files into a directory, or as
+    /// blocks into a logical volume.
     #[error("pool {pool} on node {node} keeps its volumes as {there}, and the volume is {kept}")]
     OtherBackend { node: String, pool: String, there: &'static str, kept: &'static str },
-    /// The volume groups of two nodes may have names of two lengths, and the name of a volume
+    /// The volume groups of two nodes may have names of different lengths, and the name of a volume
     /// is a part of the names of its logical volumes.
     #[error(
         "pool {pool} on node {node} is in volume group {group}, where the name of volume {volume} is too long for the names of its logical volumes"
@@ -34,10 +34,10 @@ pub enum Closed {
     Name { node: String, pool: String, group: String, volume: String },
 }
 
-/// Whether the pool of `volume` on the node whose agent reports `local_node` keeps its volumes
-/// the way the volume is kept, and can keep a volume of that name: only then can the volume move
-/// there. `Ok` also when the node reports no such pool, which [`room_in_pool`] says in its own
-/// words.
+/// Checks that `volume` can move to the node whose agent reports `local_node`. The pool of the
+/// volume on that node must have the same backend as the volume, and must accept a volume with this
+/// name. Returns `Ok` also when the node reports no such pool: [`room_in_pool`] reports that case
+/// with its own error.
 pub fn fits(local_node: Option<&api::LocalPathNode>, volume: &api::LocalPathVolume) -> Result<(), Closed> {
     let pool = &volume.spec.pool;
     let pools = local_node.and_then(|node| node.status.as_ref()).map(|status| status.pools.as_slice());
@@ -61,7 +61,7 @@ pub fn fits(local_node: Option<&api::LocalPathNode>, volume: &api::LocalPathVolu
         return Err(Closed::OtherBackend { node, pool: pool.clone(), there, kept });
     }
     if status.backend == api::PoolBackend::ThinLvm {
-        // `<group>/<thin pool>`, as the agent of the node reports it.
+        // The path of a thin pool is `<group>/<thin pool>`, as the agent of the node reports it.
         let group = status.path.split_once('/').map(|(group, _)| group).unwrap_or_default();
         let volume = volume.metadata.name.as_deref().unwrap_or_default();
         if !thin_lvm::valid_name(group, volume) {
@@ -72,8 +72,8 @@ pub fn fits(local_node: Option<&api::LocalPathNode>, volume: &api::LocalPathVolu
     Ok(())
 }
 
-/// [`room_in_pool`] with no operations: what is reserved for volumes in the middle of a copy is
-/// not counted.
+/// [`room_in_pool`] without operations: the space that is reserved for volumes that are being
+/// copied is not counted.
 pub fn free_in_pool(
     local_node: Option<&api::LocalPathNode>,
     volumes: &[api::LocalPathVolume],
@@ -85,8 +85,9 @@ pub fn free_in_pool(
     room_in_pool(local_node, volumes, &[], node, pool, unix_now, agent_timeout_seconds)
 }
 
-/// Bytes volumes of `pool` on `node` may still take: what the agent reports as allocatable minus
-/// what [`taken_in_pool`] counts. `Err` says why the pool takes no volumes.
+/// Returns how many bytes new volumes can still take in `pool` on `node`: the allocatable bytes
+/// that the agent reports, minus what [`taken_in_pool`] counts. `Err` says why the pool accepts no
+/// volumes.
 pub fn room_in_pool(
     local_node: Option<&api::LocalPathNode>,
     volumes: &[api::LocalPathVolume],
@@ -114,15 +115,15 @@ pub fn room_in_pool(
     Ok(status.allocatable_bytes.saturating_sub(taken_in_pool(volumes, operations, node, pool)))
 }
 
-/// [`taken_in_pool`] with no operations.
+/// [`taken_in_pool`] without operations.
 pub fn allocated_in_pool(volumes: &[api::LocalPathVolume], node: &str, pool: &str) -> u64 {
     taken_in_pool(volumes, &[], node, pool)
 }
 
-/// Bytes of `pool` on `node` that are spoken for: the sizes of the volumes whose data is there,
-/// of the ones sent there, and of the ones an open chain of operations copies there. The size
-/// is the limit of the volume, not what it holds: the copy may grow to that before the chain
-/// is closed.
+/// Returns the bytes of `pool` on `node` that are already taken. It adds up the sizes of the
+/// volumes whose data is there, of the volumes whose `spec.node` is this node, and of the volumes
+/// that an open chain of operations copies there. The size is the limit of the volume, not the
+/// bytes that it uses: the copy may grow up to the limit before the chain is closed.
 pub fn taken_in_pool(
     volumes: &[api::LocalPathVolume],
     operations: &[api::LocalCSIAgentOperation],
@@ -137,8 +138,8 @@ pub fn taken_in_pool(
     volumes.iter().filter(there).map(|v| v.spec.size_bytes).sum()
 }
 
-/// Whether an open chain of operations copies `volume` into `pool` on `node`: the pool of the
-/// volume, or for a volume that changes its StorageClass the pool it is to be in.
+/// Returns `true` when an open chain of operations copies `volume` into `pool` on `node`. For a
+/// volume that changes its StorageClass, the copy goes into the new pool of the volume.
 fn copied_into(
     volume: &api::LocalPathVolume,
     operations: &[api::LocalCSIAgentOperation],
@@ -154,13 +155,13 @@ fn copied_into(
         .any(|operation| operation.spec.node == node && operation.reserves(name, operations) && into(operation))
 }
 
-/// Whether an open chain of operations copies `volume` to `node`.
+/// Returns `true` when an open chain of operations copies `volume` to `node`.
 pub fn copied_to(volume: &api::LocalPathVolume, operations: &[api::LocalCSIAgentOperation], node: &str) -> bool {
     let name = volume.metadata.name.as_deref().unwrap_or_default();
     operations.iter().any(|operation| operation.spec.node == node && operation.reserves(name, operations))
 }
 
-/// The nodes an open chain of operations copies `volume` to.
+/// Returns the nodes that an open chain of operations copies `volume` to.
 fn copy_targets<'a>(volume: &api::LocalPathVolume, operations: &'a [api::LocalCSIAgentOperation]) -> Vec<&'a str> {
     let name = volume.metadata.name.as_deref().unwrap_or_default();
     let mut nodes: Vec<&str> = operations
@@ -174,7 +175,8 @@ fn copy_targets<'a>(volume: &api::LocalPathVolume, operations: &'a [api::LocalCS
 }
 
 impl<S: store::Store> ControllerService<S> {
-    /// See [`free_in_pool`]; an error of the inner result says why the pool takes no volumes.
+    /// Returns the free bytes of `pool` on `node`, with the open copy operations counted: see
+    /// [`room_in_pool`]. The inner `Err` says why the pool accepts no volumes.
     pub(super) async fn free_bytes(&self, node: &str, pool: &str) -> Result<Result<u64, Closed>, Status> {
         let local_node = self.store.node(node).await?;
         let volumes = self.store.volumes().await?;
@@ -183,8 +185,9 @@ impl<S: store::Store> ControllerService<S> {
         Ok(room_in_pool(local_node.as_ref(), &volumes, &operations, node, pool, now, timeout))
     }
 
-    /// What `volume` may take of its pool on `node`, a node it is to move to: [`free_bytes`] of
-    /// a pool that keeps its volumes the way the volume is kept.
+    /// Returns how many bytes `volume` can take in its pool on `node`, a node that it is going to
+    /// move to. It first checks with [`fits`] that the pool there has the same backend as the
+    /// volume, and then returns [`free_bytes`].
     ///
     /// [`free_bytes`]: Self::free_bytes
     pub(super) async fn room_for(
@@ -198,13 +201,14 @@ impl<S: store::Store> ControllerService<S> {
         self.free_bytes(node, &volume.spec.pool).await
     }
 
-    /// Makes `requested` the size of the volume, unless the volume is that large already.
+    /// Sets the size of the volume to `requested`, unless the volume is already that large. Fails
+    /// when a pool has not enough space, or when a migration works on the volume.
     async fn grow(&self, name: &str, requested: u64) -> Result<(), Status> {
-        // The size the volume has is read under the lock: what it grows by is taken of the pool.
+        // Read the current size under the lock, because the difference is taken from the pool.
         let _placing = self.placing.lock().await;
-        // And the new one is written only if nobody has changed the volume since: of two requests
-        // that read the same size the one that writes last would otherwise win, also when it
-        // asks for less than the other has got.
+        // Write the new size only if nobody changed the volume after it was read. Otherwise, of two
+        // requests that read the same size, the last writer would win, even when it asks for less
+        // than the other one already got.
         for _ in 0..10 {
             let volume = self.store.volume(name).await?;
             let volume = volume.ok_or_else(|| Status::not_found(format!("volume {name} does not exist")))?;
@@ -212,23 +216,24 @@ impl<S: store::Store> ControllerService<S> {
             if requested <= current {
                 return Ok(());
             }
-            // A refusal here is UNAVAILABLE, not FAILED_PRECONDITION: for an expansion that one
-            // means "the volume is in use, expand it offline", and the resizer stops trying
-            // while a pod has the volume.
-            // A volume on its way takes its size of every pool it is in: where its data is, where
-            // it is sent, and where a chain of operations copies it.
+            // A refusal here is `UNAVAILABLE`, not `FAILED_PRECONDITION`. For an expansion,
+            // `FAILED_PRECONDITION` means "the volume is in use, expand it offline", and the
+            // resizer stops retrying while a pod uses the volume.
+            //
+            // A moving volume takes its size in every pool that it is in: where its data is, where
+            // `spec.node` points, and where a chain of operations copies it.
             let (pool, more) = (&volume.spec.pool, requested - current);
             let operations = self.store.operations().await?;
-            // A volume that is being made one of another StorageClass has a copy of the size it
-            // had, and its record is the migration's until the copy is the volume.
+            // A volume that changes its StorageClass has a copy that was made for the old size, and
+            // the migration controls the volume until the copy becomes the volume.
             if let Some(why) = self.changing_class(&volume).await? {
                 return Err(Status::unavailable(format!("volume {name} {why}: it grows once the migration is over")));
             }
-            // A volume a migration has sent to its target stays as it is until it is handed
-            // over. A new size is a new generation of the volume: the last pass that was copied
-            // would be one of an earlier generation, the migration would be taken for one that
-            // is over, and a pass asked for the volume itself could take the name of the pass
-            // the migration waits for.
+            // A volume whose `spec.node` a migration has set to its target node stays as it is
+            // until it is handed over. A new size is a new generation of the volume. The last pass
+            // would then be a copy of an older generation, and the migration would look finished.
+            // Also, a `Sync` that is created for the volume itself could get the name of the `Sync`
+            // that the migration waits for.
             if let Some(migration) = volume.migration(operations.iter()) {
                 let client = &migration.spec.client_ref;
                 return Err(Status::unavailable(format!(
@@ -257,7 +262,8 @@ impl<S: store::Store> ControllerService<S> {
         Err(Status::aborted(format!("volume {name} keeps changing")))
     }
 
-    /// Makes `requested` the size of the volume and waits for the agent of its node to apply it.
+    /// Sets the size of the volume to `requested` and waits until the agent of its node has applied
+    /// it. Returns the volume.
     pub(super) async fn expand(&self, name: &str, requested: u64) -> Result<api::LocalPathVolume, Status> {
         self.grow(name, requested).await?;
         self.wait_for(name, "apply the new size", provision::when_ready).await
@@ -271,7 +277,8 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    /// Volume `name` of `size` in pool `default`, its data on `data`, sent to `target`.
+    /// Returns volume `name` of `size` in pool `default`, with its data on node `data` and
+    /// `spec.node` set to `target`.
     fn volume(name: &str, data: &str, target: &str, size: u64) -> api::LocalPathVolume {
         let spec = serde_json::json!({"pool": "default", "sizeBytes": size, "node": target, "dirMode": "0770"});
         let mut volume = api::LocalPathVolume::new(name, serde_json::from_value(spec).unwrap());
@@ -299,7 +306,7 @@ mod tests {
         let cancelled = [complete.clone(), testing::reported(cancel, api::TransferState::Completed, Some(2))];
         assert_eq!(taken(&volumes, &cancelled, "b"), GIB);
 
-        // Handed over: the volume counts on node b once, as its own.
+        // Handed over: the volume counts on node b once, as a volume whose data is there.
         let moved = [volume("pv-1", "b", "b", 10 * GIB), volume("pv-2", "b", "b", GIB)];
         let sync = testing::operation("pv-1-sync-1", api::OperationType::Sync, "b", "m-1", "pv-1", 1, "a");
         let synced = [complete, testing::reported(sync, api::TransferState::Copied, Some(3))];
@@ -330,17 +337,18 @@ mod tests {
         assert_eq!(fits(ThinLvm, &directory), Err(told.to_string()));
         let told = "pool default on node b keeps its volumes as directories, and the volume is a thin logical volume";
         assert_eq!(fits(Directory, &device), Err(told.to_string()));
-        // A pool of a later version of the driver: what it keeps is not known here.
+        // A pool from a newer version of the driver: the controller does not know its backend.
         assert!(fits(Unknown, &directory).is_err() && fits(Unknown, &device).is_err());
 
-        // The group of another node has a longer name: the entry the volume would leave in the
-        // trash there has a name the kernel does not take for a device.
+        // The volume group of the other node has a longer name. The entry that the volume would
+        // leave in the trash there would get a name that the kernel does not accept as a device
+        // name.
         let long = |group: &str| {
             let mut node = node(ThinLvm);
             node.status.as_mut().unwrap().pools[0].path = format!("{group}/pool");
             super::fits(Some(&node), &device).map_err(|closed| closed.to_string())
         };
-        // trash.pv-1.<ten digits> is 21 characters, and one more for each of its hyphens.
+        // `trash.pv-1.<ten digits>` is 21 characters, plus one more for each of its hyphens.
         assert_eq!(long(&"g".repeat(127 - 1 - 22)), Ok(()));
         let group = "g".repeat(127 - 22);
         let told = format!(
@@ -348,7 +356,8 @@ mod tests {
         );
         assert_eq!(long(&group), Err(told));
 
-        // A node that reports no such pool is told of by the count of its room.
+        // A node that reports no such pool is not refused here: the count of its free space reports
+        // it.
         let mut elsewhere = directory.clone();
         elsewhere.spec.pool = "other".into();
         assert_eq!(super::fits(Some(&node(ThinLvm)), &elsewhere), Ok(()));

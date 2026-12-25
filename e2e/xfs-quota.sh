@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Runs tests/xfs_quota.rs against a real XFS with project quota: a loop device inside a
-# privileged container, so nothing on the host is formatted or remounted.
+# Runs tests/xfs_quota.rs against a real XFS with project quota. The filesystem is on a loop
+# device inside a privileged container, so the script formats and remounts nothing on the host.
 #
 #   e2e/xfs-quota.sh            # XFS
 #   FS=ext4 e2e/xfs-quota.sh    # ext4 with the project feature
 #
-# ext4 does not hold a process with CAP_SYS_RESOURCE to a limit, which is why the driver asks for
-# XFS. There the tests run without that capability, as a pod that is not privileged does: the
-# rest of the quota code is the same for both filesystems.
+# ext4 does not apply the limit to a process that has CAP_SYS_RESOURCE. This is why the driver
+# asks for XFS. On ext4 the tests therefore run without that capability, as a pod that is not
+# privileged does. The rest of the quota code is the same for both filesystems.
 #
 # Env: IMAGE (must have the same libc as the build host), CARGO_TARGET_DIR.
 set -Eeuo pipefail

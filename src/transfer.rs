@@ -1,26 +1,35 @@
-//! How the data of a volume travels from one node to another.
+//! Transfer of the data of a volume from one node to another.
 //!
-//! The node that receives runs `rsync`, the node that holds the data runs `rsync --server
-//! --sender`, and the two talk through a TLS connection between the agents instead of a remote
-//! shell:
+//! Terms of this file:
+//!
+//! - The source node is the node that has the data. The receiving node makes the copy.
+//! - A pass is one run over the whole volume. It transfers what the copy does not have yet.
+//! - A part is one of several streams that together transfer one pass at the same time.
+//!
+//! The receiving node runs `rsync`. The source node runs `rsync --server --sender`. The two
+//! rsync processes do not use a remote shell. They talk through a TLS connection between the
+//! agents of the two nodes:
 //!
 //! ```text
-//! receiving node                                         node with the data
+//! receiving node                                         source node
 //! rsync -e "local-path-csi rsh" ── unix socket ── agent ══ TLS ══ agent ── rsync --server --sender
 //! ```
 //!
-//! `local-path-csi rsh` is the "remote shell" rsync starts: it only joins its standard streams to a
-//! socket of the agent on the same node. The keys never leave the agents.
+//! rsync starts `local-path-csi rsh` as its "remote shell". This command only connects its
+//! standard input and output to a socket of the agent on the same node. The TLS keys never
+//! leave the agents.
 //!
-//! Between the agents the data of the volume is compressed, when the node that holds it is set
-//! to and the receiving one can unpack it: see [`crate::compression`].
+//! The agents compress the data of the volume on the connection when the source node is
+//! configured to compress and the receiving agent can decompress. See [`crate::compression`].
 //!
-//! A volume that is a block device does not travel as files: the node that holds it sends the
-//! blocks its copy lacks through the same connection, and no rsync runs on either side. What
-//! the stream is made of is in [`crate::blocks`]; here are its two ends.
+//! A volume that is a block device is not copied as files. The source node sends the blocks
+//! that the copy does not have through the same kind of connection, and rsync runs on neither
+//! node. [`crate::blocks`] describes the format of this stream. This file has the code of its
+//! two ends.
 //!
-//! The serving side takes nothing on trust: who asks is settled by the certificate, what is
-//! given out by the [`Gate`], and the path of the request is replaced by the one the gate names.
+//! The serving side does not trust the request. The TLS certificate tells which node asks.
+//! The [`Gate`] decides what the node gets. The agent replaces the path in the request with
+//! the path that the gate returns.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -45,37 +54,40 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::{blocks, compression, tls, tree};
 
-/// Environment variable that tells `local-path-csi rsh` the socket of its agent.
+/// The environment variable that gives `local-path-csi rsh` the socket name of its agent.
 pub const SOCKET_ENV: &str = "LOCAL_PATH_CSI_RSH_SOCKET";
 
-/// A message before the stream of rsync: nothing in it is large.
+/// The largest size, in bytes, of a message that the agents exchange before the data stream.
+/// These messages are small.
 const FRAME_LIMIT: u32 = 64 << 10;
 
-/// How long one side waits for the other to say who it is and what it wants.
+/// How long an agent waits for the other side to identify itself and to send its request or
+/// its reply.
 const HANDSHAKE: Duration = Duration::from_secs(20);
 
-/// Seconds without a byte after which rsync gives up on its peer: a node that went dark must not
-/// hold a copy forever. An end of a stream of blocks waits as long for the other.
+/// rsync stops when it gets no byte from its peer for this many seconds. A copy must not wait
+/// forever for a node that stopped responding. Each end of a stream of blocks waits for the
+/// other end for the same time.
 const IO_TIMEOUT_SECONDS: u64 = 300;
 
-/// How long the node that holds a volume may take to make a snapshot of it and to learn what
-/// the copy lacks, before it says what it sends.
+/// How long the source node may take to make a snapshot of the volume and to find what the
+/// copy does not have. After that it must reply with a description of what it sends.
 const PREPARATION: Duration = Duration::from_secs(180);
 
-/// Bytes of a stream of blocks that wait between the task that talks to the other node and
-/// the thread that reads or writes the device.
+/// The size, in bytes, of the buffer of a stream of blocks. The buffer is between the task
+/// that talks to the other node and the thread that reads or writes the device.
 const PIPE: usize = 4 << 20;
 
-/// How long a connection between two agents may be silent before the kernel asks the other
-/// side whether it is still there, how often it asks again, and how many questions without an
-/// answer end the connection. A node that went dark sends no FIN: without the questions the
-/// side that only reads would wait for the timeout of rsync, five minutes; with them, a minute
-/// and a half.
+/// The TCP keepalive settings of a connection between two agents: how long the connection may
+/// be idle before the kernel sends the first probe, the interval between probes, and how many
+/// probes without an answer close the connection. A node that lost power or network sends no
+/// FIN. Without keepalive, the side that only reads would wait for the rsync timeout, which is
+/// five minutes. With keepalive it waits a minute and a half.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KEEPALIVE_PROBES: u32 = 3;
 
-/// Has the kernel watch over `stream`, a connection to the agent of another node.
+/// Turns on TCP keepalive for `stream`, a connection to the agent of another node.
 fn keep_alive(stream: &TcpStream) -> io::Result<()> {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(KEEPALIVE_IDLE)
@@ -84,76 +96,81 @@ fn keep_alive(stream: &TcpStream) -> io::Result<()> {
     socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
-/// How long a sender may go on after the node it sends to has closed the connection: at the end
-/// of a copy it has nothing left but to end.
+/// How long a sender may continue after the receiving node has closed the connection. At the
+/// end of a copy the sender has nothing more to do and only has to exit.
 const LAST_WORDS: Duration = Duration::from_secs(5);
 
-/// A copy is complete when a pass over it finds nothing to transfer. More passes than this over
-/// a volume that is not in use mean that it is in use.
+/// The largest number of passes over a volume that is not in use. A copy is complete when a
+/// pass finds nothing to transfer. If this many passes each found something, then something
+/// still writes to the volume.
 const PASSES: u32 = 5;
 
-/// rsync exit code "some files vanished before they could be transferred".
+/// The rsync exit code "some files vanished before they could be transferred".
 const VANISHED: i32 = 24;
 
-/// What the receiving agent asks of the agent that holds the data.
+/// The request that the receiving agent sends to the agent of the source node.
 #[derive(Serialize, Deserialize, Debug)]
 struct Request {
-    /// Node that asks.
+    /// The node that sends the request.
     node: String,
     volume: String,
-    /// The command rsync wants to run on the far side.
+    /// The command that rsync wants to run on the source node.
     args: Vec<String>,
-    /// The ways of compression the receiving agent can unpack.
+    /// The compression methods that the receiving agent can decompress.
     #[serde(default)]
     compression: Vec<String>,
-    /// The LocalCSIAgentOperation the copy is made for. An agent before operations names none.
+    /// The `LocalCSIAgentOperation` that the copy is made for. An agent of a version that has no
+    /// operations sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation: Option<String>,
-    /// The volume is asked for as blocks, and `args` are of no use.
+    /// The receiving agent asks for the volume as blocks. `args` is not used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocks: Option<blocks::Asked>,
-    /// A pass is to be prepared and given out in parts: no data follows, and the pass lives
-    /// for as long as this connection is open. `args` and `blocks` are of no use.
+    /// The receiving agent asks the source node to prepare a pass and to serve it in parts. No
+    /// data follows on this connection. The pass exists while this connection is open. `args`
+    /// and `blocks` are not used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<Plan>,
-    /// A part of the pass of this name is asked for. `args` and `blocks` are of no use.
+    /// The receiving agent asks for a part of the pass that has this name. `args` and `blocks`
+    /// are not used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     part: Option<String>,
 }
 
-/// What the receiving agent asks to be planned.
+/// The pass that the receiving agent asks the source node to prepare.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Plan {
     /// How many parts the receiving agent wants.
     parts: u32,
-    /// The volume is asked for as blocks.
+    /// Set when the volume is asked for as blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocks: Option<blocks::Asked>,
 }
 
-/// What the agent that holds the data has planned.
+/// The pass that the agent of the source node has prepared.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Planned {
-    /// The name the parts are asked for by.
+    /// The name of the pass. The receiving agent asks for the parts by this name.
     pass: String,
-    /// How many parts are worth asking for: not more than was wanted.
+    /// How many parts the receiving agent should ask for. It is not more than it wanted.
     parts: u32,
 }
 
-/// The most parts a pass is given out in, whatever is asked for.
+/// The largest number of parts of one pass. A request for more parts gets this many.
 pub const MOST_PARTS: u32 = 64;
 
 #[derive(Serialize, Deserialize, Debug)]
 struct Reply {
-    /// Why the volume is not given out.
+    /// Why the source node does not serve the volume.
     error: Option<String>,
-    /// How the stream that follows is compressed: one of the ways the request named, or none.
+    /// How the stream that follows is compressed: one of the methods in the request, or `None`
+    /// for no compression.
     #[serde(default)]
     compression: Option<String>,
-    /// What the stream of blocks that follows brings.
+    /// The description of the stream of blocks that follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocks: Option<blocks::Described>,
-    /// The pass that was planned.
+    /// The pass that the source node prepared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<Planned>,
 }
@@ -164,10 +181,11 @@ impl Reply {
     }
 }
 
-/// A volume that is given out as blocks.
+/// A volume that the source node serves as blocks.
 pub struct Outgoing {
     pub pass: blocks::Pass,
-    /// What is to be done when the stream is over, however it ended. It waits for a disk.
+    /// The cleanup that must run when the stream has ended, successfully or not. It does disk
+    /// I/O, so it must run on a blocking thread.
     pub after: Box<dyn FnOnce() + Send>,
 }
 
@@ -190,30 +208,35 @@ async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// The short options a receiver of this driver sends to the far side: what `-aHAXS --whole-file`
-/// and `--checksum` of [`fetch_options`] come to there. None of them takes a value, and none of
-/// them makes the sender read anything but the directory it is given. Not among them, and never to be:
-/// `s` (the sender would read its real arguments, the path included, from the connection),
-/// `L`, `k` and `K` (it would follow symbolic links out of the volume).
+/// The short options that a receiving rsync of this driver sends to the source node. They are
+/// what `-aHAXS --whole-file` and `--checksum` of [`fetch_options`] become there. None of them
+/// takes a value. None of them makes the sender read anything except the directory that it is
+/// given. These options must never be added:
+///
+/// - `s`: the sender would read its real arguments, including the path, from the connection.
+/// - `L`, `k` and `K`: the sender would follow symbolic links out of the volume.
 pub const SENDER_FLAGS: &str = "lWHogDtpAXrcS";
 
-/// The short options the sender of a part of a tree is started with: those of [`SENDER_FLAGS`]
-/// with `R` in place of `r`. The sender goes by a list of names, each relative to the
-/// directory, and does not walk the tree.
+/// The short options of the sender of one part of a tree: [`SENDER_FLAGS`] with `R` instead of
+/// `r`. The sender reads a list of names, each relative to the directory, and does not walk
+/// the tree.
 pub const PART_FLAGS: &str = "lWHogDtpAXRcS";
 
-/// Whether `option` is a cluster of short options a volume is fetched with. `e` takes the rest
-/// of the cluster as its value: the capabilities of the receiver, which are not options.
+/// Returns whether `option` is a group of short options that a volume is fetched with. The
+/// flag `e` takes the rest of the group as its value. That value is the capabilities of the
+/// receiving rsync, not options.
 fn known_cluster(option: &str) -> bool {
     cluster_of(option, SENDER_FLAGS).is_some()
 }
 
-/// The flags of `option` when it is a cluster of short options out of `known`, with the
-/// capabilities of the receiver left out.
+/// Returns the flags of `option` when `option` is a group of short options that are all in
+/// `known`. The capabilities of the receiving rsync after `e` are not included. Returns `None`
+/// for anything else.
 ///
-/// An `e` with nothing after it is no such cluster: rsync would take the next argument for its
-/// value - the dot before the directory - and the sender would then read the names it is given
-/// from where it was started, not from the directory.
+/// An `e` with nothing after it is refused. rsync would take the next argument as the value of
+/// `e`, and the next argument is the dot before the directory. The sender would then read the
+/// names of its list relative to the directory it was started in, not relative to the
+/// directory of the volume.
 fn cluster_of<'a>(option: &'a str, known: &str) -> Option<&'a str> {
     let cluster = option.strip_prefix('-').filter(|cluster| !cluster.is_empty() && !cluster.starts_with('-'))?;
     let (flags, capabilities) = match cluster.split_once('e') {
@@ -226,7 +249,7 @@ fn cluster_of<'a>(option: &'a str, known: &str) -> Option<&'a str> {
     fine.then_some(flags)
 }
 
-/// Why the command a node asks for is not run.
+/// Why the agent does not run the command that a node asks for.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BadCommand {
     #[error("the request is not an rsync sender command")]
@@ -239,9 +262,10 @@ pub enum BadCommand {
     NoPart(u32),
 }
 
-/// Turns the command a receiving rsync asks for into the one that is run. Only a sender is ever
-/// started, only with options a receiver of this driver sends, and the directory is not the
-/// one of the request but `directory`.
+/// Builds the command that the agent runs from the command that a receiving rsync asks for.
+/// The agent only starts an rsync sender, and only with options that a receiving rsync of this
+/// driver sends. The sender reads `directory`, not the path in the request. Returns an error
+/// when the request is not such a command.
 pub fn sender_command(args: &[String], directory: &Path) -> Result<Vec<OsString>, BadCommand> {
     let [program, server, sender, options @ .., dot, _path] = args else {
         return Err(BadCommand::NotASender);
@@ -266,18 +290,19 @@ pub fn sender_command(args: &[String], directory: &Path) -> Result<Vec<OsString>
     let mut command: Vec<OsString> = vec!["rsync".into(), "--server".into(), "--sender".into()];
     command.extend(options.iter().map(OsString::from));
     command.push(".".into());
-    // The trailing slash: the contents of the directory, not the directory.
+    // The trailing slash makes rsync send the contents of the directory, not the directory.
     let mut source = directory.as_os_str().to_os_string();
     source.push("/");
     command.push(source);
     Ok(command)
 }
 
-/// Turns the command a receiving rsync asks for a part of a pass with into the one that is run.
-/// As with [`sender_command`], only a sender is started, only with options a receiver of this
-/// driver sends, over `directory` and not the one of the request. Of the list the request
-/// names only the number of its part is taken: `list` says where the list of that part is, and
-/// a path of the request is never read.
+/// Builds the command that the agent runs for one part of a pass from the command that a
+/// receiving rsync asks for. The rules of [`sender_command`] apply: the agent only starts an
+/// rsync sender, only with options that a receiving rsync of this driver sends, and the sender
+/// reads `directory`, not the path in the request. From `--files-from` the agent takes only
+/// the number of the part. `list` returns the path of the list of that part. The agent never
+/// reads a path from the request. Returns an error when the request is not such a command.
 pub fn part_command(
     args: &[String],
     directory: &Path,
@@ -297,7 +322,7 @@ pub fn part_command(
         let unknown = || BadCommand::Option(option.clone());
         match option.strip_prefix("--") {
             Some(long) if long == "files-from" || long.starts_with("files-from=") => {
-                // The number comes as the next argument, or after an equals sign.
+                // The number of the part is the next argument, or follows an equals sign.
                 let part = match long.strip_prefix("files-from=") {
                     Some(part) => Some(part),
                     None => options.next().map(String::as_str),
@@ -327,7 +352,8 @@ pub fn part_command(
             }
         }
     }
-    // A list of names that are ended by a zero byte and relative to the directory, or nothing.
+    // The request must name a list, the names in it must end with a zero byte (`--from0`), and
+    // they must be relative to the directory (`R`). Anything else is refused.
     if !listed || !ended_by_zero || !relative {
         return Err(BadCommand::NoList);
     }
@@ -338,21 +364,21 @@ pub fn part_command(
     Ok(command)
 }
 
-/// A volume that is given out as a tree of files, in parts.
+/// A volume that the source node serves as a tree of files, in parts.
 pub struct Tree {
     /// The directory of the volume.
     pub directory: PathBuf,
-    /// The directory the lists of its passes are kept in: outside the volume.
+    /// The directory that keeps the lists of the passes. It is outside the volume.
     pub lists: PathBuf,
 }
 
-/// Decides who may fetch what.
+/// Decides which node may fetch which volume.
 pub trait Gate: Send + Sync + 'static {
-    /// Why a volume is not given out. It is told, as a text, to the node that asked.
+    /// Why the gate does not serve a volume. The node that asked gets it as text.
     type Refusal: fmt::Display + Send;
 
-    /// `node` presented `certificate` (DER) and asks for `volume`. Returns the directory to give
-    /// out, or the reason for the refusal.
+    /// `node` presented `certificate` (DER) and asks for `volume`. Returns the directory to
+    /// serve, or the reason for the refusal.
     fn admit(
         &self,
         node: &str,
@@ -360,9 +386,9 @@ pub trait Gate: Send + Sync + 'static {
         volume: &str,
     ) -> impl Future<Output = Result<PathBuf, Self::Refusal>> + Send;
 
-    /// The same for a copy `node` makes for `operation`, a LocalCSIAgentOperation: what is given
-    /// out may depend on what the operation asks for. Goes by [`Gate::admit`] unless a gate knows
-    /// better.
+    /// Like [`Gate::admit`], for a copy that `node` makes for `operation`, a
+    /// `LocalCSIAgentOperation`. The directory to serve may depend on what the operation asks
+    /// for. The default implementation calls [`Gate::admit`].
     fn admit_operation(
         &self,
         node: &str,
@@ -374,9 +400,10 @@ pub trait Gate: Send + Sync + 'static {
         self.admit(node, certificate, volume)
     }
 
-    /// The same for a volume `node` asks for as blocks: the snapshot to send and what the copy
-    /// lacks of it, or the reason for the refusal as the node that asked is told it. A gate
-    /// that keeps no volume as a block device gives none out as one.
+    /// Like [`Gate::admit`], for a volume that `node` asks for as blocks. Returns the snapshot
+    /// to send and the changes that the copy does not have, or the text of the refusal for the
+    /// node that asked. The default implementation refuses: it is for a gate that keeps no
+    /// volume as a block device.
     fn admit_blocks(
         &self,
         node: &str,
@@ -389,9 +416,10 @@ pub trait Gate: Send + Sync + 'static {
         std::future::ready(Err(format!("volume {volume} is not given out as blocks")))
     }
 
-    /// The same for a volume `node` asks a pass over the files of to be planned for: the
-    /// directory to give out and where the lists of the pass are kept, or the reason for the
-    /// refusal as the node that asked is told it. A gate that plans no pass gives none.
+    /// Like [`Gate::admit`], for a volume whose files `node` wants in parts. Returns the
+    /// directory to serve and the directory that keeps the lists of the pass, or the text of
+    /// the refusal for the node that asked. The default implementation refuses: it is for a
+    /// gate that prepares no passes.
     fn admit_tree(
         &self,
         node: &str,
@@ -403,9 +431,9 @@ pub trait Gate: Send + Sync + 'static {
         std::future::ready(Err(format!("no pass over the files of volume {volume} is planned here")))
     }
 
-    /// Whether `node` may have a part of a pass over `volume` that was planned for `operation`.
-    /// Nothing is prepared: the pass was, when it was planned. A gate that plans no pass gives
-    /// out no part of one.
+    /// Checks whether `node` may get a part of a pass over `volume` that was prepared for
+    /// `operation`. It prepares nothing, because the pass was prepared when it was planned.
+    /// The default implementation refuses: it is for a gate that prepares no passes.
     fn admit_part(
         &self,
         node: &str,
@@ -418,36 +446,38 @@ pub trait Gate: Send + Sync + 'static {
     }
 }
 
-/// A pass that is given out in parts, for as long as the connection of its plan is open.
+/// A pass that the agent serves in parts. It exists while the connection of its plan is open.
 struct Planning {
     node: String,
     volume: String,
     operation: String,
     given: Given,
-    /// Becomes true when the pass is over: its parts stop.
+    /// Becomes `true` when the pass has ended. The parts then stop.
     over: tokio::sync::watch::Receiver<bool>,
-    /// Gone when nothing reads the snapshot for this pass any more.
+    /// Dropped together with the last reference to this pass. The receiving end of the channel
+    /// then learns that nothing reads the snapshot or the lists of this pass any more.
     _reading: tokio::sync::mpsc::Sender<()>,
 }
 
-/// What the parts of a pass bring.
+/// What the parts of a pass send.
 enum Given {
-    /// Chunks of the queue of a snapshot.
+    /// Chunks from the queue of a snapshot.
     Blocks {
         /// The device of the snapshot.
         device: PathBuf,
         queue: blocks::Queue,
         compare: bool,
-        /// KiB per second each part may take of the network; zero is no limit.
+        /// The network limit of each part, in KiB per second. Zero means no limit.
         limit_kib: u64,
     },
-    /// The files of a directory that the list of the part names. The lists are removed when
-    /// nothing holds the pass any more.
+    /// The files of a directory that the list of the part names. The lists are removed when the
+    /// last reference to the pass is dropped.
     Tree { directory: PathBuf, lists: tree::Lists },
 }
 
-/// What each of `parts` parts of a copy may take of `limit_kib`, the KiB per second of the whole
-/// copy. Zero is no limit, so a share is never zero unless the limit is.
+/// Returns the limit of each of `parts` parts of a copy, in KiB per second. `limit_kib` is the
+/// limit of the whole copy. Zero means no limit, so the function returns zero only when
+/// `limit_kib` is zero.
 fn share_of(limit_kib: u64, parts: u32) -> u64 {
     match limit_kib {
         0 => 0,
@@ -455,15 +485,16 @@ fn share_of(limit_kib: u64, parts: u32) -> u64 {
     }
 }
 
-/// The passes this agent gives out in parts, by their names.
+/// The passes that this agent serves in parts, by name.
 type Passes = Arc<Mutex<HashMap<String, Arc<Planning>>>>;
 
 fn passes_of(passes: &Passes) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Planning>>> {
     passes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// An end of a stream of the runtime for code that waits for a disk: every call waits on the
-/// runtime for the bytes, and gives up on an end that stays silent for too long.
+/// Lets blocking code use an async stream of the runtime. The code runs on a thread that does
+/// disk I/O. Every read and write blocks this thread until the runtime has moved the bytes. It
+/// fails when the other end stays idle for [`IO_TIMEOUT_SECONDS`].
 struct Waiting<T> {
     stream: T,
     runtime: Handle,
@@ -491,8 +522,8 @@ impl<T: AsyncWrite + Unpin> io::Write for Waiting<T> {
     }
 }
 
-/// Serves volumes to the agents of other nodes, until the process is stopped. `zstd_level` is
-/// the level the data is compressed with on its way; `None` sends it as it is.
+/// Serves volumes to the agents of other nodes until the process stops. `zstd_level` is the
+/// zstd level for the data on the connection. `None` sends the data without compression.
 pub async fn serve<G: Gate>(
     listener: TcpListener,
     tls: Arc<ServerConfig>,
@@ -511,7 +542,7 @@ pub async fn serve<G: Gate>(
                 continue;
             }
         };
-        // Without it the transfer still works, and ends on the timeout of rsync as before.
+        // The transfer works without keepalive too. The rsync timeout then finds a dead peer.
         if let Err(e) = keep_alive(&stream) {
             tracing::warn!(%peer, error = %e, "cannot have the connection watched over");
         }
@@ -555,7 +586,7 @@ async fn give_out<G: Gate>(
     if let Some(asked) = request.blocks.clone() {
         return give_out_blocks(stream, gate, request, asked, &certificate, zstd_level).await;
     }
-    // A refusal crosses the wire as a text, whatever it was here.
+    // The node that asked gets every refusal as text, whatever type it has here.
     let decided = match request.operation.as_deref() {
         Some(operation) => gate.admit_operation(&request.node, &certificate, &request.volume, operation).await,
         None => gate.admit(&request.node, &certificate, &request.volume).await,
@@ -576,8 +607,9 @@ async fn give_out<G: Gate>(
     send_files(stream, child, &request, zstd_level, None).await
 }
 
-/// Starts the sender `command` of rsync, with its three streams kept; in the directory `within`
-/// when one is given.
+/// Starts the rsync sender `command` with pipes for its standard input, output and error. The
+/// sender runs in the directory `within` when it is given. Returns the text of the error when
+/// rsync cannot be started.
 fn start_sender(rsync: &Path, command: &[OsString], within: Option<&Path>) -> Result<tokio::process::Child, String> {
     let mut sender = Command::new(rsync);
     if let Some(directory) = within {
@@ -593,8 +625,9 @@ fn start_sender(rsync: &Path, command: &[OsString], within: Option<&Path>) -> Re
         .map_err(|e| format!("cannot start {}: {e}", rsync.display()))
 }
 
-/// Tells the node that asked that its sender runs, and joins the sender `child` to it until
-/// one of them ends, or until `over` says that the pass the sender is a part of has ended.
+/// Replies to the node that asked that its sender runs. Then relays data between the sender
+/// `child` and that node until one of them ends, or until `over` reports that the pass of this
+/// sender has ended.
 async fn send_files(
     mut stream: tokio_rustls::server::TlsStream<TcpStream>,
     mut child: tokio::process::Child,
@@ -602,7 +635,7 @@ async fn send_files(
     zstd_level: Option<i32>,
     over: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // An agent that does not name zstd is one that cannot unpack it.
+    // An agent that does not list zstd in its request cannot decompress it.
     let zstd_level = zstd_level.filter(|_| request.compression.iter().any(|way| way == compression::ZSTD));
     let reply =
         Reply { error: None, compression: zstd_level.map(|_| compression::ZSTD.to_string()), blocks: None, plan: None };
@@ -612,7 +645,7 @@ async fn send_files(
     let (mut stdin, mut stdout) = (pipe(child.stdin.take())?, pipe(child.stdout.take())?);
     let complaints = tokio::spawn(tail(pipe(child.stderr.take())?));
     let (mut from_peer, mut to_peer) = tokio::io::split(stream);
-    // Ends when the peer closes its side, or with the sender.
+    // This task ends when the peer closes its side, or when the sender exits.
     let mut upstream = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut from_peer, &mut stdin).await;
     });
@@ -635,10 +668,11 @@ async fn send_files(
         tokio::pin!(passing);
         tokio::select! {
             sent = &mut passing => sent,
-            // The peer has closed its side. At the end of a copy the sender ends at the last
-            // word of the receiver, before that happens or right after; a sender that goes on
-            // sends to nobody. Writing to the peer may not even fail: a pod that is gone
-            // neither takes what it is sent nor refuses it.
+            // The peer has closed its side. At the end of a copy this is normal: the sender exits
+            // when it gets the last message of the receiver, a moment before or after the peer
+            // closes. So the sender gets `LAST_WORDS` to finish. A sender that still runs after
+            // that sends to nobody. The agent cannot wait for a write error instead: when the pod
+            // of the peer was deleted, nothing reads the data and nothing rejects it.
             _ = &mut upstream => match tokio::time::timeout(LAST_WORDS, &mut passing).await {
                 Ok(sent) => sent,
                 Err(_) => Err(io::Error::other("the other node closed the connection in the middle of the volume")),
@@ -650,10 +684,10 @@ async fn send_files(
         Ok(()) => {
             let _ = to_peer.shutdown().await;
         }
-        // Nobody takes what the sender writes. Left alone it would wait for room in a pipe that
-        // is not read any more, until its timeout, with the files of the volume open: one that
-        // is replaced or removed meanwhile would stay on the disk, charged to the volume, for
-        // as long.
+        // Nobody reads what the sender writes. Without the kill the sender would wait, until its
+        // timeout, for space in a pipe that nobody reads. During this time it keeps files of the
+        // volume open. A file that is replaced or deleted meanwhile would stay on the disk and
+        // count against the volume until the sender exits.
         Err(_) => {
             let _ = child.start_kill();
         }
@@ -671,8 +705,9 @@ async fn send_files(
     Ok(())
 }
 
-/// Gives a volume out as blocks: what [`Gate::admit_blocks`] says the copy lacks, read from the
-/// snapshot on a thread that may wait for the disk, packed here and sent.
+/// Serves a volume as blocks. [`Gate::admit_blocks`] returns the changes that the copy does
+/// not have. A blocking thread reads them from the snapshot. This task compresses them and
+/// sends them.
 async fn give_out_blocks<G: Gate>(
     mut stream: tokio_rustls::server::TlsStream<TcpStream>,
     gate: Arc<G>,
@@ -721,12 +756,12 @@ async fn give_out_blocks<G: Gate>(
     Ok(())
 }
 
-/// Where a thread that reads a device writes what goes to the other node.
+/// The writer that a thread that reads a device uses to send data to the other node.
 type ToWire = io::BufWriter<Waiting<tokio::io::DuplexStream>>;
 
-/// Sends what `reading` writes, on a thread that may wait for a disk, packed here. Returns
-/// what `reading` returned, the bytes of the volume it read, with the bytes that were to be
-/// sent and the bytes that were.
+/// Runs `reading` on a blocking thread and sends what it writes, compressed in this task.
+/// Returns the number that `reading` returned, which is how many bytes of the volume it read,
+/// and the traffic totals: the bytes before compression and the bytes that were sent.
 async fn send_blocks(
     stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
     zstd_level: Option<i32>,
@@ -743,7 +778,7 @@ async fn send_blocks(
         Some(level) => compression::pack(&mut from_device, stream, level, &traffic).await,
         None => compression::relay(&mut from_device, stream, &traffic).await,
     };
-    // Whoever reads the device learns here that nobody takes what it reads any more.
+    // Dropping this end tells the thread that reads the device that nobody takes its data.
     drop(from_device);
     let read = reading.await.map_err(io::Error::other)?;
     match (read, passed) {
@@ -751,16 +786,17 @@ async fn send_blocks(
             let _ = stream.shutdown().await;
             Ok((read, traffic.totals()))
         }
-        // The stream broke: that is why nothing more could be handed to it.
+        // The stream broke. If `reading` failed too, it failed because of that.
         (_, Err(error)) => Err(error),
         (Err(error), Ok(())) => Err(error),
     }
 }
 
-/// Plans a pass that is given out in parts: what [`Gate::admit_blocks`] says the copy lacks
-/// becomes a queue, and the pass has a name its parts are asked for by. Nothing is sent here.
-/// The pass lives until the node that asked closes this connection, or the connection breaks:
-/// then its parts are stopped and the snapshot is put to rest.
+/// Prepares a pass over blocks that is served in parts. The changes that
+/// [`Gate::admit_blocks`] returns become a queue, and the pass gets a name. The receiving node
+/// asks for the parts by this name. This function sends no data. The pass exists until the
+/// node that asked closes this connection or the connection breaks. Then the agent stops the
+/// parts and runs the cleanup of the snapshot.
 async fn give_out_plan<G: Gate>(
     mut stream: tokio_rustls::server::TlsStream<TcpStream>,
     gate: Arc<G>,
@@ -784,7 +820,8 @@ async fn give_out_plan<G: Gate>(
     };
     let described = pass.described.clone();
     let queue = blocks::Queue::new(&pass.changes, described.size_bytes, asked.compare);
-    // More parts than chunks would have nothing to send.
+    // A part without a chunk would have nothing to send, so there are at most as many parts as
+    // chunks.
     let parts = plan.parts.clamp(1, MOST_PARTS).min(queue.chunks().max(1) as u32);
     let limit_kib = share_of(asked.limit_kib, parts);
     let (stop, over) = tokio::sync::watch::channel(false);
@@ -808,23 +845,24 @@ async fn give_out_plan<G: Gate>(
     };
     let told = write_frame(&mut stream, &reply).await;
     if told.is_ok() {
-        // Nothing is said here any more: the connection is read until it ends.
+        // The agent sends nothing more here. It reads the connection only to learn when it ends.
         let mut byte = [0u8; 1];
         let _ = stream.read(&mut byte).await;
     }
     passes_of(&passes).remove(&name);
     let _ = stop.send(true);
-    // Until every part has let go of the snapshot.
+    // Wait until every part has dropped its reference to the pass, and so stopped reading the
+    // snapshot.
     let _ = read.recv().await;
     crate::blocking(after).await;
     tracing::info!(%node, %volume, pass = %name, "the pass over the blocks of the volume is over");
     told.map_err(Into::into)
 }
 
-/// Plans a pass over the files of a volume that is given out in parts: the tree is walked
-/// once, and its names are written to one list per part. Nothing is sent here. The pass lives
-/// until the node that asked closes this connection, or the connection breaks: then the walk
-/// is stopped if it still goes on, the parts are stopped, and the lists are removed.
+/// Prepares a pass over the files of a volume that is served in parts. The agent walks the
+/// tree once and writes the names into one list per part. This function sends no data. The
+/// pass exists until the node that asked closes this connection or the connection breaks.
+/// Then the agent stops the walk if it still runs, stops the parts and removes the lists.
 async fn give_out_plan_of_tree<G: Gate>(
     mut stream: tokio_rustls::server::TlsStream<TcpStream>,
     gate: Arc<G>,
@@ -847,7 +885,8 @@ async fn give_out_plan_of_tree<G: Gate>(
             tokio::pin!(walk);
             tokio::select! {
                 walked = &mut walk => walked.map(|lists| (directory, lists)).map_err(|e| format!("the files of volume {volume} cannot be listed: {e}")),
-                // The node that asked has given up waiting, or is gone: nobody wants the lists.
+                // The node that asked stopped waiting or closed the connection. Nobody needs the
+                // lists.
                 _ = stream.read(&mut byte) => {
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     let _ = walk.await;
@@ -884,25 +923,28 @@ async fn give_out_plan_of_tree<G: Gate>(
         Reply { error: None, compression: None, blocks: None, plan: Some(Planned { pass: name.clone(), parts }) };
     let told = write_frame(&mut stream, &reply).await;
     if told.is_ok() {
-        // Nothing is said here any more: the connection is read until it ends.
+        // The agent sends nothing more here. It reads the connection only to learn when it ends.
         let _ = stream.read(&mut byte).await;
     }
     passes_of(&passes).remove(&name);
     let _ = stop.send(true);
-    // Until every part has let go of the lists: they are removed with the last of them.
+    // Wait until every part has dropped its reference to the pass. The lists are removed when
+    // the last reference is dropped.
     let _ = read.recv().await;
     tracing::info!(%node, %volume, pass = %name, "the pass over the files of the volume is over");
     told.map_err(Into::into)
 }
 
-/// What a part is sent with: the rsync binary, for a part of a tree, and the level the data is
-/// compressed with on its way.
+/// What the agent needs to send a part: the rsync binary, for a part of a tree, and the zstd
+/// level for the data on the connection.
 struct Sending<'a> {
     rsync: &'a Path,
     zstd_level: Option<i32>,
 }
 
-/// Gives out a part of a pass that was planned: chunks of its queue, as long as there are any.
+/// Serves one part of a prepared pass. For a pass over blocks it sends chunks from the queue
+/// of the pass until the queue is empty. For a pass over files it starts an rsync sender for
+/// the list of the part.
 async fn give_out_part<G: Gate>(
     mut stream: tokio_rustls::server::TlsStream<TcpStream>,
     gate: Arc<G>,
@@ -923,13 +965,15 @@ async fn give_out_part<G: Gate>(
         }
         Some(planning) => gate.admit_part(node, certificate, volume, operation).await.map(|()| planning),
     };
-    // The sender of a part of a tree is started here: what it is asked with may be refused too.
+    // The sender of a part of a tree is started here, before the reply, because its command may
+    // be refused too.
     let admitted = admitted.and_then(|planning| match &planning.given {
         Given::Blocks { .. } => Ok((planning, None)),
         Given::Tree { directory, lists } => part_command(&request.args, directory, |part| lists.list(part))
             .map_err(|bad| bad.to_string())
-            // In the directory of the volume: a name of the list that is not found under the
-            // directory the sender is given is then not found anywhere else either.
+            // The sender starts in the directory of the volume. If a name of the list is not
+            // found under the directory that the sender is given, rsync then cannot find it
+            // anywhere else either.
             .and_then(|command| start_sender(rsync, &command, Some(directory)))
             .map(|child| (planning, Some(child))),
     });
@@ -943,7 +987,7 @@ async fn give_out_part<G: Gate>(
         }
     };
     if let Some(child) = sender {
-        // The pass, and with it its lists, is held until the sender has ended.
+        // `planning` keeps the pass, and so its lists, until the sender has ended.
         let sent = send_files(stream, child, &request, zstd_level, Some(planning.over.clone())).await;
         drop(planning);
         return sent;
@@ -955,7 +999,7 @@ async fn give_out_part<G: Gate>(
     let sent = async {
         write_frame(&mut stream, &reply).await?;
         let reading = move |to_wire: &mut ToWire| {
-            // The pass is held by this thread for as long as it reads the snapshot.
+            // This thread owns a reference to the pass while it reads the snapshot.
             let planning = planning;
             let Given::Blocks { device, queue, compare, limit_kib } = &planning.given else {
                 return Err(io::Error::other("the pass is not one over blocks"));
@@ -977,9 +1021,9 @@ async fn give_out_part<G: Gate>(
     Ok(())
 }
 
-/// The last lines of what a process wrote to its standard error, read to its end. A line that
-/// is no UTF-8 - a complaint about a file names the file as it is - is kept with what cannot be
-/// shown replaced, and does not end the reading.
+/// Reads the standard error of a process to its end and returns its last lines. A line that
+/// is not valid UTF-8 does not stop the reading: its invalid bytes are replaced. Such lines
+/// occur because an error message about a file has the name of the file as it is.
 async fn tail(stream: impl AsyncRead + Unpin) -> String {
     const KEEP: usize = 5;
     let mut stream = BufReader::new(stream);
@@ -998,31 +1042,32 @@ async fn tail(stream: impl AsyncRead + Unpin) -> String {
 /// Where a volume is fetched from.
 #[derive(Clone)]
 pub struct Source {
-    /// `host:port` of the agent that holds the data.
+    /// `host:port` of the agent of the source node.
     pub address: String,
-    /// TLS that accepts only that agent.
+    /// A TLS configuration that accepts only that agent.
     pub tls: Arc<ClientConfig>,
 }
 
-/// What is fetched and how.
+/// What to fetch and how.
 #[derive(Clone, Debug)]
 pub struct Pull {
     /// The rsync binary.
     pub rsync: PathBuf,
-    /// This binary: rsync starts `<rsh> rsh` as its remote shell.
+    /// The path of this binary. rsync starts `<rsh> rsh` as its remote shell.
     pub rsh: PathBuf,
     /// The node that fetches.
     pub node: String,
     pub volume: String,
-    /// The directory the volume is copied into.
+    /// The directory that the volume is copied into.
     pub destination: PathBuf,
-    /// KiB per second the copy may take of the network; zero is no limit.
+    /// The network limit of the copy, in KiB per second. Zero means no limit.
     pub bwlimit_kib: u64,
-    /// Counts what arrives, while it arrives.
+    /// Counts the bytes as they arrive.
     pub traffic: Arc<compression::Traffic>,
 }
 
-/// An end of a child that was asked for when the child was started.
+/// Returns a pipe of a child process. The pipe was requested when the child was started, so
+/// `None` is an error.
 fn pipe<T>(end: Option<T>) -> io::Result<T> {
     end.ok_or_else(|| io::Error::other("the process was started without the pipe"))
 }
@@ -1033,8 +1078,8 @@ fn random_name() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// A socket in the abstract namespace: it needs no file, and only the containers of this pod
-/// share the namespace.
+/// Opens a socket in the abstract namespace. Such a socket needs no file, and only the
+/// containers of this pod share the namespace.
 fn listen(name: &str) -> io::Result<tokio::net::UnixListener> {
     use std::os::linux::net::SocketAddrExt;
     let address = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
@@ -1056,10 +1101,10 @@ pub enum PullError {
     Rsync(#[source] io::Error),
     #[error("rsync: {status}: {complaints}")]
     Failed { status: std::process::ExitStatus, complaints: String },
-    /// A copy inside a node that failed where no file can be made any more.
+    /// A copy inside one node failed because its destination cannot create more files.
     #[error("rsync: {status}: {complaints}: the copy takes no more files")]
     OutOfFiles { status: std::process::ExitStatus, complaints: String },
-    /// A copy inside a node that failed where next to nothing can be written any more.
+    /// A copy inside one node failed because its destination has almost no free space.
     #[error("rsync: {status}: {complaints}: the copy is full")]
     Full { status: std::process::ExitStatus, complaints: String },
     #[error("the data keeps changing on the node it is copied from: {0} passes each found something new")]
@@ -1078,7 +1123,7 @@ pub enum PullError {
     Silent(String),
     #[error("{address} compresses with {way}, which this agent did not offer")]
     Compression { address: String, way: String },
-    /// What the agent that holds the volume had against giving it out, in its words.
+    /// Why the agent of the source node refused to serve the volume, in its own words.
     #[error("{0}")]
     Refused(String),
     #[error("{0} did not say what blocks it sends")]
@@ -1089,8 +1134,8 @@ pub enum PullError {
     Blocks(#[source] io::Error),
 }
 
-/// Connects to the agent that holds the data and asks it for `request`. Returns the connection
-/// and whether what comes through it is packed, with what the agent said of a stream of blocks.
+/// Connects to the agent of the source node and sends it `request`. Returns the connection,
+/// whether the data on it is compressed, and the reply. Fails when the agent refuses.
 async fn ask(
     source: &Source,
     request: &Request,
@@ -1126,24 +1171,25 @@ pub struct Blocks {
     /// The node that fetches.
     pub node: String,
     pub volume: String,
-    /// The LocalCSIAgentOperation the copy is made for.
+    /// The `LocalCSIAgentOperation` that the copy is made for.
     pub operation: String,
     pub asked: blocks::Asked,
-    /// Counts what arrives, while it arrives.
+    /// Counts the bytes as they arrive.
     pub traffic: Arc<compression::Traffic>,
 }
 
-/// A stream of blocks that the node with the data has started to send.
+/// A stream of blocks that the source node has started to send.
 pub struct Stream {
-    /// What the stream brings.
+    /// The description of the stream.
     pub described: blocks::Described,
     remote: tokio_rustls::client::TlsStream<TcpStream>,
     packed: bool,
     traffic: Arc<compression::Traffic>,
 }
 
-/// Asks the node that holds the volume for its blocks. The node has made its snapshot when
-/// this returns, and what it sends waits in the connection until [`Stream::read`] takes it.
+/// Asks the source node for the blocks of the volume. When this function returns, the source
+/// node has made its snapshot. The data that it sends waits in the connection until
+/// [`Stream::read`] reads it.
 pub async fn ask_blocks(blocks: &Blocks, source: &Source) -> Result<Stream, PullError> {
     let request = Request {
         node: blocks.node.clone(),
@@ -1157,28 +1203,31 @@ pub async fn ask_blocks(blocks: &Blocks, source: &Source) -> Result<Stream, Pull
     };
     let silent = |_| PullError::Silent(source.address.clone());
     let (remote, packed, reply) = tokio::time::timeout(PREPARATION, ask(source, &request)).await.map_err(silent)??;
-    // An agent that knows nothing of blocks would have refused a request without a command.
+    // An agent that does not support blocks refuses a request without an rsync command, so it
+    // never sends a reply without `blocks`.
     let described = reply.blocks.ok_or_else(|| PullError::NoBlocks(source.address.clone()))?;
     Ok(Stream { described, remote, packed, traffic: blocks.traffic.clone() })
 }
 
-/// A pass over the blocks of a volume that the node with the data has planned, to be fetched
-/// in parts. The pass is over, there, when this is dropped.
+/// A pass over the blocks of a volume that the source node has prepared and that is fetched
+/// in parts. Dropping this value closes the connection, which ends the pass on the source
+/// node.
 pub struct Pass {
-    /// What the pass brings.
+    /// The description of the pass.
     pub described: blocks::Described,
-    /// How many parts the node with the data gives.
+    /// How many parts the source node serves.
     pub parts: u32,
     name: String,
     blocks: Blocks,
     source: Source,
-    /// Open for as long as the pass lives; nothing comes through it.
+    /// The connection of the plan. It stays open while the pass exists and carries no data.
     _remote: tokio_rustls::client::TlsStream<TcpStream>,
 }
 
-/// Asks the node that holds the volume to plan a pass over its blocks, for `parts` parts. The
-/// node has made its snapshot when this returns. Only a node that says it plans is to be
-/// asked: another one refuses, as it has no volume of blocks to give out as files.
+/// Asks the source node to prepare a pass over the blocks of the volume in `parts` parts.
+/// When this function returns, the source node has made its snapshot. Call it only for a node
+/// that reports that it prepares passes. Another node refuses the request: it takes it for a
+/// request for files, and it serves no volume of blocks as files.
 pub async fn plan_blocks(blocks: &Blocks, parts: u32, source: &Source) -> Result<Pass, PullError> {
     let request = Request {
         node: blocks.node.clone(),
@@ -1196,7 +1245,7 @@ pub async fn plan_blocks(blocks: &Blocks, parts: u32, source: &Source) -> Result
     let planned = reply.plan.ok_or_else(|| PullError::NoPlan(source.address.clone()))?;
     Ok(Pass {
         described,
-        // Whatever it says: not more than was asked for, and one at the least.
+        // Whatever the reply says, use at least one part and not more than were asked for.
         parts: planned.parts.clamp(1, parts.max(1)),
         name: planned.pass,
         blocks: blocks.clone(),
@@ -1206,7 +1255,8 @@ pub async fn plan_blocks(blocks: &Blocks, parts: u32, source: &Source) -> Result
 }
 
 impl Pass {
-    /// Asks for a part of the pass: a stream of its own, to be taken with [`Stream::read`].
+    /// Asks for one part of the pass. Each part is a separate stream. Read it with
+    /// [`Stream::read`].
     pub async fn part(&self) -> Result<Stream, PullError> {
         let request = Request {
             node: self.blocks.node.clone(),
@@ -1226,9 +1276,8 @@ impl Pass {
 }
 
 impl Stream {
-    /// Hands the stream, unpacked, to `work`, which runs on a thread that may wait for a disk,
-    /// and returns what it made of it. When the future is dropped `work` finds its stream at
-    /// an end.
+    /// Decompresses the stream and gives it to `work`, which runs on a blocking thread. Returns
+    /// the result of `work`. When this future is dropped, `work` sees the end of its stream.
     pub async fn read<T: Send + 'static>(
         self,
         work: impl FnOnce(&mut dyn io::Read) -> io::Result<T> + Send + 'static,
@@ -1244,22 +1293,24 @@ impl Stream {
             true => compression::unpack(&mut remote, &mut to_work, &self.traffic).await,
             false => compression::relay(&mut remote, &mut to_work, &self.traffic).await,
         };
-        // The end of the stream, for whoever reads it.
+        // Dropping this end is the end of the stream for `work`.
         drop(to_work);
         let made = working.await.map_err(|e| PullError::Blocks(io::Error::other(e)))?;
         match (made, arrived) {
             (Ok(made), _) => Ok(made),
-            // The connection broke, and all the work knows of it is a stream cut short.
+            // The connection broke. `work` only saw a stream that ended too early, so return the
+            // error of the connection.
             (Err(error), Err(broke)) if error.kind() == io::ErrorKind::UnexpectedEof => Err(PullError::Blocks(broke)),
-            // The work failed by itself - its device is full, the copy is not what the sender
-            // has - and the connection, when it broke, did so because nobody read it any more.
+            // `work` failed for its own reason: for example its device is full, or the copy differs
+            // from what the sender has. If the connection broke too, it broke because nobody read
+            // it any more.
             (Err(error), _) => Err(PullError::Blocks(error)),
         }
     }
 }
 
-/// Joins the rsync of this node to the agent that holds the data. `Err` is what that agent, or
-/// the network, had against it.
+/// Relays data between the rsync of this node and the agent of the source node. Returns `Err`
+/// when that agent refused the request, or when the connection could not be set up.
 async fn bridge(
     listener: tokio::net::UnixListener,
     source: Source,
@@ -1296,23 +1347,25 @@ async fn bridge(
         let _ = to_rsync.shutdown().await;
         received
     };
-    // rsync notices a stream that broke and says so itself; this is why it broke.
+    // rsync detects a broken stream and reports it itself. This log line says why it broke.
     if let Err(error) = tokio::try_join!(requests, data) {
         tracing::warn!(%volume, source = %source.address, %error, "the stream of the volume broke");
     }
     Ok(())
 }
 
-/// The options the receiving rsync is run with. What it asks of the far side for them is what
-/// [`sender_command`] lets through, and nothing else.
+/// Returns the options of the receiving rsync. From these options rsync builds the command
+/// for the source node, and [`sender_command`] accepts that command and nothing else.
 pub fn fetch_options(bwlimit_kib: u64) -> Vec<String> {
     checking_options(bwlimit_kib, false)
 }
 
-/// [`fetch_options`], with `--checksum` when `checksum`: files are told apart by their contents.
+/// Like [`fetch_options`], with `--checksum` when `checksum` is true: rsync then compares
+/// files by their contents.
 pub fn checking_options(bwlimit_kib: u64, checksum: bool) -> Vec<String> {
-    // Everything of the files: owners by number, hard links, ACLs, extended attributes, holes.
-    // Whole files: on a local network the delta algorithm only costs CPU.
+    // `-aHAXS --numeric-ids` copies everything of a file: numeric owners, hard links, ACLs,
+    // extended attributes and holes. `--whole-file` sends whole files: on a local network the
+    // delta algorithm only costs CPU.
     let mut options: Vec<String> =
         ["-aHAXS", "--numeric-ids", "--delete", "--whole-file", "--itemize-changes"].map(String::from).into();
     options.push(format!("--timeout={IO_TIMEOUT_SECONDS}"));
@@ -1325,11 +1378,15 @@ pub fn checking_options(bwlimit_kib: u64, checksum: bool) -> Vec<String> {
     options
 }
 
-/// The options the receiving rsync is run with for `part` of a pass that is given out in
-/// parts: those of [`checking_options`], but the far side reads the list of the part instead of
-/// walking the tree, and nothing is removed - what is gone from the source is on no list. A
-/// name that is gone since the list was written is passed over. What is asked of the far side
-/// for them is what [`part_command`] lets through.
+/// Returns the options of the receiving rsync for `part` of a pass that is served in parts.
+/// They are the options of [`checking_options`] with these differences:
+///
+/// - The source node reads the list of the part and does not walk the tree.
+/// - rsync deletes nothing from the copy, because a list does not name what was deleted from
+///   the source.
+/// - rsync skips a name that was deleted after the list was written.
+///
+/// [`part_command`] accepts the command that rsync builds from these options.
 pub fn part_options(bwlimit_kib: u64, checksum: bool, part: u32) -> Vec<String> {
     let mut options = checking_options(bwlimit_kib, checksum);
     options.retain(|option| option != "--delete");
@@ -1337,11 +1394,11 @@ pub fn part_options(bwlimit_kib: u64, checksum: bool, part: u32) -> Vec<String> 
     options
 }
 
-/// Reads `output` to its end and returns how many lines it had. Bytes are counted, not text: a
-/// line that is no UTF-8 - rsync prints the names of files as they are - is a line all the same.
-/// Taken for the end of the output, it would leave the rest unread and uncounted: rsync would
-/// stop at a full pipe until its timeout, or a pass that had brought files in line would count
-/// as one that found nothing to do.
+/// Reads `output` to its end and returns the number of its lines. It counts bytes, not text,
+/// because rsync prints file names as they are, and a line may not be valid UTF-8. A reader of
+/// text would stop at such a line as if the output had ended. The rest would stay unread and
+/// uncounted. Then rsync would block on a full pipe until its timeout, or a pass that did
+/// transfer files would look like a pass that found nothing to do.
 async fn count_lines(mut output: impl AsyncRead + Unpin) -> u64 {
     let mut buffer = vec![0u8; 64 << 10];
     let (mut lines, mut last) = (0u64, b'\n');
@@ -1354,58 +1411,60 @@ async fn count_lines(mut output: impl AsyncRead + Unpin) -> u64 {
             }
         }
     }
-    // A last line that was not ended is a line too.
+    // A last line without a line break is a line too.
     lines + u64::from(last != b'\n')
 }
 
-/// The processes of one run of rsync: rsync itself, the receiver it splits off, the remote shell
-/// it starts. Dropped while they run - the copy is given up - it kills them all. Killing rsync
-/// alone would leave the receiver writing into the directory of the copy until the node with
-/// the data ended the connection, with the directory being removed under it.
+/// The process group of one run of rsync: rsync itself, the receiver process that it forks,
+/// and the remote shell that it starts. If this value is dropped while they run, because the
+/// copy was cancelled, it kills them all. Killing only rsync would leave the receiver process
+/// running. It would write into the directory of the copy while the agent removes that
+/// directory, until the source node closes the connection.
 struct Group(Option<Pid>);
 
 impl Drop for Group {
     fn drop(&mut self) {
         if let Some(leader) = self.0 {
-            // The leader has not been waited for: the number is not given to anything else yet.
+            // Nobody has waited for the leader yet, so the kernel has not reused its PID.
             let _ = rustix::process::kill_process_group(leader, Signal::KILL);
         }
     }
 }
 
-/// What a copy is made for, besides the volume: told to the agent that holds the data, and how
-/// files are compared.
+/// What a copy is made for, besides the volume: the operation that the agent of the source
+/// node is told, and how files are compared.
 #[derive(Clone, Debug, Default)]
 pub struct Purpose {
-    /// The LocalCSIAgentOperation the copy is made for.
+    /// The `LocalCSIAgentOperation` that the copy is made for.
     pub operation: Option<String>,
-    /// Tell files apart by their contents on the first pass: see [`crate::api::Verify`].
+    /// Compare files by their contents on the first pass. See [`crate::api::Verify`].
     pub checksum: bool,
 }
 
-/// A part of a pass that the node with the data has planned.
+/// One part of a pass that the source node has prepared.
 struct Part<'a> {
     /// The name of the pass.
     pass: &'a str,
-    /// Which of its parts, counted from 1.
+    /// The number of the part, counted from 1.
     number: u32,
-    /// KiB per second this part may take of the network; zero is no limit.
+    /// The network limit of this part, in KiB per second. Zero means no limit.
     bwlimit_kib: u64,
-    /// The tree is written to while it is copied: names of the list may lead elsewhere by now,
-    /// and what could not be brought is left to the pass over the whole tree that follows.
+    /// Something writes to the tree while it is copied. A name of the list may be deleted or
+    /// replaced by now. The pass over the whole tree that follows copies what this part could
+    /// not copy.
     in_use: bool,
 }
 
-/// What rsync ends with when some of what it was to bring could not be brought.
+/// The rsync exit code when it could not transfer some of the files.
 const PARTIAL: i32 = 23;
 
-/// One run of rsync over the volume; returns how many entries it had to bring in line.
+/// Runs rsync once over the whole volume. Returns how many entries of the copy it changed.
 async fn pass(pull: &Pull, source: &Source, purpose: &Purpose, checksum: bool) -> Result<u64, PullError> {
     run(pull, source, purpose, checksum, None).await
 }
 
-/// One run of rsync: over the whole tree of the volume, or over the names of `part`. Returns
-/// how many entries it had to bring in line.
+/// Runs rsync once: over the whole tree of the volume, or over the names of `part`. Returns
+/// how many entries of the copy it changed.
 async fn run(
     pull: &Pull,
     source: &Source,
@@ -1428,19 +1487,20 @@ async fn run(
         .args(options)
         .arg("-e")
         .arg(remote_shell)
-        // The far side decides what it gives out: host and path are placeholders.
+        // The source node decides what it serves. The host and the path are placeholders.
         .arg("source:volume/")
         .arg(destination)
         .env(SOCKET_ENV, &socket)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // A group of its own: rsync splits off a receiver and starts the remote shell, and a
-        // signal to rsync alone leaves those two running.
+        // rsync gets its own process group. It forks a receiver process and starts the remote
+        // shell, and a signal to rsync alone does not stop those two.
         .process_group(0)
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(|source| PullError::Start { rsync: pull.rsync.clone(), source })?;
-    // After `child`, so that it goes first: the group is killed while its number is still taken.
+    // Declared after `child`, so that it is dropped first: the group is killed while the PID of
+    // its leader is still reserved.
     let mut group = Group(child.id().and_then(|leader| Pid::from_raw(leader as i32)));
 
     let refusal: Arc<Mutex<Option<PullError>>> = Arc::default();
@@ -1455,10 +1515,12 @@ async fn run(
         }
     });
     let complaints = tokio::spawn(tail(pipe(child.stderr.take()).map_err(PullError::Rsync)?));
-    // One line per entry that differed: counted, not kept - a volume may hold millions of files.
+    // rsync prints one line per entry that differed. The lines are counted and not stored,
+    // because a volume may have millions of files.
     let changed = count_lines(pipe(child.stdout.take()).map_err(PullError::Rsync)?).await;
     let status = child.wait().await.map_err(PullError::Rsync)?;
-    // An rsync that ended by itself has waited for what it had started.
+    // rsync exited by itself, so it has already waited for the processes that it started.
+    // Nothing is left to kill.
     group.0 = None;
     transport.abort();
     let _ = transport.await;
@@ -1468,7 +1530,7 @@ async fn run(
     }
     match status.code() {
         Some(0) => Ok(changed),
-        // Files that vanished while they were being copied: the volume is being written to.
+        // Files vanished while rsync copied them: something writes to the volume.
         Some(VANISHED) => Ok(changed.max(1)),
         Some(PARTIAL) if part.is_some_and(|part| part.in_use) => {
             tracing::info!(volume = %pull.volume, %complaints, "a part of the volume in use left something for the pass that follows");
@@ -1478,16 +1540,17 @@ async fn run(
     }
 }
 
-/// A pass over the files of a volume that the node with the data gives out in parts, for as
-/// long as it is kept: dropped, it ends the pass there.
+/// A pass over the files of a volume that the source node serves in parts. The pass exists
+/// while this value exists. Dropping it closes the connection, which ends the pass on the
+/// source node.
 struct Listed {
     name: String,
     parts: u32,
     _remote: tokio_rustls::client::TlsStream<TcpStream>,
 }
 
-/// Asks the node with the data to plan a pass over the files of the volume in `parts` parts.
-/// It walks the tree for that, which takes as long as the tree is large.
+/// Asks the source node to prepare a pass over the files of the volume in `parts` parts. The
+/// source node walks the tree for that, so the time depends on the size of the tree.
 async fn plan_tree(pull: &Pull, source: &Source, purpose: &Purpose, parts: u32) -> Result<Listed, PullError> {
     let request = Request {
         node: pull.node.clone(),
@@ -1505,13 +1568,14 @@ async fn plan_tree(pull: &Pull, source: &Source, purpose: &Purpose, parts: u32) 
     Ok(Listed { name: planned.pass, parts: planned.parts.clamp(1, MOST_PARTS), _remote: remote })
 }
 
-/// Brings the files of the volume in `wanted` parts at a time, each a run of rsync over the
-/// names of its list. Nothing is removed from the copy, and nothing is known of what is not
-/// on a list: a pass over the whole tree has to follow. Returns how many parts the node with
-/// the data gave, or `None` when it planned none: the tree is then copied as without parts.
+/// Copies the files of the volume in `wanted` parts at the same time. Each part is one run of
+/// rsync over the names of its list. The parts delete nothing from the copy and do not see
+/// files that are on no list, so a pass over the whole tree must follow. Returns how many
+/// parts the source node served. Returns `None` when the source node prepared no pass: the
+/// caller then copies the tree without parts.
 ///
-/// With `in_use` the tree is written to meanwhile, and a part that could not bring some of
-/// its names has not failed.
+/// `in_use` means that something writes to the tree during the copy. A part that could not
+/// copy some of its names has then not failed.
 async fn bring_parts(
     pull: &Pull,
     source: &Source,
@@ -1534,29 +1598,32 @@ async fn bring_parts(
         let part = Part { pass: &listed.name, number, bwlimit_kib, in_use };
         run(pull, source, purpose, checksum, Some(part))
     });
-    // A part that fails ends the others: their runs are dropped, and with them their processes.
+    // A part that fails stops the others: their futures are dropped, which kills their
+    // processes.
     let changed: u64 = futures_util::future::try_join_all(runs).await?.into_iter().sum();
     tracing::info!(volume = %pull.volume, parts, changed, "the parts of the volume have ended");
     Ok(Some(parts))
 }
 
-/// Whether the directory the volume is copied into has nothing in it yet.
+/// Returns whether the directory that the volume is copied into is empty. Returns `false`
+/// when the directory cannot be read.
 async fn empty(directory: &Path) -> bool {
     let directory = directory.to_path_buf();
     crate::blocking(move || std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_none())).await
 }
 
-/// Copies the volume into `pull.destination`, and makes sure that the copy is complete: the
-/// last pass over the data must find nothing left to transfer. Returns the number of passes.
+/// Copies the volume into `pull.destination` and makes sure that the copy is complete: the
+/// last pass must find nothing to transfer. Returns the number of passes.
 ///
-/// Stops when the future is dropped: the rsync it started is killed.
+/// Dropping the future stops the copy and kills the rsync that it started.
 pub async fn pull(pull: &Pull, source: &Source) -> Result<u32, PullError> {
     finish(pull, source, &Purpose::default()).await
 }
 
-/// [`pull`] for `purpose`. Only the first pass compares contents when asked to: it brings every
-/// file in line, and a later one finds a file changed only if something writes to the volume,
-/// which then shows in its size or time of change as well as anywhere.
+/// Like [`pull`], for `purpose`. When `purpose.checksum` is set, only the first pass compares
+/// contents. The first pass makes every file equal to the source. A later pass finds a
+/// changed file only if something writes to the volume, and such a write also changes the
+/// size or the modification time of the file.
 pub async fn finish(pull: &Pull, source: &Source, purpose: &Purpose) -> Result<u32, PullError> {
     for number in 1..=PASSES {
         let changed = pass(pull, source, purpose, purpose.checksum && number == 1).await?;
@@ -1568,15 +1635,16 @@ pub async fn finish(pull: &Pull, source: &Source, purpose: &Purpose) -> Result<u
     Err(PullError::KeepsChanging(PASSES))
 }
 
-/// [`finish`] with the bulk of the volume brought in `parts` parts at a time, when the node
-/// with the data plans them: see [`bring_parts`].
+/// Like [`finish`], but most of the volume is copied in `parts` parts at the same time when
+/// the source node prepares them. See [`bring_parts`].
 ///
-/// - A copy that compares contents starts with a pass over the whole tree, which removes what
-///   the source has removed since an earlier copy, so that the parts have the room. The parts
-///   then compare the contents of every file of the source, and the passes after them go by
-///   size and time as the later passes of [`finish`] do.
-/// - Any other copy is brought in parts only into a directory with nothing in it: with
-///   something there already, the parts would bring little.
+/// - A copy that compares contents starts with a pass over the whole tree. This pass deletes
+///   from the copy what was deleted from the source since an earlier copy, so that the parts
+///   have enough space. The parts then compare the contents of every file of the source. The
+///   passes after them compare by size and modification time, like the later passes of
+///   [`finish`].
+/// - Any other copy uses parts only when the destination directory is empty. When it already
+///   has data, the parts would copy little.
 pub async fn finish_in_parts(pull: &Pull, source: &Source, purpose: &Purpose, parts: u32) -> Result<u32, PullError> {
     if !purpose.checksum {
         if parts > 1 && empty(&pull.destination).await {
@@ -1592,16 +1660,16 @@ pub async fn finish_in_parts(pull: &Pull, source: &Source, purpose: &Purpose, pa
     if bring_parts(pull, source, purpose, true, parts, false).await?.is_none() {
         return finish(pull, source, purpose).await;
     }
-    // Every file of the source has been compared by its contents: the rest is as the passes
-    // of a copy that compares none.
+    // The parts compared the contents of every file of the source. The remaining passes
+    // compare by size and modification time, like the passes of a copy without `checksum`.
     let by_size_and_time = Purpose { operation: purpose.operation.clone(), checksum: false };
     finish(pull, source, &by_size_and_time).await
 }
 
-/// [`warm`] with the bulk of the volume brought in `parts` parts at a time, when the copy has
-/// nothing in it yet and the node with the data plans them: see [`bring_parts`]. The parts take
-/// the place of the first pass. The copy has to end with a pass that compares contents: see
-/// the design of the copy in parts.
+/// Like [`warm`], but most of the volume is copied in `parts` parts at the same time when the
+/// copy is still empty and the source node prepares them. See [`bring_parts`]. The parts
+/// replace the first pass. A copy that is made this way must end with a pass that compares
+/// contents. See the design of the copy in parts, `docs/design/parallel-copy.md`.
 pub async fn warm_in_parts(
     pull: &Pull,
     source: &Source,
@@ -1618,10 +1686,10 @@ pub async fn warm_in_parts(
     warm(pull, source, purpose, passes).await
 }
 
-/// Copies the volume into `pull.destination` while it is in use: `passes` passes, each bringing
-/// over what changed during the one before, and none required to find nothing. Files that
-/// vanish meanwhile are no failure. The copy is the start of a later [`finish`], not a copy of
-/// the volume.
+/// Copies the volume into `pull.destination` while the volume is in use. It runs `passes`
+/// passes. Each pass copies what changed during the previous one, and no pass has to find
+/// nothing to transfer. Files that vanish during a pass are not an error. The result is not a
+/// complete copy of the volume: a later [`finish`] starts from it.
 pub async fn warm(pull: &Pull, source: &Source, purpose: &Purpose, passes: u32) -> Result<(), PullError> {
     for number in 1..=passes {
         let changed = pass(pull, source, purpose, false).await?;
@@ -1630,8 +1698,8 @@ pub async fn warm(pull: &Pull, source: &Source, purpose: &Purpose, passes: u32) 
     Ok(())
 }
 
-/// A copy of a volume between two directories of one node: no network between, and so neither
-/// TLS nor compression nor a limit of bandwidth.
+/// A copy of a volume between two directories of one node. There is no network in between,
+/// so there is no TLS, no compression and no bandwidth limit.
 #[derive(Clone, Debug)]
 pub struct Local {
     /// The rsync binary.
@@ -1639,18 +1707,19 @@ pub struct Local {
     pub volume: String,
     /// The directory of the volume.
     pub source: PathBuf,
-    /// The directory the volume is copied into.
+    /// The directory that the volume is copied into.
     pub destination: PathBuf,
-    /// The source is the root of an ext4 of its own: its `lost+found` is of the filesystem and
-    /// not of the volume, and is not copied.
+    /// The source is the root of its own ext4 filesystem. Its `lost+found` belongs to the
+    /// filesystem, not to the volume, and is not copied.
     pub source_is_ext4: bool,
-    /// The destination is the root of an ext4 of its own: its `lost+found` stays whatever a
-    /// pass removes.
+    /// The destination is the root of its own ext4 filesystem. No pass deletes its
+    /// `lost+found`.
     pub destination_is_ext4: bool,
 }
 
 impl Local {
-    /// What rsync is told of the `lost+found` of the roots.
+    /// Returns the rsync filters for the `lost+found` of the two roots: hide it in the source,
+    /// protect it in the destination.
     fn filters(&self) -> Vec<&'static str> {
         let mut filters = Vec::new();
         if self.source_is_ext4 {
@@ -1662,28 +1731,33 @@ impl Local {
         filters
     }
 
-    /// Whether `failed` is of a copy that does not fit where it is written, by its bytes or, as
-    /// [`Local::out_of_files`] tells, by the number of its files.
+    /// Returns whether `failed` means that the copy does not fit into its destination: by its
+    /// bytes or, as [`Local::out_of_files`] tells, by the number of its files.
     pub fn lacks_room(failed: &PullError) -> bool {
         match failed {
-            // rsync ends so when a write of a file fails.
+            // rsync exits with this code when a write to a file fails.
             PullError::Failed { status, .. } => status.code() == Some(FILE_IO),
             PullError::Full { .. } | PullError::OutOfFiles { .. } => true,
             _ => false,
         }
     }
 
-    /// Whether `failed` is of a copy that has more files than fit where it is written.
+    /// Returns whether `failed` means that the copy has more files than its destination can
+    /// hold.
     pub fn out_of_files(failed: &PullError) -> bool {
         matches!(failed, PullError::OutOfFiles { .. })
     }
 
-    /// What a pass that rsync ended with [`PARTIAL`] failed for. rsync ends so a pass that could
-    /// not make a file, as it ends one that failed for any other reason, and removes nothing it
-    /// has made: the filesystem of the copy tells them apart, not the words of rsync. An ext4
-    /// has no file left to give then. An XFS has, and next to no bytes: it makes no file
-    /// without room for what a file takes besides its contents, so files smaller than what is
-    /// left never get to a write that fails.
+    /// Returns the error for a pass that rsync ended with [`PARTIAL`]. rsync uses this code
+    /// when it could not create a file, and also for other failures, and it removes nothing
+    /// that it created. The messages of rsync do not tell these cases apart, so the function
+    /// looks at the filesystem of the copy:
+    ///
+    /// - An ext4 that cannot create a file has no free inodes: [`PullError::OutOfFiles`].
+    /// - An XFS still has free inodes then, but almost no free bytes: [`PullError::Full`]. XFS
+    ///   creates a file only when it has space for what the file needs besides its contents.
+    ///   So files that are smaller than the free space fail when they are created, and no
+    ///   write to a file fails.
     fn partial(&self, status: std::process::ExitStatus, complaints: String) -> PullError {
         match crate::pool::stats(&self.destination) {
             Ok(stats) if stats.available_bytes < NO_ROOM_BELOW => PullError::Full { status, complaints },
@@ -1695,15 +1769,16 @@ impl Local {
     }
 }
 
-/// A copy with less than this left to write, whose pass could not make a file, is full. An XFS
-/// that made no more files of 4 KiB had 200 to 240 KiB left, of 320 MiB and of 2 GiB.
+/// A destination with less free space than this, in bytes, is full when a pass could not
+/// create a file in it. An XFS of 320 MiB and an XFS of 2 GiB both stopped creating files of
+/// 4 KiB when 200 to 240 KiB were free.
 const NO_ROOM_BELOW: u64 = 1 << 20;
 
-/// The exit code of rsync for an error in the input or the output of a file.
+/// The rsync exit code for an error in file I/O.
 const FILE_IO: i32 = 11;
 
-/// One run of rsync from the directory of the volume into its copy; returns how many entries
-/// it had to bring in line.
+/// Runs rsync once from the directory of the volume into its copy. Returns how many entries
+/// of the copy it changed.
 async fn local_pass(local: &Local, checksum: bool) -> Result<u64, PullError> {
     let (mut source, mut destination) =
         (local.source.as_os_str().to_os_string(), local.destination.as_os_str().to_os_string());
@@ -1718,8 +1793,8 @@ async fn local_pass(local: &Local, checksum: bool) -> Result<u64, PullError> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // A group of its own: rsync splits off a receiver, and a signal to rsync alone leaves
-        // that one running.
+        // rsync gets its own process group. It forks a receiver process, and a signal to rsync
+        // alone does not stop that process.
         .process_group(0)
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(|source| PullError::Start { rsync: local.rsync.clone(), source })?;
@@ -1731,14 +1806,14 @@ async fn local_pass(local: &Local, checksum: bool) -> Result<u64, PullError> {
     let complaints = complaints.await.unwrap_or_default();
     match status.code() {
         Some(0) => Ok(changed),
-        // Files that vanished while they were being copied: the volume is being written to.
+        // Files vanished while rsync copied them: something writes to the volume.
         Some(VANISHED) => Ok(changed.max(1)),
         Some(PARTIAL) => Err(local.partial(status, complaints)),
         _ => Err(PullError::Failed { status, complaints }),
     }
 }
 
-/// [`warm`] between two directories of one node.
+/// Like [`warm`], between two directories of one node.
 pub async fn local_warm(local: &Local, passes: u32) -> Result<(), PullError> {
     for number in 1..=passes {
         let changed = local_pass(local, false).await?;
@@ -1747,8 +1822,9 @@ pub async fn local_warm(local: &Local, passes: u32) -> Result<(), PullError> {
     Ok(())
 }
 
-/// [`finish`] between two directories of one node: the first pass compares contents when
-/// `checksum`, and the last one finds nothing left to bring. Returns the number of passes.
+/// Like [`finish`], between two directories of one node. The first pass compares contents
+/// when `checksum` is true. The last pass must find nothing to transfer. Returns the number
+/// of passes.
 pub async fn local_finish(local: &Local, checksum: bool) -> Result<u32, PullError> {
     for number in 1..=PASSES {
         let changed = local_pass(local, checksum && number == 1).await?;
@@ -1760,8 +1836,9 @@ pub async fn local_finish(local: &Local, checksum: bool) -> Result<u32, PullErro
     Err(PullError::KeepsChanging(PASSES))
 }
 
-/// `local-path-csi rsh <host> <command...>`: what rsync runs as its remote shell. Hands the command
-/// to the agent and joins standard input and output to it. Returns the exit code.
+/// Implements `local-path-csi rsh <host> <command...>`, which rsync runs as its remote shell.
+/// It sends the command to the agent and relays standard input and output to it. Returns the
+/// exit code.
 pub fn rsh(args: &[String]) -> i32 {
     use std::fs::File;
     use std::io::Write;
@@ -1773,16 +1850,17 @@ pub fn rsh(args: &[String]) -> i32 {
         let name = std::env::var(SOCKET_ENV)
             .map_err(|_| io::Error::other(format!("{SOCKET_ENV} is not set: rsh is started by the agent only")))?;
         let mut socket = UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)?;
-        // The first argument is the host rsync was told, a placeholder.
+        // The first argument is the host that rsync was given. It is a placeholder.
         let body = serde_json::to_vec(&args.iter().skip(1).collect::<Vec<_>>())?;
         socket.write_all(&(body.len() as u32).to_be_bytes())?;
         socket.write_all(&body)?;
-        // The descriptors themselves, by a second number each: the standard output of the
-        // library holds bytes back until a line ends, and the stream of rsync has no lines.
+        // Duplicate the descriptors and use the duplicates directly. The standard output of the
+        // standard library holds bytes back until a line ends, and the stream of rsync has no
+        // lines.
         let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
         let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-        // rsync hands its remote shell non-blocking pipes: a write to a full one would fail
-        // instead of waiting for rsync to read.
+        // rsync gives its remote shell non-blocking pipes. A write to a full pipe would fail
+        // instead of waiting until rsync reads. So make the pipes blocking.
         for descriptor in [&input, &output] {
             let flags = rustix::fs::fcntl_getfl(descriptor)?;
             rustix::fs::fcntl_setfl(descriptor, flags - OFlags::NONBLOCK)?;
@@ -1804,21 +1882,22 @@ pub fn rsh(args: &[String]) -> i32 {
     }
 }
 
-/// An agent that gives one file out as the blocks of a volume, for the tests of this crate.
+/// An agent that serves one file as the blocks of a volume, for the tests of this crate.
 #[cfg(test)]
 pub(crate) mod served {
     use super::*;
 
-    /// Gives the file `device` out as blocks, whole or in parts, to whoever asks for whatever
-    /// volume: everything of it.
+    /// Serves the whole file `device` as blocks, in one stream or in parts, to any node and
+    /// for any volume name.
     pub(crate) struct OneFile {
         pub device: PathBuf,
         pub size_bytes: u64,
-        /// For every pass that was put away: whether this process had the file open then.
+        /// One entry per pass whose cleanup ran: whether this process still had the file open at
+        /// that moment.
         pub open_when_put_away: Arc<Mutex<Vec<bool>>>,
     }
 
-    /// Whether this process has `path` open.
+    /// Returns whether this process has `path` open.
     pub(crate) fn has_open(path: &Path) -> bool {
         let open = std::fs::read_dir("/proc/self/fd").unwrap();
         open.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok()).any(|file| file == path)
@@ -1860,8 +1939,8 @@ pub(crate) mod served {
         }
     }
 
-    /// Starts an agent that gives `device` out, not packed. Returns where it is asked, and
-    /// what it noted when it put its passes away.
+    /// Starts an agent that serves `device` without compression. Returns its address with its
+    /// TLS configuration, and the list that it fills when the cleanup of a pass runs.
     pub(crate) async fn serve_file(device: &Path, size_bytes: u64) -> (Source, Arc<Mutex<Vec<bool>>>) {
         let (holder, receiver) = (tls::Identity::generate().unwrap(), tls::Identity::generate().unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1874,7 +1953,8 @@ pub(crate) mod served {
         (Source { address, tls }, open_when_put_away)
     }
 
-    /// A file of `size_bytes` whose bytes differ from place to place, in a directory of its own.
+    /// Creates a file of `size_bytes` whose bytes differ along the file, in its own directory.
+    /// Returns its path.
     pub(crate) fn file(test: &str, size_bytes: u64) -> PathBuf {
         let directory = std::env::temp_dir().join(format!("local-path-csi-served-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
@@ -1884,7 +1964,7 @@ pub(crate) mod served {
         directory.join("volume")
     }
 
-    /// What node `b` asks with for volume `pv-1` and operation `op-1`.
+    /// Returns the request of node `b` for volume `pv-1` and operation `op-1`.
     pub(crate) fn asking(compare: bool) -> Blocks {
         Blocks {
             node: "b".into(),
@@ -1923,12 +2003,12 @@ mod tests {
             "rsync --server -lWHogDtpAXrSe.iLsfxCIvu --numeric-ids . /x/",
             // Another program.
             "sh --server --sender -c . /x/",
-            // Options a fetch never uses.
+            // Options that a fetch never uses.
             "rsync --server --sender -logDtpr --remove-source-files . /x/",
             "rsync --server --sender -logDtpr --files-from=/etc/shadow . /x/",
             "rsync --server --sender -logDtpr --bwlimit=1;reboot . /x/",
             "rsync --server --sender -logDtpr - . /x/",
-            // The sender would take its real arguments, path and all, from the connection.
+            // The sender would read its real arguments, including the path, from the connection.
             "rsync --server --sender -s . /x/",
             "rsync --server --sender -se.LsfxCIvu . /x/",
             "rsync --server --sender -logDtprse.iLsfxCIvu . /x/",
@@ -1938,10 +2018,10 @@ mod tests {
             "rsync --server --sender -logDtprLe.iLsfxCIvu . /x/",
             "rsync --server --sender -logDtprk . /x/",
             "rsync --server --sender -logDtprK . /x/",
-            // Any other short option a fetch never uses.
+            // Any other short option that a fetch never uses.
             "rsync --server --sender -logDtprz . /x/",
             "rsync --server --sender -e.iLsfxCIvu;reboot . /x/",
-            // No options at all, and not even a command.
+            // No options at all, and an empty command.
             "rsync --server --sender",
             "",
         ] {
@@ -1956,10 +2036,11 @@ mod tests {
     async fn lines_are_counted_whatever_bytes_they_are_made_of() {
         assert_eq!(count_lines(&b""[..]).await, 0);
         assert_eq!(count_lines(&b">f+++++++++ a\n>f+++++++++ b\n"[..]).await, 2);
-        // A file name in Latin-1 between two in ASCII: not UTF-8, and still one line of three.
+        // A Latin-1 file name between two ASCII names. It is not valid UTF-8 and is still one
+        // line of three.
         assert_eq!(count_lines(&b">f+++++++++ a\n>f+++++++++ caf\xe9\xff\n>f+++++++++ b\n"[..]).await, 3);
         assert_eq!(count_lines(&b"a\nb"[..]).await, 2, "a last line without its end");
-        // More than is read at once.
+        // More data than one read returns.
         let many = b"cd+++++++++ directory/\n".repeat(100_000);
         assert_eq!(count_lines(&many[..]).await, 100_000);
     }
@@ -1968,7 +2049,7 @@ mod tests {
     async fn complaints_are_read_to_the_end_whatever_bytes_they_are_made_of() {
         assert_eq!(tail(&b""[..]).await, "");
         assert_eq!(tail(&b"one\ntwo\r\nthree"[..]).await, "one; two; three");
-        // The name of the file is in Latin-1: the complaint after it must not be lost.
+        // The file name is in Latin-1. The message after it must not be lost.
         let complaints = &b"rsync: open \"caf\xe9\" failed: Permission denied (13)\nrsync error: some files could not be transferred (code 23)\n"[..];
         assert_eq!(
             tail(complaints).await,
@@ -1988,7 +2069,7 @@ mod tests {
             assert!(!socket.keepalive().unwrap(), "a socket is not kept alive unless asked");
             keep_alive(stream).unwrap();
             assert!(socket.keepalive().unwrap());
-            // A peer that is gone is noticed after 60 + 3 * 10 seconds of silence.
+            // A dead peer is detected after 60 + 3 * 10 seconds without traffic.
             assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(60));
             assert_eq!(socket.tcp_keepalive_interval().unwrap(), Duration::from_secs(10));
             assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
@@ -1998,7 +2079,7 @@ mod tests {
     #[test]
     fn capabilities_of_the_receiver_are_not_options() {
         let directory = Path::new("/mnt/pool/volumes/pv-1/data");
-        // After `e` the letters `s` and `L` say what the receiver can do, and ask for nothing.
+        // After `e`, the letters `s` and `L` are capabilities of the receiver, not options.
         for asked in [
             "rsync --server --sender -lWHogDtpAXrSe.iLsfxCIvu . /x/",
             "rsync --server --sender -logDtpre.LsfxC . /x/",
@@ -2013,7 +2094,8 @@ mod tests {
         let device = served::file("planned-for", 1 << 20);
         let (source, _) = served::serve_file(&device, 1 << 20).await;
         let pass = plan_blocks(&served::asking(false), 1, &source).await.unwrap();
-        // The gate of this test lets everybody have a part: what refuses is the pass.
+        // The gate of this test admits every request for a part. The refusals come from the
+        // check against the pass.
         let part = |node: &str, volume: &str, operation: &str, pass: &str| Request {
             node: node.into(),
             volume: volume.into(),
@@ -2040,7 +2122,7 @@ mod tests {
         assert_eq!(refusal(part("c", "pv-1", "op-1", &pass.name)).await, another);
         assert_eq!(refusal(part("b", "pv-1", "op-1", "no-such")).await, "no pass no-such is planned here");
         assert!(ask(&source, &part("b", "pv-1", "op-1", &pass.name)).await.is_ok());
-        // A pass that is over gives out no part.
+        // A pass that has ended serves no part.
         let name = pass.name.clone();
         drop(pass);
         for _ in 0..500 {
@@ -2055,12 +2137,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn snapshot_is_put_away_only_when_no_part_reads_it_any_more() {
-        // More than waits between two nodes unread: the part that sends it has to wait.
+        // The file is larger than the buffers between the two nodes, so the part that sends it
+        // has to wait for a reader.
         let size = 64 << 20;
         let device = served::file("put-away", size);
         let (source, put_away) = served::serve_file(&device, size).await;
         let pass = plan_blocks(&served::asking(false), 1, &source).await.unwrap();
-        // A part that nobody reads: the node with the data holds the file open and waits.
+        // Nobody reads this part, so the source node keeps the file open and waits.
         let part = pass.part().await.unwrap();
         for _ in 0..500 {
             if served::has_open(&device) {
@@ -2070,7 +2153,7 @@ mod tests {
         }
         assert!(served::has_open(&device), "the part does not read the snapshot");
         assert!(put_away.lock().unwrap().is_empty());
-        // The pass is given up while its part is still held.
+        // Drop the pass while its part still exists.
         drop(pass);
         for _ in 0..500 {
             if !put_away.lock().unwrap().is_empty() {
@@ -2083,7 +2166,7 @@ mod tests {
         std::fs::remove_dir_all(device.parent().unwrap()).unwrap();
     }
 
-    /// What rsync 3.5.2 asks of the far side for [`part_options`] of part 3.
+    /// The command that rsync 3.5.2 sends to the source node for [`part_options`] of part 3.
     const PART: &str = "rsync --server --sender -lWHogDtpAXRSe.LsfxCIvu --timeout=300 --ignore-missing-args \
                         --numeric-ids --files-from 3 --from0 . volume/";
 
@@ -2098,7 +2181,7 @@ mod tests {
         let expected = "rsync --server --sender -lWHogDtpAXRSe.LsfxCIvu --timeout=300 --ignore-missing-args \
                         --numeric-ids --files-from /pool/lists/pass/3 --from0 . /pool/volumes/pv-1/data/";
         assert_eq!(command, expected.split_whitespace().collect::<Vec<_>>());
-        // With contents compared, a limit, and the number after an equals sign.
+        // With `--checksum`, a bandwidth limit, and the number after an equals sign.
         let checking = PART.replace("XRS", "XRcS").replace("--files-from 3", "--bwlimit=100 --files-from=4");
         let command = part_command(&args(&checking), Path::new("/d"), list).unwrap();
         assert!(command.windows(2).any(|pair| pair[0] == "--files-from" && pair[1] == "/pool/lists/pass/4"));
@@ -2107,21 +2190,21 @@ mod tests {
     #[test]
     fn part_is_asked_for_by_its_number_and_by_nothing_else() {
         let refused = |command: &str| part_command(&args(command), Path::new("/d"), list).unwrap_err();
-        // A path is never read, whatever it is.
+        // A path is never accepted, whatever it is.
         for path in ["/etc/shadow", "../1", "1/../../x", "", "-1", "+1", "1x"] {
             let asked = PART.replace("--files-from 3", &format!("--files-from={path}"));
             assert_eq!(refused(&asked), BadCommand::NoList, "{path:?}");
         }
         assert_eq!(refused(&PART.replace("--files-from 3", "--files-from /etc/shadow")), BadCommand::NoList);
-        // A part the pass does not have.
+        // A part that the pass does not have.
         assert_eq!(refused(&PART.replace("--files-from 3", "--files-from 5")), BadCommand::NoPart(5));
         assert_eq!(refused(&PART.replace("--files-from 3", "--files-from 0")), BadCommand::NoPart(0));
-        // One list, of names ended by a zero byte and relative to the directory.
+        // Exactly one list, with names that end with a zero byte and are relative to the directory.
         assert_eq!(refused(&PART.replace("--from0", "--files-from 2 --from0")), BadCommand::NoList);
         assert_eq!(refused(&PART.replace(" --from0", "")), BadCommand::NoList);
         assert_eq!(refused(&PART.replace(" --files-from 3", "")), BadCommand::NoList);
         assert_eq!(refused(&PART.replace("XRS", "XS")), BadCommand::NoList);
-        // No walk of the tree, no arguments read from the connection, no link followed.
+        // No walk of the tree, no arguments from the connection, no symbolic links followed.
         for (flag, cluster) in [("r", "-lWHogDtpAXRrSe.LsfxCIvu"), ("s", "-lWHogDtpAXRsS"), ("L", "-LlWHogDtpAXRS")] {
             let asked = PART.replace("-lWHogDtpAXRSe.LsfxCIvu", cluster);
             assert_eq!(refused(&asked), BadCommand::Option(cluster.to_string()), "{flag}");
@@ -2131,15 +2214,15 @@ mod tests {
             BadCommand::Option("--copy-links".into())
         );
         assert_eq!(refused("rsync --server -R --files-from 1 --from0 . x"), BadCommand::NotASender);
-        // An option that takes the next argument for its value would take the dot, and the
-        // sender would read the names of the list from where it was started.
+        // An option that takes the next argument as its value would take the dot. The sender
+        // would then read the names of the list relative to the directory it was started in.
         for cluster in ["-e", "-lWHogDtpAXRSe"] {
             let asked = format!("{} {cluster} . volume/", PART.trim_end_matches(" . volume/"));
             assert_eq!(refused(&asked), BadCommand::Option(cluster.to_string()));
             let whole = format!("rsync --server --sender -lWHogDtpAXrSe.LsfxCIvu {cluster} . /x/");
             assert_eq!(sender_command(&args(&whole), Path::new("/d")), Err(BadCommand::Option(cluster.to_string())));
         }
-        // And a whole tree is not asked for with a list.
+        // A request for a whole tree must not have a list.
         assert!(sender_command(&args(PART), Path::new("/d")).is_err());
     }
 

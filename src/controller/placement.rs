@@ -1,13 +1,13 @@
-//! Where the pods of a volume may be scheduled: the labels of the nodes.
+//! Node labels of volumes: they decide where the pods of a volume can be scheduled.
 //!
-//! The PersistentVolume of a volume asks for a node that carries the label of the volume, and
-//! never asks for anything else. Which nodes carry it is decided here, from the volumes and
-//! what is seen of the cluster: the labels say nothing the LocalPathVolumes do not, and a label
-//! that is wrong makes a pod wait, never a volume mounted where its data is not - that is still
-//! refused when the volume is published.
+//! The PersistentVolume of a volume requires a node that has the label of the volume, and requires
+//! nothing else. This module decides which nodes have the label. It decides from the
+//! `LocalPathVolume`s and from the state of the cluster, so the labels hold no information of their
+//! own. A wrong label only makes a pod wait. It never lets a volume be mounted on a node that does
+//! not hold its data: `publish` still refuses that.
 //!
-//! A label is added by whoever needs it there; labels are taken off by the controller that
-//! leads, and by nobody else.
+//! Any part of the driver that needs a label on a node adds it. Only the leader controller removes
+//! labels.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -24,14 +24,14 @@ use super::{ControllerService, capacity};
 use crate::store::{Claimant, ClusterNode};
 use crate::{api, events, store};
 
-/// How often the labels are looked at when nothing is seen to change: an agent that falls
-/// silent is no change of anything that is watched.
+/// How often the labels are checked when no watched object changes. An agent that stops reporting
+/// changes nothing that is watched, so only this timer notices it.
 const LOOK_EVERY: Duration = Duration::from_secs(10);
-/// The least time between two looks: the agents write the status of their volumes all the time.
+/// The minimum time between two checks: the agents write the status of their volumes all the time.
 const LOOK_APART: Duration = Duration::from_millis(100);
 
-/// The node affinity of the PersistentVolume of the volume `name`, whatever its mobility: a
-/// node that carries the label of the volume.
+/// Returns the node affinity for the PersistentVolume of volume `name`: a node that has the label
+/// of the volume. It is the same for any mobility.
 pub fn node_affinity(name: &str) -> VolumeNodeAffinity {
     let label = NodeSelectorRequirement {
         key: crate::placement_label(name),
@@ -45,46 +45,47 @@ pub fn node_affinity(name: &str) -> VolumeNodeAffinity {
     }
 }
 
-/// Whether the pods of the PersistentVolume go where the label of its volume is: it was not
-/// created by an earlier version, whose volumes named a node or any node with storage.
+/// Returns `true` when the PersistentVolume requires the label of its volume. Returns `false` for a
+/// PersistentVolume from an older version of the driver, which required a named node or any node
+/// with storage.
 pub fn follows_label(volume: &PersistentVolume) -> bool {
     let name = volume.metadata.name.as_deref().unwrap_or_default();
     let affinity = volume.spec.as_ref().and_then(|spec| spec.node_affinity.as_ref());
     affinity == Some(&node_affinity(name))
 }
 
-/// What the labels are decided from.
+/// The input for the decision about the labels.
 #[derive(Debug, Clone, Default)]
 pub struct Picture {
     pub volumes: Vec<api::LocalPathVolume>,
     pub operations: Vec<api::LocalCSIAgentOperation>,
-    /// The reports of the agents: which nodes have one, and the room of their pools.
+    /// The reports of the agents: which nodes have an agent, and the space in their pools.
     pub agents: Vec<api::LocalPathNode>,
     pub nodes: Vec<ClusterNode>,
-    /// The attachments the cluster wants, as `(volume, node)`.
+    /// The attachments that the cluster wants, as `(volume, node)`.
     pub attachments: Vec<(String, String)>,
-    /// The pods that mount the volumes and have not finished, in the order of their names.
+    /// The pods that mount the volumes and have not finished, sorted by name.
     pub pods: Vec<Claimant>,
     pub unix_now: u64,
     pub agent_timeout_seconds: u64,
 }
 
-/// Why a volume that follows its pods is let go of the node with its data.
+/// Why a `Floating` volume is released from the node that holds its data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cause {
     /// The node is closed for scheduling.
     Closed,
-    /// A pod of this name mounts the volume, and the scheduler finds no node for it.
+    /// A pod with this name mounts the volume, and the scheduler finds no node for the pod.
     Stuck(String),
 }
 
-/// Where the labels have to be.
+/// The decision: where the labels must be.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Wanted {
-    /// The nodes that carry the label of each volume.
+    /// For each volume, the nodes that must have its label.
     pub nodes: BTreeMap<String, BTreeSet<String>>,
-    /// The volumes let go of the node with their data, and why. One of them has the label on
-    /// other nodes as well when there is room for it there.
+    /// The volumes that are released from the node that holds their data, and why. A released
+    /// volume also has its label on other nodes, when they have space for it.
     pub released: BTreeMap<String, Cause>,
 }
 
@@ -97,7 +98,8 @@ impl Picture {
         self.agents.iter().find(|agent| agent.metadata.name.as_deref() == Some(node))
     }
 
-    /// Whether the agent of the node is there to send or to take a copy.
+    /// Returns `true` when the agent of the node reports in time and can do copy operations, so it
+    /// can send or receive a copy.
     fn reporting(&self, node: &str) -> bool {
         let status = self.agent(node).and_then(|agent| agent.status.as_ref());
         let age = status.and_then(|status| status.report_age(self.unix_now));
@@ -110,7 +112,7 @@ impl Picture {
         recorded || self.attachments.iter().any(|(attached, _)| attached == name_of(volume))
     }
 
-    /// Whether a migration copies the volume, or is taking it to its target.
+    /// Returns `true` when a migration copies the volume or is moving it to its target node.
     fn migrated(&self, volume: &api::LocalPathVolume) -> bool {
         let name = name_of(volume);
         self.operations.iter().any(|op| {
@@ -121,14 +123,16 @@ impl Picture {
         })
     }
 
-    /// Whether a migration has work with the volume, done or not: where the pods of the volume
-    /// are is then its business, and a pod on the wrong node is one it evicts.
+    /// Returns `true` when a migration has any operation for the volume, finished or not. The
+    /// migration then decides where the pods of the volume run, and it evicts a pod on the wrong
+    /// node.
     fn in_a_migration(&self, volume: &api::LocalPathVolume) -> bool {
         self.operations.iter().any(|op| op.spec.volume == name_of(volume) && op.of_a_migration())
     }
 
-    /// Whether the volume may go to another node after a pod: it follows its pods, is in place
-    /// and is not on its way already, and the agent of its node is there to send it.
+    /// Returns `true` when the volume can move to another node after a pod. The volume must be
+    /// `Floating` and `Ready`, it must not be moving already, and the agent of its node must be
+    /// able to send it.
     fn movable(&self, volume: &api::LocalPathVolume) -> bool {
         volume.spec.mobility == api::Mobility::Floating
             && volume.metadata.deletion_timestamp.is_none()
@@ -139,17 +143,17 @@ impl Picture {
             && self.reporting(volume.data_node())
     }
 
-    /// The pods that mount the volume.
+    /// Returns the pods that mount the volume.
     fn pods_of<'a>(&'a self, volume: &'a api::LocalPathVolume) -> impl Iterator<Item = &'a Claimant> {
         self.pods.iter().filter(|pod| pod.volumes.iter().any(|mounted| mounted == name_of(volume)))
     }
 
-    /// The volumes let go of the node with their data, and why.
+    /// Returns the volumes that are released from the node that holds their data, and why.
     fn released(&self) -> BTreeMap<String, Cause> {
         let mut released = BTreeMap::new();
         let closed = |node: &str| self.nodes.iter().any(|seen| seen.name == node && seen.closed);
         for volume in self.volumes.iter().filter(|volume| self.movable(volume)) {
-            // A volume in use stays for the pod that has it, whoever else waits.
+            // A volume in use stays for the pod that uses it, even when another pod waits.
             let waiting = || self.pods_of(volume).find(|pod| pod.unschedulable).filter(|_| !self.attached(volume));
             let cause = if closed(volume.data_node()) {
                 Cause::Closed
@@ -163,19 +167,21 @@ impl Picture {
         released
     }
 
-    /// The nodes each volume that is let go may move to. No node is promised more than it has
-    /// room for, and the volumes of one pod are promised the same nodes: a pod is never sent
-    /// where one of its volumes would not fit.
+    /// Returns the nodes that each released volume may move to. No node is offered more volumes
+    /// than it has space for. All volumes of one pod are offered the same nodes, so that a pod is
+    /// never scheduled to a node where one of its volumes does not fit.
     fn promised(&self, released: &BTreeMap<String, Cause>) -> BTreeMap<String, BTreeSet<String>> {
-        // The volumes of one pod on one node go together; a volume no pod mounts, alone.
+        // The volumes of one pod on one node form a group. A volume that no pod mounts is a group
+        // of its own.
         let mut groups: BTreeMap<(String, String), Vec<&api::LocalPathVolume>> = BTreeMap::new();
         for volume in self.volumes.iter().filter(|volume| released.contains_key(name_of(volume))) {
             let pod = self.pods_of(volume).next().map(|pod| format!("pod {}/{}", pod.namespace, pod.name));
             let key = pod.unwrap_or_else(|| format!("volume {}", name_of(volume)));
             groups.entry((volume.data_node().to_string(), key)).or_default().push(volume);
         }
-        // The ones that were promised nodes before come first: a promise holds while the room
-        // does, whoever else comes to ask. The rest is in the order of the names.
+        // Groups that already have labels on other nodes come first: an earlier offer stays valid
+        // while the space is there, even when other volumes need it too. The other groups follow in
+        // the order of their names.
         let holds = |volume: &&api::LocalPathVolume| {
             let elsewhere = |node: &&ClusterNode| node.name != volume.data_node();
             self.nodes.iter().filter(elsewhere).any(|node| node.volumes.contains(name_of(volume)))
@@ -208,7 +214,7 @@ impl Picture {
                 if !needed.iter().all(|(pool, bytes)| left(pool).is_some_and(|left| left >= *bytes)) {
                     continue;
                 }
-                // A volume moves between two pools of one kind.
+                // A volume moves only between two pools of the same backend.
                 if !group.iter().all(|volume| capacity::fits(self.agent(node_name), volume).is_ok()) {
                     continue;
                 }
@@ -226,14 +232,17 @@ impl Picture {
     }
 }
 
-/// Where the labels of the volumes have to be.
+/// Returns where the labels of the volumes must be.
 ///
-/// The label of a volume is on the node with its data. A volume on its way has it on the node it
-/// is sent to as well, and one that follows its pods on the nodes its pods are bound to and the
-/// cluster wants it attached to. A volume that follows its pods and is let go - its node is
-/// closed for scheduling, or the scheduler finds no node for a pod that mounts it - has it on
-/// the nodes with room for it besides. A volume a migration is taking to its target has it on the target
-/// alone: a pod created from then on goes there and waits for the volume.
+/// - Every volume has its label on the node that holds its data, and on the node it is attached to.
+/// - A moving volume also has it on the target node (`spec.node`).
+/// - A `Floating` volume also has it on the nodes that its pods are bound to, and on the nodes that
+///   the cluster wants it attached to.
+/// - A released `Floating` volume also has it on the nodes that have space for it. A volume is
+///   released when its node is closed for scheduling, or when the scheduler finds no node for a pod
+///   that mounts it.
+/// - A volume that a migration is moving to its target node has it on the target node only. A pod
+///   that is created from then on is scheduled there and waits for the volume.
 pub fn wanted(picture: &Picture) -> Wanted {
     let released = picture.released();
     let mut promised = picture.promised(&released);
@@ -249,12 +258,12 @@ pub fn wanted(picture: &Picture) -> Wanted {
         } else {
             on.insert(volume.data_node().to_string());
             on.extend(volume.destination().map(str::to_string));
-            // The kubelet looks at the labels whenever it mounts the volume, and mounts it again
-            // for the pods that run when it is restarted.
+            // The kubelet checks the labels every time it mounts the volume. After a restart it
+            // mounts the volume again for the running pods, so the attached node keeps the label.
             on.extend(volume.status.as_ref().and_then(|status| status.attached_node.clone()));
             if volume.spec.mobility == api::Mobility::Floating {
-                // A pod that got its node while the volume was let go is there before the
-                // cluster asks for the volume: the label stays under it meanwhile.
+                // A pod that was bound to a node while the volume was released is there before the
+                // cluster asks for the attachment. The node of the pod keeps the label meanwhile.
                 if !picture.in_a_migration(volume) {
                     on.extend(picture.pods_of(volume).filter_map(|pod| pod.node.clone()));
                 }
@@ -268,15 +277,15 @@ pub fn wanted(picture: &Picture) -> Wanted {
     Wanted { nodes, released }
 }
 
-/// The labels to give a node and to take off it.
+/// The labels to add to a node and to remove from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Change {
     pub add: Vec<String>,
     pub remove: Vec<String>,
 }
 
-/// What has to change on the nodes for the labels to be where they are `wanted`, by node. A
-/// node the cluster does not have gets nothing.
+/// Returns, for each node, the changes that bring the labels to where `wanted` says. A node that is
+/// not in the cluster gets no change.
 pub fn changes(wanted: &Wanted, nodes: &[ClusterNode]) -> BTreeMap<String, Change> {
     let mut changes = BTreeMap::new();
     for node in nodes {
@@ -296,9 +305,10 @@ pub fn changes(wanted: &Wanted, nodes: &[ClusterNode]) -> BTreeMap<String, Chang
 
 impl<S: store::Store> ControllerService<S> {
     async fn picture(&self) -> Result<Picture, Status> {
-        // The labels first, the volumes after them: of the two the labels may be the older, never
-        // the volumes. A label is then given again or taken off a pass later; the other way
-        // round one that was just put right would be put back as an older volume wants it.
+        // Read the labels first and the volumes after them. Then the labels can be older than the
+        // volumes, but never the reverse. With older labels, a label is at worst added or removed
+        // one pass later. With older volumes, a label that was just corrected would be changed back
+        // to what the old state of the volume asks for.
         let nodes = self.store.cluster_nodes().await?;
         Ok(Picture {
             nodes,
@@ -312,16 +322,16 @@ impl<S: store::Store> ControllerService<S> {
         })
     }
 
-    /// Puts the labels of these volumes where they have to be now, and returns when they are
-    /// there: for the one who has just decided where the pods of the volumes are to go, and
-    /// stops the pods next. Only the controller that leads may call it: labels are taken off.
+    /// Puts the labels of these volumes where they must be now, and returns when the labels are
+    /// written. The caller has just decided where the pods of the volumes must go, and stops the
+    /// pods next. Only the leader controller may call it, because it removes labels.
     pub(super) async fn settle(&self, volumes: &[&str]) -> Result<(), Status> {
         let picture = self.picture().await?;
         let wanted = wanted(&picture);
         let mut changes: BTreeMap<&str, Change> = BTreeMap::new();
         for name in volumes {
             let Some(on) = wanted.nodes.get(*name) else { continue };
-            // Given again where the watch shows the label already: what it shows may be old.
+            // Add the label again even where the watch already shows it: the watch may be stale.
             for node in on {
                 changes.entry(node.as_str()).or_default().add.push(name.to_string());
             }
@@ -337,19 +347,20 @@ impl<S: store::Store> ControllerService<S> {
         Ok(())
     }
 
-    /// Gives `node` the label of the volume: a pod of the volume may be scheduled there.
+    /// Adds the label of the volume to `node`, so that a pod of the volume can be scheduled there.
     pub(super) async fn admit_to(&self, volume: &str, node: &str) -> Result<(), Status> {
         Ok(self.store.label_node(node, &[volume.to_string()], &[]).await?)
     }
 
-    /// Puts the labels of all volumes where they have to be, and takes off the ones that are
-    /// left of volumes that are gone.
+    /// Puts the labels of all volumes where they must be, and removes the labels of deleted
+    /// volumes.
     pub(super) async fn place_once(&self) -> Result<(), Status> {
         let picture = self.picture().await?;
         let wanted = wanted(&picture);
         let mut changes = changes(&wanted, &picture.nodes);
-        // A label of a volume that is not among the ones the watch shows: the volume is gone,
-        // or another replica created it a moment ago and gave its node the label.
+        // A label of a volume that the watch does not show: either the volume is deleted, or
+        // another replica created it a moment ago and labelled its node. The label is kept when the
+        // API server still has the volume.
         let unknown = |volume: &&String| !wanted.nodes.contains_key(*volume);
         let unknown: BTreeSet<String> =
             changes.values().flat_map(|change| &change.remove).filter(unknown).cloned().collect();
@@ -360,8 +371,8 @@ impl<S: store::Store> ControllerService<S> {
                 }
             }
         }
-        // All at once: the scheduler takes a waiting pod up at the first label it sees, with
-        // the nodes that have theirs by then.
+        // Write all changes at the same time. The scheduler picks up a waiting pod at the first
+        // label it sees, and considers only the nodes that have the label by then.
         let written = changes.iter().map(|(node, change)| async move {
             let done = self.store.label_node(node, &change.add, &change.remove).await;
             (node, change, done)
@@ -381,7 +392,8 @@ impl<S: store::Store> ControllerService<S> {
         let Some(events) = &self.events else { return Ok(()) };
         for (name, nodes) in opened {
             let Some(volume) = picture.volumes.iter().find(|volume| name_of(volume) == name) else { continue };
-            // The node of its data, or where a pod took it, is not news.
+            // Do not report the node that holds the data: the volume may have moved there after a
+            // pod.
             let nodes: Vec<&str> = nodes.into_iter().filter(|node| *node != volume.data_node()).collect();
             if nodes.is_empty() {
                 continue;
@@ -397,8 +409,8 @@ impl<S: store::Store> ControllerService<S> {
         Ok(())
     }
 
-    /// Keeps the labels of the nodes where the volumes need them, while this controller leads
-    /// and until the process is told to stop.
+    /// Keeps the node labels where the volumes need them, in a loop, while this controller is the
+    /// leader and until the process is told to stop.
     pub async fn place(self: Arc<Self>, mut leading: watch::Receiver<bool>) {
         loop {
             if leading.wait_for(|leads| *leads).await.is_err() {
@@ -426,8 +438,8 @@ mod tests {
     const NOW: u64 = 100_000;
     const TIMEOUT: u64 = 120;
 
-    /// A ready volume of `size` in pool default, with its data on `node`, of claim `<name>` in
-    /// namespace shop.
+    /// Returns a ready volume of `size` in pool `default`, with its data on `node`. Its claim is
+    /// `<name>` in namespace `shop`.
     fn volume(name: &str, node: &str, mobility: api::Mobility, size: u64) -> api::LocalPathVolume {
         let spec = serde_json::json!({
             "pool": "default", "sizeBytes": size, "node": node, "dirMode": "0770",
@@ -462,8 +474,8 @@ mod tests {
         volume
     }
 
-    /// The report of an agent that can be asked for copies, made `age` seconds ago, with these
-    /// pools as `(name, allocatable bytes)`.
+    /// Returns the report of an agent that can do copy operations. The report was made `age`
+    /// seconds ago and has these pools as `(name, allocatable bytes)`.
     fn agent(node: &str, age: u64, pools: &[(&str, u64)]) -> api::LocalPathNode {
         let pool = |(name, bytes): &(&str, u64)| api::PoolStatus {
             name: name.to_string(),
@@ -491,7 +503,7 @@ mod tests {
         ClusterNode { name: name.to_string(), ..Default::default() }
     }
 
-    /// A pod of namespace shop that mounts these volumes, bound to `node`.
+    /// Returns a pod of namespace `shop` that mounts these volumes and is bound to `node`.
     fn pod(name: &str, node: &str, volumes: &[&str]) -> Claimant {
         Claimant {
             namespace: "shop".into(),
@@ -502,12 +514,13 @@ mod tests {
         }
     }
 
-    /// A pod of namespace shop that mounts these volumes, and that the scheduler finds no node for.
+    /// Returns a pod of namespace `shop` that mounts these volumes and that the scheduler finds no
+    /// node for.
     fn waiting(name: &str, volumes: &[&str]) -> Claimant {
         Claimant { node: None, unschedulable: true, ..pod(name, "", volumes) }
     }
 
-    /// An operation of a migration that copies the volume to `node`.
+    /// Returns an operation of a migration that copies the volume to `node`.
     fn migration_operation(
         kind: &str,
         volume: &str,
@@ -525,7 +538,8 @@ mod tests {
         operation
     }
 
-    /// Nodes a, b and c, open, each with an agent and 100 GiB in pool default.
+    /// Returns a cluster of nodes a, b and c. Every node is open for scheduling, has an agent and
+    /// has 100 GiB in pool `default`.
     fn cluster(volumes: Vec<api::LocalPathVolume>) -> Picture {
         Picture {
             volumes,
@@ -541,7 +555,7 @@ mod tests {
         picture.nodes.iter_mut().find(|node| node.name == name).unwrap().closed = true;
     }
 
-    /// The nodes that have to carry the label of the volume.
+    /// Returns the nodes that must have the label of the volume.
     fn on(picture: &Picture, volume: &str) -> Vec<String> {
         wanted(picture).nodes[volume].iter().cloned().collect()
     }
@@ -578,7 +592,7 @@ mod tests {
             agent("d", 1, &[("default", 100 * GIB)]),
         ];
         picture.nodes.push(node("d"));
-        // A node without an agent has no pool to take a volume.
+        // A node without an agent has no pool that could take a volume.
         picture.nodes.push(node("e"));
         close(&mut picture, "a");
         close(&mut picture, "d");
@@ -593,14 +607,15 @@ mod tests {
             agent.status.as_mut().unwrap().pools[0].backend = api::PoolBackend::ThinLvm;
             agent
         };
-        // A directory: node c has a thin pool under the name of its pool.
+        // The volume is a directory, and node c has a thin pool under the name of its pool.
         let mut picture = cluster(vec![attached(floating("pvc-f", "a"), "a")]);
         picture.agents =
             vec![agent("a", 1, &[("default", 100 * GIB)]), agent("b", 1, &[("default", 100 * GIB)]), thin("c")];
         close(&mut picture, "a");
         assert_eq!(on(&picture, "pvc-f"), ["a", "b"]);
 
-        // A thin logical volume: node b has a directory under the name of its pool.
+        // The volume is a thin logical volume, and node b has a directory pool under the name of
+        // its pool.
         let mut device = attached(floating("pvc-f", "a"), "a");
         device.spec.fs_type = Some("ext4".into());
         let mut picture = cluster(vec![device]);
@@ -620,7 +635,7 @@ mod tests {
     #[test]
     fn node_opened_again_takes_its_volume_back() {
         let mut picture = cluster(vec![floating("pvc-f", "a")]);
-        // The labels of the time the node was closed are still there.
+        // Nodes b and c still have the labels from the time when node a was closed.
         for name in ["b", "c"] {
             picture.nodes.iter_mut().find(|node| node.name == name).unwrap().volumes.insert("pvc-f".into());
         }
@@ -631,7 +646,8 @@ mod tests {
         assert_eq!(changes["b"], Change { add: vec![], remove: vec!["pvc-f".into()] });
         assert_eq!(changes["c"], Change { add: vec![], remove: vec!["pvc-f".into()] });
 
-        // A pod was scheduled to b before the node was opened: the volume is asked for there.
+        // A pod was scheduled to b before node a was opened again: the cluster asks for the volume
+        // on b.
         picture.attachments = vec![("pvc-f".into(), "b".into())];
         assert_eq!(on(&picture, "pvc-f"), ["a", "b"], "the label under the pod stays");
     }
@@ -651,14 +667,15 @@ mod tests {
 
     #[test]
     fn volume_a_migration_takes_to_its_target_has_the_label_there_alone() {
-        // The warm copy: the pods run where the data is, and stay there whatever happens to
-        // the node.
+        // The warm copy: the pods run on the node that holds the data, and stay there whatever
+        // happens to the node.
         let mut picture = cluster(vec![attached(floating("pvc-f", "a"), "a")]);
         picture.operations = vec![migration_operation("Copy", "pvc-f", "b", Some(api::TransferState::Copied))];
         close(&mut picture, "a");
         assert_eq!(on(&picture, "pvc-f"), ["a"]);
 
-        // The cutover: the volume is sent to the target, and a pod created now goes there.
+        // The cutover: `spec.node` is the target node, and a pod that is created now is scheduled
+        // there.
         for mobility in [api::Mobility::Floating, api::Mobility::Pinned] {
             let fenced = sent_to(attached(volume("pvc-m", "a", mobility, GIB), "a"), "b");
             let mut picture = cluster(vec![fenced]);
@@ -666,7 +683,7 @@ mod tests {
             assert_eq!(on(&picture, "pvc-m"), ["b"], "{mobility:?}");
         }
 
-        // Called back: the volume is sent to where its data is again.
+        // Cancelled: `spec.node` is again the node that holds the data.
         let mut picture = cluster(vec![pinned("pvc-m", "a")]);
         picture.operations = vec![
             migration_operation("Copy", "pvc-m", "b", Some(api::TransferState::Copied)),
@@ -688,7 +705,7 @@ mod tests {
     #[test]
     fn pod_the_scheduler_has_not_refused_lets_nothing_go() {
         let mut picture = cluster(vec![floating("pvc-db", "a")]);
-        // Created a moment ago, or held back by a scheduling gate.
+        // The pod was created a moment ago, or a scheduling gate holds it.
         picture.pods = vec![Claimant { unschedulable: false, ..waiting("db-0", &["pvc-db"]) }];
         assert_eq!(on(&picture, "pvc-db"), ["a"]);
         assert!(wanted(&picture).released.is_empty());
@@ -721,8 +738,8 @@ mod tests {
 
     #[test]
     fn label_stays_under_a_pod_that_got_its_node_and_is_taken_off_the_others() {
-        // The pod could not be scheduled, the volume was let go, the scheduler bound the pod to
-        // b: the cluster has not asked for the volume there yet.
+        // The pod could not be scheduled, the volume was released, and the scheduler bound the pod
+        // to b. The cluster has not asked for the volume there yet.
         let mut picture = cluster(vec![floating("pvc-db", "a")]);
         for node in &mut picture.nodes {
             node.volumes.insert("pvc-db".into());
@@ -734,7 +751,7 @@ mod tests {
         let taken = Change { add: vec![], remove: vec!["pvc-db".into()] };
         assert_eq!(changes, BTreeMap::from([("c".to_string(), taken)]));
 
-        // A pinned volume goes nowhere, wherever a pod that names its node is.
+        // A pinned volume is not moved, even when a pod with `spec.nodeName` is on another node.
         let mut picture = cluster(vec![pinned("pvc-p", "a")]);
         picture.pods = vec![pod("stay", "b", &["pvc-p"])];
         assert_eq!(on(&picture, "pvc-p"), ["a"]);
@@ -742,8 +759,9 @@ mod tests {
 
     #[test]
     fn pod_on_the_target_of_a_migration_that_is_called_back_keeps_no_label_there() {
-        // The pod went to b after the label and waits for the volume, which does not come: the
-        // migration evicts it, and the pod created in its place has to go to a.
+        // The pod was scheduled to b after the label was put there. It waits for the volume, but
+        // the volume does not arrive. The migration evicts the pod, and the pod that replaces it
+        // must go to a.
         let mut picture = cluster(vec![floating("pvc-m", "a")]);
         picture.operations = vec![
             migration_operation("Copy", "pvc-m", "b", Some(api::TransferState::Copied)),
@@ -781,7 +799,7 @@ mod tests {
         assert_eq!(on(&picture, "pvc-data"), ["a", "b"], "c has no room for the other volume of the pod");
         assert_eq!(on(&picture, "pvc-wal"), ["a", "b"]);
 
-        // The same for a pod the scheduler finds no node for.
+        // The same for a pod that the scheduler finds no node for.
         let mut picture = Picture { nodes: ["a", "b", "c"].iter().map(|name| node(name)).collect(), ..picture };
         picture.pods = vec![waiting("db-0", &["pvc-data", "pvc-wal"])];
         assert_eq!(on(&picture, "pvc-data"), ["a", "b"]);
@@ -823,7 +841,7 @@ mod tests {
         assert_eq!(on(&picture, "pvc-1"), ["a", "b", "c"]);
         assert_eq!(on(&picture, "pvc-2"), ["a"], "each node has room for one of the two");
 
-        // The first one went to b after its pod.
+        // The first volume moved to b after its pod.
         picture.volumes[0].status.as_mut().unwrap().node = Some("b".into());
         picture.volumes[0].spec.node = "b".into();
         assert_eq!(on(&picture, "pvc-1"), ["b"]);
@@ -839,7 +857,8 @@ mod tests {
         close(&mut picture, "a");
         assert_eq!(on(&picture, "pvc-1"), ["a", "b"], "the first by name, while nothing is promised");
 
-        // The later one by name has the label on b already: its pod may be on its way there.
+        // The volume that is later by name already has the label on b: its pod may be scheduled
+        // there.
         picture.nodes[1].volumes.insert("pvc-2".into());
         assert_eq!(on(&picture, "pvc-2"), ["a", "b"]);
         assert_eq!(on(&picture, "pvc-1"), ["a"]);
@@ -850,7 +869,7 @@ mod tests {
         let picture = cluster(vec![floating("pvc-1", "a"), floating("pvc-2", "b")]);
         let mut nodes = picture.nodes.clone();
         nodes[0].volumes = BTreeSet::from(["pvc-1".to_string(), "pvc-gone".to_string()]);
-        // A label with another value than the PersistentVolumes ask for is as good as none.
+        // A label with another value than the PersistentVolumes require counts as no label.
         nodes[1].mislabelled = BTreeSet::from(["pvc-2".to_string()]);
         nodes[2].mislabelled = BTreeSet::from(["pvc-1".to_string()]);
         let changes = changes(&wanted(&picture), &nodes);

@@ -1,46 +1,51 @@
-# Image of the driver; the tag defaults to the appVersion of the chart.
+# Image of the driver. An empty tag means the appVersion of the chart.
 image:
   repository: ghcr.io/lazovskiy/local-path-csi
   tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
-# CSI sidecars of the Kubernetes project.
+# Images of the CSI sidecars of the Kubernetes project.
 sidecars:
   provisioner: registry.k8s.io/sig-storage/csi-provisioner:v6.4.0
   attacher: registry.k8s.io/sig-storage/csi-attacher:v4.13.0
   resizer: registry.k8s.io/sig-storage/csi-resizer:v2.3.0
   registrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.0
 
-# Namespace of everything the chart creates, when it is not the namespace of the release: for a
-# release that is a part of another one and cannot choose its own. The chart does not create the
-# namespace.
+# Namespace of everything the chart creates. Empty means the namespace of the release. Set it
+# when the chart is a dependency of another chart and cannot have a namespace of its own. The
+# chart does not create the namespace.
 namespaceOverride: ""
 
 # Root directory of the kubelet on the nodes.
 kubeletDir: /var/lib/kubelet
 
-# API group of LocalPathVolume and LocalPathNode: the definitions, the access rules and the driver all
-# take it from here. Choose it at install: the volumes of a running cluster are objects of the
-# group it was installed with.
+# API group of LocalPathVolume and LocalPathNode. The CRDs, the access rules and the driver use
+# it. Choose it at install and do not change it later: the volumes of a running cluster are
+# objects of the API group that the chart was installed with.
 apiGroup: local-path-csi.domik.fi
 
-# Name the driver reports to the kubelet and writes into every PersistentVolume; the topology
-# keys are <driverName>/node and <driverName>/storage. Choose it at install: a PersistentVolume
-# names its driver, and nothing rewrites those.
+# Name of the CSI driver. The driver reports it to the kubelet and writes it into every
+# PersistentVolume. The topology keys are <driverName>/node and <driverName>/storage. Choose it
+# at install and do not change it later: every PersistentVolume names its driver, and nothing
+# rewrites a PersistentVolume.
 driverName: local-path.csi.domik.fi
 
-# Pools: what the volumes are made in, prepared by you on every storage node. A pool is a directory
-# (formatted and mounted by you) or, with backend: thinLvm, a thin pool of LVM. The pool default
-# has no path on purpose: the install fails until you give it the one of your nodes.
-# Helm replaces a list as a whole, --set too: with --set pools[0].path=... set pools[0].name as well.
+# Pools. The driver creates volumes in pools. You prepare every pool on every storage node. A
+# pool is one of:
+# - a directory of a filesystem that you format and mount;
+# - a thin pool of LVM, with backend: thinLvm.
+# The pool "default" has no path on purpose: the install fails until you set the path that your
+# nodes have.
+# Helm replaces a list as a whole. This also applies to --set: with --set pools[0].path=...,
+# set pools[0].name as well.
 pools:
   - name: default
     # path: /mnt/local-path-csi   # the same path on every storage node
     # quota: true                 # limit volumes by XFS project quota; needs the prjquota mount option
     # requireMountpoint: true     # refuse a path that is not the root of a mounted filesystem
     # overcommit: 1.0             # volume sizes may add up to the size of the filesystem times this
-  # A thin pool of LVM: every volume is a thin logical volume with a filesystem of its own.
+  # A thin pool of LVM. Every volume is a thin logical volume with its own filesystem.
   # - name: thin
   #   backend: thinLvm
   #   volumeGroup: vg-data        # {node} stands for the name of the node: vg-{node}
@@ -53,10 +58,10 @@ pools:
   #     reclaimAt: 60
   #     closeAt: 70               # below 75: LVM makes no snapshot in a small pool past that
 
-# Project ids of volumes are allocated from this number up.
+# First project ID for volumes. The driver allocates project IDs from this number up.
 projectIdBase: 1000000
 
-# StorageClasses to create. Every field:
+# StorageClasses to create. All fields of an item:
 #   - name: local
 #     pool: default
 #     mobility: Pinned            # Pinned: the volume stays on its node; Floating: it follows its pod
@@ -65,10 +70,11 @@ projectIdBase: 1000000
 #     dirMode: "0770"             # permissions of the volume directory
 #     inodesPerGiB: 0             # files and directories allowed per GiB of size; 0 is unlimited
 #     deleteGracePeriod: "0"      # keep a deleted volume in the trash of its pool this long: 30m, 24h, 7d
-#   Of a pool that is a thin pool of LVM only:
+#   Only for a pool that is a thin pool of LVM:
 #     fsType: ext4                # filesystem of the volumes: ext4 or xfs
 #     mountOptions: [noatime]     # mount options of the volumes; discard is always among them
-#   inodesPerGiB is not for such a pool; dirMode is of the root of the filesystem.
+#   Such a pool has no inodesPerGiB. Its dirMode sets the permissions of the root directory of
+#   the filesystem of the volume.
 storageClasses:
   - name: local-path-pinned
     pool: default
@@ -79,49 +85,53 @@ storageClasses:
     mobility: Floating
     default: false
 
-# How volumes of a Floating StorageClass travel between the nodes. The agents talk to each other
-# directly, pod to pod, over TLS with keys of their own.
+# How the agents copy volumes of a Floating StorageClass between the nodes. The agents connect
+# to each other directly, pod to pod, over TLS with their own keys.
 transfer:
-  # Port of the agents; the nodes must be able to reach each other's agent pods on it.
+  # Port on which the agents send volumes to each other. The agent pods of all nodes must reach
+  # each other on this port.
   port: 9754
-  # Volumes one node receives at a time; the rest wait for their turn.
+  # How many volumes one node receives at the same time. The other volumes wait.
   concurrency: 1
-  # Parts of one volume that are copied at a time, each over a connection of its own, 1 to 64.
-  # A part is a range of a thin volume, or a share of the files of a directory volume with an
-  # rsync of its own.
-  # More parts use more cores of both nodes and are of use on a link faster than 1 Gbit/s.
-  # A LocalVolumeMigration may name its own number with spec.parallelism.
+  # How many parts of one volume are copied at the same time, from 1 to 64. Each part has its own
+  # connection. A part is a range of a thin volume, or a share of the files of a directory volume
+  # with its own rsync.
+  # More parts use more CPU cores on both nodes. They help on a link faster than 1 Gbit/s.
+  # A LocalVolumeMigration can set its own number in spec.parallelism.
   parallelism: 1
-  # KiB per second one copy may take, counted before compression; 0 is no limit.
+  # KiB per second that one copy may use, counted before compression. 0 means no limit.
   bandwidthLimitKiB: 0
-  # How the node that holds the data compresses it on its way: zstd or none.
+  # How the node that has the data compresses it for the transfer: zstd or none.
   compression: zstd
-  # Level of zstd, 1 to 19: higher is smaller and slower. -1 to -7 are faster than 1 and compress
-  # less - for nodes whose CPU cannot keep up with their network.
+  # zstd level, from 1 to 19. A higher level compresses more and runs slower. The levels -1 to -7
+  # run faster than 1 and compress less: use them on nodes whose CPU is slower than their network.
   compressionLevel: 1
-  # How long a node keeps the copy of a volume that has moved away, in the trash of the pool: a
-  # way back, and the start of the next copy if the volume returns. 0 removes it at once.
+  # How long the node that a volume has left keeps its copy, in the trash of the pool. With the
+  # copy you can go back to the old data, and the next copy starts from it if the volume returns
+  # to this node. 0 removes the copy at once.
   keepSource: 24h
 
-# The agents share a service account, so RBAC lets each of them write the LocalPathNode and the
-# LocalPathVolumes of every node. With these ValidatingAdmissionPolicies an agent writes only what
-# belongs to its own node: one that was taken over cannot pass for another, nor have the volumes
-# of other nodes sent to itself. The controller patches Nodes to give them the labels of volumes;
-# a policy keeps it to these labels. Needs Kubernetes 1.32 or newer.
+# All agents share one service account, so RBAC lets each agent write the LocalPathNode and the
+# LocalPathVolumes of every node. With these ValidatingAdmissionPolicies an agent writes only
+# the objects of its own node. An agent that an attacker controls then cannot pretend to be the
+# agent of another node, and cannot have the volumes of other nodes moved to its node.
+# The controller patches Nodes to set the labels of volumes. A policy limits its patches to
+# these labels. Requires Kubernetes 1.32 or newer.
 admissionPolicy:
   enabled: true
 
 controller:
   replicas: 2
-  # How long the attacher waits for one attach: a volume that follows its pod is attached only
-  # when its data has arrived on the node.
+  # How long the attacher waits for one attach. A Floating volume is attached only after its data
+  # has arrived on the node.
   attachTimeout: 24h
-  # Attaches the attacher handles at a time. Each volume on its way to another node holds one
-  # until it has arrived, and the others must not wait for it.
+  # How many attaches the attacher handles at the same time. A volume that is moving to another
+  # node holds one worker until it arrives, and the other attaches must not wait for it.
   attachWorkers: 100
-  # An agent reports its node every 30 seconds. A node without a report for this long is taken
-  # for a node without an agent: no new volumes and no resizes there. The controller counts from
-  # the moment it saw the report change, by its own clock.
+  # An agent reports its node every 30 seconds. If a node has no report for this many seconds,
+  # the controller treats it as a node without an agent: the node gets no new volumes and no
+  # resizes. The controller counts the time by its own clock, from the moment when it saw the
+  # report change.
   agentTimeoutSeconds: 120
   resources: {}
   nodeSelector: {}
@@ -129,7 +139,7 @@ controller:
   priorityClassName: system-cluster-critical
 
 agent:
-  # The agent runs only on nodes with this label: every one of them must have all the pools.
+  # The agent runs only on the nodes with this label. Every such node must have all the pools.
   nodeSelector:
     local-path-csi.domik.fi/storage: ""
   tolerations:
@@ -138,10 +148,11 @@ agent:
   priorityClassName: system-node-critical
 
 metrics:
-  # Port of /metrics and /healthz of the controller and of the agents.
+  # Port of /metrics and /healthz of the controller and the agents.
   port: 9753
-  # PodMonitor, PrometheusRule (the alerts of files/alerts.yaml) and a Grafana dashboard in a
-  # ConfigMap for the dashboard sidecar. The first two need the CRDs of prometheus-operator.
+  # The chart can create a PodMonitor, a PrometheusRule (the alerts of files/alerts.yaml) and a
+  # ConfigMap with a Grafana dashboard for the dashboard sidecar. The PodMonitor and the
+  # PrometheusRule need the CRDs of prometheus-operator.
   podMonitor:
     enabled: false
     labels: {}

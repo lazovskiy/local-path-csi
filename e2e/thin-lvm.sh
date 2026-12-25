@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Runs tests/thin_lvm.rs against a real volume group with a thin pool: a loop device inside a
-# privileged container, so no volume group of the host is touched. The container has no udev,
-# as the container of the agent has none.
+# Runs tests/thin_lvm.rs against a real volume group with a thin pool. The volume group is on a
+# loop device inside a privileged container, so the script touches no volume group of the host.
+# The container has no udev, the same as the container of the agent.
 #
 #   e2e/thin-lvm.sh
 #
-# The kernel is the one of the host, and it needs the thin-provisioning target and the snapshot
-# target, which LVM asks for before a snapshot of a thin volume too: the script loads
-# dm_thin_pool and dm_snapshot when they are not there, which takes root.
+# The container uses the kernel of the host. The kernel needs the thin-provisioning target and
+# the snapshot target: LVM also asks for the snapshot target before it makes a snapshot of a thin
+# volume. The script loads the modules dm_thin_pool and dm_snapshot when they are not loaded.
+# This needs root.
 #
 # Env: IMAGE (must have the same libc as the build host), CARGO_TARGET_DIR.
 set -Eeuo pipefail

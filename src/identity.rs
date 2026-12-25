@@ -37,7 +37,7 @@ impl identity_server::Identity for IdentityService {
             capabilities: vec![
                 service_capability(service::Type::ControllerService),
                 service_capability(service::Type::VolumeAccessibilityConstraints),
-                // The limit of a mounted volume is raised in place.
+                // Online expansion: the size limit of a mounted volume is raised in place.
                 csi::PluginCapability {
                     r#type: Some(plugin_capability::Type::VolumeExpansion(plugin_capability::VolumeExpansion {
                         r#type: volume_expansion::Type::Online.into(),

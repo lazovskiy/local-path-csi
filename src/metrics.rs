@@ -1,5 +1,5 @@
-//! Metrics of the driver, in the Prometheus text format. Nothing is cached: a page is built from
-//! the disk (agent) or from the custom resources (controller) when it is scraped.
+//! Metrics of the driver, in the Prometheus text format. Nothing is cached: every scrape builds the
+//! page from the disk (agent) or from the custom resources (controller).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -33,7 +33,7 @@ impl Page {
 pub struct VolumeSample {
     pub pool: String,
     pub volume: String,
-    /// The claim of the volume, from its passport.
+    /// The claim of the volume (namespace and name), from its passport.
     pub claim: Option<(String, String)>,
     pub size_bytes: u64,
     pub inode_limit: u64,
@@ -50,18 +50,19 @@ pub struct TrashSample {
     pub bytes: Option<u64>,
 }
 
-/// A pool that says how full its metadata is: a thin pool of LVM.
+/// A pool that reports how full its metadata is: a thin pool of LVM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FillSample {
     pub pool: String,
     pub metadata_bytes: u64,
     pub metadata_available_bytes: u64,
-    /// Volumes that have snapshots, which are made for copies to other nodes; `None` when the
-    /// pool could not be asked.
+    /// How many volumes have snapshots. The agent makes snapshots for copies to other nodes. `None`
+    /// when the pool could not be asked.
     pub snapshotted_volumes: Option<u64>,
 }
 
-/// When the agent last went over its volumes to the end; when it started, until it has.
+/// The moment when the agent last finished a pass over its volumes. Until the first pass finishes,
+/// it is the moment when the agent started.
 pub struct LastPass(Mutex<Instant>);
 
 impl Default for LastPass {
@@ -71,7 +72,7 @@ impl Default for LastPass {
 }
 
 impl LastPass {
-    /// A pass has come to its end.
+    /// Records that a pass has just finished.
     pub fn mark(&self) {
         self.set(Instant::now());
     }
@@ -80,14 +81,14 @@ impl LastPass {
         *self.0.lock().unwrap() = at;
     }
 
-    /// By a clock that only moves forward: a time of day would have to be compared with the
-    /// clock of whoever reads the metric.
+    /// Returns how long ago the last pass finished, by a monotonic clock. A wall-clock time would
+    /// have to be compared with the clock of whoever reads the metric.
     pub fn ago(&self) -> Duration {
         self.0.lock().unwrap().elapsed()
     }
 }
 
-/// What the agent has done since it started.
+/// Counters of what the agent has done since it started.
 #[derive(Default)]
 pub struct AgentCounters {
     pub last_pass: LastPass,
@@ -99,27 +100,30 @@ pub struct AgentCounters {
     pub restored: AtomicU64,
     /// Copies that became volumes of this node.
     pub accepted: AtomicU64,
-    /// Volumes being received right now, the ones that wait for their turn included.
+    /// Volumes that are being received right now, including the ones that wait for their turn.
     pub transfers_running: AtomicU64,
     pub transfers_completed: AtomicU64,
-    /// Failed attempts: each is tried again.
+    /// Failed attempts. Each one is retried.
     pub transfers_failed: AtomicU64,
-    /// Seconds from the moment a volume was sent here to its complete copy, summed up.
+    /// Sum of the seconds between the moment a volume started to move to this node and the moment
+    /// its copy was complete.
     pub transfer_seconds: AtomicU64,
-    /// Bytes of the complete copies, summed up; pools without quota add nothing.
+    /// Sum of the bytes of the complete copies. Pools without quota add nothing.
     pub transfer_bytes: AtomicU64,
-    /// What came through the network for each volume this node has fetched.
+    /// The bytes that came through the network for each volume that this node has fetched.
     transfer_traffic: Mutex<BTreeMap<String, Arc<compression::Traffic>>>,
 }
 
 impl AgentCounters {
-    /// The traffic of `volume`: every attempt to fetch it adds to the same counters.
+    /// Returns the traffic counters of `volume`. Every attempt to fetch the volume adds to the same
+    /// counters.
     pub fn traffic(&self, volume: &str) -> Arc<compression::Traffic> {
         self.transfer_traffic.lock().unwrap().entry(volume.to_string()).or_default().clone()
     }
 
-    /// Drops the traffic of the volumes `keep` does not hold on to: a volume that is gone, or
-    /// went on to another node, must not stay on the metrics page for the life of the agent.
+    /// Drops the traffic counters of the volumes for which `keep` returns `false`. A volume that
+    /// was deleted or has moved on to another node must not stay on the metrics page for the whole
+    /// life of the agent.
     pub fn retain_traffic(&self, keep: impl Fn(&str) -> bool) {
         self.transfer_traffic.lock().unwrap().retain(|volume, _| keep(volume));
     }
@@ -140,7 +144,7 @@ fn state_name(state: api::PoolState) -> &'static str {
     }
 }
 
-/// The metrics page of an agent.
+/// Builds the metrics page of an agent.
 pub fn agent(
     node: &str,
     pools: &[api::PoolStatus],
@@ -303,7 +307,7 @@ pub fn agent(
     page.0
 }
 
-/// The metrics page of the controller: the cluster-wide view, from the custom resources.
+/// Builds the metrics page of the controller: the cluster-wide view, from the custom resources.
 pub fn controller(
     volumes: &[api::LocalPathVolume],
     nodes: &[api::LocalPathNode],
@@ -339,7 +343,7 @@ pub fn controller(
         }),
     );
 
-    // Every node that reports, and every node that holds volumes whether it reports or not.
+    // List every node that reports, and every node that holds volumes, whether it reports or not.
     let reports: BTreeMap<&str, &api::LocalPathNode> =
         nodes.iter().filter_map(|n| Some((n.metadata.name.as_deref()?, n))).collect();
     let mut names: BTreeSet<&str> = reports.keys().copied().collect();
@@ -381,17 +385,18 @@ pub fn controller(
         "Sum of the sizes of the volumes of the pool, the ones on their way to the node and the ones copied there included.",
         pools.iter().map(|(node, pool)| (pool_label(node, pool), controller::taken_in_pool(volumes, operations, node, pool))),
     );
-    // The `Copy` of a migration that copies a volume to another node while its pods run: the
-    // volume is not sent anywhere yet, and is on its way all the same.
+    // Returns the `Copy` operation of a migration that copies the volume to another node while its
+    // pods run. `spec.node` of the volume has not changed yet, but the volume counts as moving.
     let warm = |volume: &api::LocalPathVolume| {
         operations.iter().find(|operation| operation.copies(volume) && operation.chain_open(operations.iter()))
     };
-    // A volume that is sent to another node than the one that holds its data, or is copied there.
+    // The volumes that are moving, each with its target node: `destination()` of the volume, or the
+    // node of the `Copy` of its migration.
     let moving: Vec<(&api::LocalPathVolume, &str)> = volumes
         .iter()
         .filter_map(|v| Some((v, v.destination().or_else(|| warm(v).map(|copy| copy.spec.node.as_str()))?)))
         .collect();
-    // What the node a volume is sent or copied to reports about its copy.
+    // Returns what the target node reports about its copy of the volume.
     let report = |volume: &api::LocalPathVolume| {
         let operation = match volume.destination() {
             Some(_) => operations.iter().find(|operation| operation.syncs(volume)),
@@ -415,7 +420,8 @@ pub fn controller(
         "1 for a volume on its way to another node: sent there, or copied there by a migration while its pods run; state is what the receiving node reports: Pending (nothing yet), Migrating (a migration waits for the pods to let the volume go), Queued, Copying, Copied or Failed.",
         moving.iter().map(|(volume, target)| {
             let state = report(volume).and_then(|r| r.state).map(|s| format!("{s:?}"));
-            // A migration asks for its last pass once the pods have let the volume go.
+            // A migration requests the last pass of the copy only after the pods have released the
+            // volume. Until the target node reports, the state is `Migrating`.
             let waiting = if volume.migration(operations.iter()).is_some() { "Migrating" } else { "Pending" };
             let state = state.unwrap_or_else(|| waiting.into());
             let mut labels = move_labels(volume, target);
@@ -445,7 +451,8 @@ pub fn controller(
     page.0
 }
 
-/// The part of the metrics page of an agent about the pools that say how full their metadata is.
+/// Builds the part of the metrics page of an agent about the pools that report how full their
+/// metadata is.
 pub fn fills(node: &str, fills: &[FillSample]) -> String {
     let mut page = Page::default();
     let pool = |f: &FillSample| -> Labels { vec![("node", node.to_string()), ("pool", f.pool.clone())] };
@@ -470,14 +477,14 @@ pub fn fills(node: &str, fills: &[FillSample]) -> String {
     page.0
 }
 
-/// The part of the metrics page of the controller about migrations.
+/// Builds the part of the metrics page of the controller about migrations.
 pub fn migrations(migrations: &[api::LocalVolumeMigration]) -> String {
     let mut page = Page::default();
     let labels = |migration: &api::LocalVolumeMigration| -> Labels {
         vec![
             ("namespace", migration.metadata.namespace.clone().unwrap_or_default()),
             ("name", migration.metadata.name.clone().unwrap_or_default()),
-            // The node, or the StorageClass of a migration that names one.
+            // The target node, or the target StorageClass when the migration names one.
             ("target", migration.spec.target_storage_class.clone().unwrap_or(migration.spec.target_node.clone())),
         ]
     };
@@ -537,7 +544,7 @@ mod tests {
         let counters = AgentCounters::default();
         counters.traffic("pv-1").uncompressed.fetch_add(3000, Ordering::Relaxed);
         counters.traffic("pv-1").compressed.fetch_add(1000, Ordering::Relaxed);
-        // The next attempt at the same volume adds to the same counters.
+        // The next attempt to fetch the same volume adds to the same counters.
         counters.traffic("pv-1").uncompressed.fetch_add(500, Ordering::Relaxed);
         counters.traffic("pv-2").compressed.fetch_add(7, Ordering::Relaxed);
         let page = agent("n1", &[], &[], &[], &counters);
@@ -605,7 +612,8 @@ mod tests {
         has(&page, &format!("local_path_csi_volume_used_bytes{pvc1} 4294967296"));
         has(&page, &format!("local_path_csi_volume_inodes_used{pvc1} 37"));
         has(&page, &format!("local_path_csi_volume_inodes_limit{pvc1} 1000"));
-        // A volume without quota has a size and nothing measured; one without a claim has empty labels.
+        // A volume without quota has a size and no measured usage. A volume without a claim has
+        // empty claim labels.
         let pvc2 = r#"{node="a",pool="plain",persistentvolume="pvc-2",namespace="",persistentvolumeclaim=""}"#;
         has(&page, &format!("local_path_csi_volume_size_bytes{pvc2} 1073741824"));
         lacks(&page, &format!("local_path_csi_volume_used_bytes{pvc2}"));
@@ -642,8 +650,8 @@ mod tests {
         lacks(&page, r#"local_path_csi_pool_snapshotted_volumes{node="a",pool="asked-in-vain"}"#);
     }
 
-    /// The node reports apart from the passes, so that a long removal does not make it look dead:
-    /// a pass that never ends shows here and nowhere else.
+    /// The agent reports its node separately from the passes, so a long removal does not make the
+    /// node look dead. A pass that never ends is therefore visible only in this metric.
     #[test]
     fn agent_page_tells_how_long_ago_the_agent_went_over_its_volumes() {
         let counters = AgentCounters::default();
@@ -727,7 +735,7 @@ mod tests {
         has(&page, r#"local_path_csi_node_agent_alive{node="a"} 1"#);
         has(&page, r#"local_path_csi_node_agent_alive{node="silent"} 0"#);
         has(&page, r#"local_path_csi_node_agent_alive{node="idle"} 1"#);
-        // A node that holds volumes and has no LocalPathNode at all is listed as well.
+        // A node that holds volumes and has no LocalPathNode at all is listed too.
         has(&page, r#"local_path_csi_node_agent_alive{node="vanished"} 0"#);
         has(&page, r#"local_path_csi_node_report_age_seconds{node="silent"} 500"#);
         lacks(&page, r#"local_path_csi_node_report_age_seconds{node="vanished"}"#);
@@ -741,7 +749,7 @@ mod tests {
         // 150 GiB allocatable minus 60 GiB of volumes.
         has(&page, r#"local_path_csi_pool_free_bytes{node="a",pool="default"} 96636764160"#);
         has(&page, r#"local_path_csi_pool_free_bytes{node="idle",pool="default"} 161061273600"#);
-        // Nothing is placed on a node whose agent is silent, whatever its last report said.
+        // No volume is placed on a node whose agent does not report, whatever its last report said.
         has(&page, r#"local_path_csi_pool_free_bytes{node="silent",pool="default"} 0"#);
         has(&page, r#"local_path_csi_pool_allocated_bytes{node="silent",pool="default"} 48318382080"#);
         has(&page, r#"local_path_csi_pool_free_bytes{node="vanished",pool="default"} 0"#);
@@ -758,7 +766,7 @@ mod tests {
             volume.metadata.generation = Some(1);
             volume
         };
-        // pv-5 has gone to the node since: its data is there, and the copy is the volume.
+        // pv-5 has already moved to node b: its data is there, and the copy is the volume now.
         let volumes = [at("pv-1", "a"), at("pv-2", "a"), at("pv-3", "a"), at("pv-4", "a"), at("pv-5", "b")];
         let nodes = [node("a", Some(1), now), node("b", Some(1), now)];
         let copy =
@@ -767,9 +775,9 @@ mod tests {
         copying.status.as_mut().unwrap().received_bytes = Some(4096);
         let operations = [
             copying,
-            // The agent has not taken this one up.
+            // The agent has not started this operation yet.
             copy("pv-2"),
-            // Called off, and what was copied is removed.
+            // Cancelled, and the copied data is removed.
             reported(copy("pv-3"), TransferState::Copied, Some(now)),
             reported(
                 operation("pv-3-cancel", OperationType::Cancel, "b", "migration", "pv-3", 1, "a"),

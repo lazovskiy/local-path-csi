@@ -1,7 +1,8 @@
-//! Quota primitives against a real filesystem.
+//! Tests of the quota functions against a real filesystem.
 //!
-//! Needs root and a filesystem mounted with project quota at `$LOCAL_PATH_CSI_TEST_POOL`, so the tests
-//! are ignored by default; `e2e/xfs-quota.sh` prepares a loop device and runs them.
+//! The tests need root and a filesystem that is mounted with project quota at
+//! `$LOCAL_PATH_CSI_TEST_POOL`, so they are ignored by default. `e2e/xfs-quota.sh` prepares a loop
+//! device and runs them.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -27,7 +28,8 @@ fn test_pool() -> Pool {
     Pool { path }
 }
 
-/// A fresh volume directory in its own project.
+/// Creates a new volume directory, puts it into its own project `project` and sets `limits` for
+/// that project. Returns the directory.
 fn volume(pool: &Pool, project: u32, limits: quota::Limits) -> PathBuf {
     let dir = pool.path.join(format!("volume-{project}"));
     fs::create_dir(&dir).unwrap();
@@ -36,13 +38,15 @@ fn volume(pool: &Pool, project: u32, limits: quota::Limits) -> PathBuf {
     dir
 }
 
-/// What a directory occupies by itself. Its project is charged for it as for the files in it:
-/// nothing on XFS, which keeps the entries of a small directory in the inode, a block on ext4.
+/// Returns the bytes that the directory itself occupies, without the files in it. The project of
+/// the directory is charged for these bytes too. On XFS this is 0, because XFS keeps the entries of
+/// a small directory in the inode. On ext4 it is one block.
 fn own_bytes(dir: &Path) -> u64 {
     fs::metadata(dir).unwrap().blocks() * 512
 }
 
-/// Writes `megabytes` MiB and reports how many were written before the first error.
+/// Writes `megabytes` MiB to `file`. Returns how many MiB were written before the first error, and
+/// that error.
 fn fill(file: &Path, megabytes: u64) -> (u64, Option<std::io::Error>) {
     let mut out = File::create(file).unwrap();
     let chunk = vec![0xA5_u8; MIB as usize];
@@ -84,7 +88,7 @@ fn writes_stop_at_the_limit_even_for_root() {
     let dir = volume(&pool, 2003, quota::Limits { bytes: 100 * MIB, inodes: 0 });
     let (written, error) = fill(&dir.join("big"), 200);
     let error = error.expect("200 MiB fitted into a 100 MiB volume");
-    // XFS reports a project over its quota as ENOSPC, ext4 as EDQUOT.
+    // When a project is over its quota, XFS returns ENOSPC and ext4 returns EDQUOT.
     assert!(matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)), "unexpected error {error}");
     assert!(written <= 100);
 
@@ -114,7 +118,7 @@ fn inode_limit_caps_the_number_of_files() {
     let pool = test_pool();
     let dir = volume(&pool, 2005, quota::Limits { bytes: 0, inodes: 10 });
     let created = (0..20).take_while(|i| File::create(dir.join(format!("f{i}"))).is_ok()).count();
-    // The volume directory itself is the first inode of the project.
+    // The volume directory itself uses one of the 10 inodes, so 9 files fit.
     assert_eq!(created, 9);
     assert_eq!(quota::usage(&pool.path, 2005).unwrap().used_inodes, 10);
 }
@@ -128,7 +132,8 @@ fn usage_of_one_volume_does_not_count_against_another() {
     assert!(fill(&first.join("data"), 30).1.is_none());
     assert!(fill(&second.join("data"), 30).1.is_none());
     assert_eq!(quota::usage(&pool.path, 2006).unwrap().used_bytes, 30 * MIB + own_bytes(&first));
-    // A file cannot be renamed into another project: the quota would move silently.
+    // The kernel refuses to rename a file into another project. Otherwise the usage would move from
+    // one project to the other without notice.
     let error = fs::rename(first.join("data"), second.join("moved")).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::CrossesDevices);
 }
@@ -164,7 +169,8 @@ mod volume_directories {
         assert_eq!(pool::stats(&a).unwrap().total_bytes, 50 * MIB);
         assert_eq!(pool::stats(&b).unwrap().total_bytes, 80 * MIB);
 
-        // Repeating with a new size is a resize: same project, new limit, data untouched.
+        // A second `ensure` with another size resizes the volume: the project is the same, the
+        // limit is new, and the data is not touched.
         assert!(fill(&a.join("data"), 20).1.is_none());
         volumes::ensure(pools, BASE, &pool, "pv-a", &params(120)).unwrap();
         assert_eq!(quota::project(&a).unwrap(), project_a);
@@ -231,17 +237,19 @@ mod volume_directories {
         publish("pv-s", false).unwrap();
         File::create(target.join("file")).unwrap();
         assert!(volumes::data_dir(&pool, "pv-s").join("file").exists(), "the path shows the volume");
-        // The kubelet repeats its call: the mount of the first one is found and stays the only one.
+        // The kubelet repeats NodePublishVolume. The call finds the mount of the first call and
+        // does not add a second one.
         publish("pv-s", false).unwrap();
         assert_eq!(mounts(), 1);
-        // A mount that is writable where the call asks for a read-only one is brought in line.
+        // The mount is writable, and the call asks for a read-only one. The call makes the mount
+        // read-only.
         publish("pv-s", true).unwrap();
         assert_eq!(mounts(), 1);
         assert_eq!(File::create(target.join("other")).unwrap_err().raw_os_error(), Some(30), "EROFS");
-        // A path that shows one volume is not taken for another.
+        // The target path already shows `pv-s`, so a call that publishes `pv-t` there is refused.
         assert_eq!(publish("pv-t", false).unwrap_err().code(), Code::FailedPrecondition);
 
-        // The statistics are the ones of the volume: its size is its limit.
+        // NodeGetVolumeStats reports the volume: the total size is the quota limit of the volume.
         assert_eq!(size("pv-s", &target), Ok(50 * MIB));
         let link = pods.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
@@ -251,8 +259,9 @@ mod volume_directories {
         unpublish().unwrap();
         assert!(!target.exists());
         unpublish().unwrap();
-        // Where the volume is not, there is a directory of the root filesystem or nothing:
-        // neither has statistics of the volume.
+        // The volume is not published any more. The target path does not exist, or it is a
+        // directory of the root filesystem. In both cases the call returns NotFound and not the
+        // statistics of another filesystem.
         assert_eq!(size("pv-s", &target), Err(Code::NotFound));
         fs::create_dir_all(&target).unwrap();
         assert_eq!(size("pv-s", &target), Err(Code::NotFound));
@@ -266,7 +275,8 @@ mod volume_directories {
     #[ignore = "needs root and a pool with project quota"]
     fn directories_made_at_the_same_time_get_projects_of_their_own() {
         let pool = quota_pool();
-        // The agent creates volumes in its main loop while its receiving tasks prepare copies.
+        // In the agent, the main loop creates volumes (`ensure`) while the receiving tasks prepare
+        // incoming copies (`prepare_incoming`). The threads below do both at the same time.
         let names: Vec<String> = (0..24).map(|i| format!("pv-race-{i}")).collect();
         let start = std::sync::Barrier::new(names.len());
         let projects: Vec<u32> = std::thread::scope(|scope| {
@@ -315,7 +325,8 @@ mod volume_directories {
         let left = quota::usage(&pool.path, project).unwrap();
         assert_eq!((left.limit_bytes, left.used_bytes), (0, 0));
 
-        // The freed project id is taken by the next volume, which must not inherit the old limit.
+        // The next volume gets the freed project id. It must not get the limit of the removed
+        // volume.
         volumes::ensure(pools, BASE, &pool, "pv-d", &params(200)).unwrap();
         assert_eq!(quota::project(&volumes::data_dir(&pool, "pv-d")).unwrap().id, project);
         assert!(fill(&volumes::data_dir(&pool, "pv-d").join("data"), 50).1.is_none());
@@ -336,7 +347,7 @@ mod volume_directories {
         let entry = entries.iter().find(|e| e.volume == "pv-t").expect("the volume is in the trash");
         assert_eq!(volumes::trashed_bytes(&pool, entry).unwrap(), Some(20 * MIB + own_bytes(&entry.path.join("data"))));
         assert_eq!(quota::project(&entry.path.join("data")).unwrap().id, project);
-        // The project id of what lies in the trash is not handed to a new volume.
+        // A new volume does not get the project id of a volume that is still in the trash.
         volumes::ensure(pools, BASE, &pool, "pv-u", &params(50)).unwrap();
         assert_ne!(quota::project(&volumes::data_dir(&pool, "pv-u")).unwrap().id, project);
 
@@ -364,11 +375,11 @@ fn read_only_bind_refuses_writes_and_a_mount_is_switched_between_the_two() {
     assert!(read_only());
     let refused = File::create(target.join("file")).unwrap_err();
     assert_eq!(refused.raw_os_error(), Some(30), "EROFS expected, got {refused}");
-    // The directory itself stays writable: only this view of it is closed.
+    // The source directory stays writable. Only the bind mount of it is read-only.
     File::create(source.join("written-beside")).unwrap();
     assert!(target.join("written-beside").exists());
 
-    // What NodePublishVolume does about a mount it finds in the wrong state.
+    // NodePublishVolume switches a mount in this way when it finds the mount in the wrong state.
     mount::set_read_only(&target, false).unwrap();
     assert!(!read_only());
     File::create(target.join("file")).unwrap();
@@ -389,9 +400,10 @@ fn read_only_bind_refuses_writes_and_a_mount_is_switched_between_the_two() {
 fn unmounting_what_is_not_mounted_or_not_there_succeeds() {
     use app::mount;
     let pool = test_pool();
-    // The kubelet repeats NodeUnpublishVolume until it succeeds: a path that was unmounted
-    // and removed by an earlier call must not be an error. Here and not among the unit tests:
-    // where unmounting is not allowed at all, the answer is "not permitted" for any path.
+    // The kubelet repeats NodeUnpublishVolume until it succeeds. So a path that an earlier call has
+    // already unmounted and removed must not be an error. This test is here and not among the unit
+    // tests, because it needs the permission to unmount: without it, the answer is "not permitted"
+    // for any path.
     mount::unmount(&pool.path.join("never-was-there")).unwrap();
     let plain = pool.path.join("plain-directory");
     fs::create_dir(&plain).unwrap();

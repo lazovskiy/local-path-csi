@@ -1,10 +1,10 @@
-//! One at a time on a volume, within the agent.
+//! Locks of volumes inside the agent: one task at a time works on a volume.
 //!
-//! `NodePublishVolume` and the node that gives the volume out for its last copy both read the
-//! volume from the API server and then act on what they read: the one mounts it for a pod, the
-//! other reads it for the node it is sent to. Each does both under the lock of the volume, so
-//! either the mount comes first and the copy sees it, or the copy comes first and the mount
-//! sees that the volume is sent elsewhere.
+//! Two places read the `LocalPathVolume` from the API server and then act on what they read.
+//! `NodePublishVolume` mounts the volume for a pod. The code that serves the last copy of a volume
+//! lets the node that the volume moves to read it. Each of them does both steps under the lock of
+//! the volume. So either the mount comes first and the copy sees it, or the copy comes first and
+//! the mount sees that the volume is being moved to another node.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,13 +13,14 @@ use tokio::sync::OwnedMutexGuard;
 
 static VOLUMES: Mutex<Option<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
 
-/// Waits until nobody else has the lock of `volume`, and keeps it until the result is dropped.
+/// Waits until nobody else holds the lock of `volume`. The caller holds the lock until it drops the
+/// returned guard.
 pub async fn volume(volume: &str) -> OwnedMutexGuard<()> {
     let lock = {
         let mut volumes = VOLUMES.lock().unwrap_or_else(PoisonError::into_inner);
         let volumes = volumes.get_or_insert_with(HashMap::new);
-        // A lock nobody holds or waits for is known only here: it goes, or the locks of every
-        // volume the node ever had would stay.
+        // Only this map refers to a lock that nobody holds or waits for. Such a lock is removed, or
+        // the map would keep the lock of every volume that the node ever had.
         volumes.retain(|_, lock| Arc::strong_count(lock) > 1);
         volumes.entry(volume.to_string()).or_default().clone()
     };
@@ -41,7 +42,7 @@ mod tests {
         assert!(waited.is_err(), "the second waits for the first");
         drop(first);
         second.await.unwrap();
-        // Nobody has the lock any more: the next one that asks leaves no trace of it.
+        // Nobody holds the lock any more: the next call, for any volume, removes it from the map.
         drop(volume("pv-another").await);
         let known = VOLUMES.lock().unwrap().as_ref().unwrap().contains_key("pv-locked");
         assert!(!known);

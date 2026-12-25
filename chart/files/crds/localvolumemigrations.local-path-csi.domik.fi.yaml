@@ -51,25 +51,25 @@
         "name": "v1alpha1",
         "schema": {
           "openAPIV3Schema": {
-            "description": "A request to move volumes and the pods that use them to another node, or to make the volumes volumes of another StorageClass where they are.",
+            "description": "A request to move volumes, and the pods that use them, to another node, or to give the volumes another StorageClass on the node where they are.",
             "properties": {
               "spec": {
-                "description": "A request to move volumes and the pods that use them to another node, or to make the\nvolumes volumes of another StorageClass where they are. The spec does not change;\ndeleting the object before the volumes are handed over calls the move back.",
+                "description": "A request to move volumes, together with the pods that use them, to another node, or to\nchange the StorageClass of volumes and leave them on their node. The spec cannot be changed.\nIf the object is deleted before the volumes are handed over, the migration is cancelled.",
                 "properties": {
                   "claims": {
-                    "description": "Claims of the namespace to move, or to make claims of another StorageClass. For a move\nto a node every claim of this driver that their pods use has to be among them: the\nvolumes of a pod move together.",
+                    "description": "Names of the PersistentVolumeClaims to migrate, in the namespace of the migration, for\nexample `[\"data-db-0\"]`. For a move to another node, list every claim of this driver\nthat the pods of these claims use: all volumes of a pod move together. Set `claims` or\n`podSelector`, not both.",
                     "items": {
                       "type": "string"
                     },
                     "type": "array"
                   },
                   "cutoverTimeout": {
-                    "description": "How long the pods may take to let the volumes go once they are evicted: `30s`, `30m`,\n`1h`. When they have not, the move is called back. `30m` when not given.",
+                    "description": "How long the pods may take to stop using the volumes after they are evicted, for example\n`30s`, `30m`, `1h`. If the pods still use the volumes after this time, the migration is\ncancelled. Default: `30m`.",
                     "nullable": true,
                     "type": "string"
                   },
                   "parallelism": {
-                    "description": "How many parts of a volume are copied at a time, from 1 to 64. What the agents are\nconfigured with (`transfer.parallelism`) when not given.",
+                    "description": "How many parts of one volume are copied at the same time, from 1 to 64. Default: the\nvalue that the agents are configured with (`transfer.parallelism`).",
                     "format": "uint32",
                     "maximum": 64.0,
                     "minimum": 1.0,
@@ -77,7 +77,7 @@
                     "type": "integer"
                   },
                   "podSelector": {
-                    "description": "Pods of the namespace whose claims of this driver to move, instead of `claims`. They\nhave to run on one node.",
+                    "description": "Selects pods in the namespace of the migration, for example `matchLabels: {app: db}`.\nAll claims of this driver that these pods use are migrated. The selected pods must run\non one node. Set `claims` or `podSelector`, not both.",
                     "properties": {
                       "matchExpressions": {
                         "items": {
@@ -113,11 +113,11 @@
                     "type": "object"
                   },
                   "targetNode": {
-                    "description": "The node to move the volumes to. This or `targetStorageClass`, one of the two.",
+                    "description": "The node to move the volumes to. Set `targetNode` or `targetStorageClass`, not both.",
                     "type": "string"
                   },
                   "targetStorageClass": {
-                    "description": "The StorageClass of this driver the volumes are to be of, on the node they are on.",
+                    "description": "The StorageClass of this driver that the volumes get. The volumes stay on their node.\nSet `targetNode` or `targetStorageClass`, not both.",
                     "nullable": true,
                     "type": "string"
                   }
@@ -135,45 +135,46 @@
                 ]
               },
               "status": {
-                "description": "What the controller reports about a migration.",
+                "description": "The state of a migration, reported by the controller.",
                 "nullable": true,
                 "properties": {
                   "completedAt": {
+                    "description": "When the migration ended as `Succeeded` or `Failed`, RFC 3339.",
                     "format": "date-time",
                     "nullable": true,
                     "type": "string"
                   },
                   "cutoverStartedAt": {
-                    "description": "When the volumes were sent to the target and their pods evicted.",
+                    "description": "When the cutover started, RFC 3339: the old node stopped mounting the volumes, and the\ncontroller began to evict the pods.",
                     "format": "date-time",
                     "nullable": true,
                     "type": "string"
                   },
                   "downtimeSeconds": {
-                    "description": "Seconds from the cutover to the handover: how long no node could mount the volumes. The\npods take longer to start again.",
+                    "description": "Seconds between the start of the cutover and the hand over of the volumes. During this\ntime no node could mount the volumes. The pods need some more time to start again.",
                     "format": "uint64",
                     "minimum": 0.0,
                     "nullable": true,
                     "type": "integer"
                   },
                   "evictions": {
-                    "description": "How many times pods of the volumes that came up on another node than the target were\nevicted after the handover.",
+                    "description": "How many times the controller evicted pods of these volumes after the hand over, because\nthe pods started on a node other than the target.",
                     "format": "uint32",
                     "minimum": 0.0,
                     "type": "integer"
                   },
                   "message": {
-                    "description": "What the migration waits for, or why it failed.",
+                    "description": "What the migration is waiting for, or why it failed.",
                     "nullable": true,
                     "type": "string"
                   },
                   "phase": {
-                    "description": "Where a migration is. Each phase is written before what it stands for is done.",
+                    "description": "The current step of a migration. The controller writes a phase before it starts the work of\nthat phase.",
                     "enum": [
-                      "Succeeded",
                       "Precopying",
                       "CuttingOver",
                       "Finishing",
+                      "Succeeded",
                       "RollingBack",
                       "Failed",
                       "Unknown"
@@ -182,27 +183,30 @@
                     "type": "string"
                   },
                   "startedAt": {
+                    "description": "When the controller started to process the migration, RFC 3339.",
                     "format": "date-time",
                     "nullable": true,
                     "type": "string"
                   },
                   "volumes": {
-                    "description": "The volumes, fixed when the migration is admitted. One that is on the target already is\nnot among them.",
+                    "description": "The volumes of the migration. The controller fixes this list when it accepts the migration.\nA volume that is already on the target is not in the list.",
                     "items": {
-                      "description": "A volume of a migration, as it was when the migration was admitted.",
+                      "description": "One volume of a migration, as it was when the controller accepted the migration.",
                       "properties": {
                         "claim": {
+                          "description": "Name of the PersistentVolumeClaim.",
                           "type": "string"
                         },
                         "sourceNode": {
-                          "description": "The node that held the data.",
+                          "description": "The node that held the data when the migration was accepted.",
                           "type": "string"
                         },
                         "volume": {
-                          "description": "The LocalPathVolume.",
+                          "description": "Name of the `LocalPathVolume`.",
                           "type": "string"
                         },
                         "volumeUID": {
+                          "description": "UID of the `LocalPathVolume`.",
                           "type": "string"
                         }
                       },

@@ -1,17 +1,25 @@
-//! The part of the agents in moving a volume to another node.
+//! What the agents do when a volume moves to another node.
 //!
-//! The controller says where a volume has to be (`spec.node`), asks the agent of that node for
-//! the copy in a `LocalCSIAgentOperation`, and, once the copy is complete, says where the volume
-//! is (`status.node`). The agent of the node a volume was sent to fetches it into `incoming` and
-//! reports in the status of the operation; the agent of the node that holds the data gives it
-//! out, to that node only and only while nothing uses the volume.
+//! The controller sets the node where the volume must be (`spec.node`). It creates a
+//! `LocalCSIAgentOperation` that asks the agent of that node to make a copy. When the copy is
+//! complete, the controller records the node that now holds the data (`status.node`).
 //!
-//! A `Copy` fetches a volume that pods still write to, into the same place: the `Sync` that
-//! follows it has only what changed since to bring over. A `Cancel` stops the chain it belongs
-//! to on the node and removes the copy.
+//! Two agents take part:
 //!
-//! How the data travels is up to the pool. A volume that is a directory is fetched with rsync;
-//! one that is a block device is fetched as the blocks its copy lacks ([`crate::blocks`]).
+//! - The agent of the receiving node fetches the volume into `incoming`, the place of its pool for
+//!   received copies. It reports the progress in the status of the operation.
+//! - The agent of the source node serves the data. It serves a volume only to the node that the
+//!   operation or the volume names. The last pass gets the volume only while nothing uses it.
+//!
+//! The types of operations:
+//!
+//! - A `Copy` copies a volume that pods still write to. The `Sync` that follows writes into the
+//!   same copy, so it transfers only what has changed since the `Copy`.
+//! - A `Cancel` stops the chain of operations that it belongs to on its node and removes the copy.
+//!
+//! The pool decides how the data is transferred. A volume that is a directory is copied with rsync.
+//! A volume that is a block device is copied as the blocks that its copy does not have
+//! ([`crate::blocks`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -29,28 +37,31 @@ use tokio::task::JoinHandle;
 
 use crate::{api, backend, blocks, config, locks, metrics, tls, transfer, volumes};
 
-/// How often the receiving node reports how much of a volume has arrived.
+/// How often the receiving node reports how much of a volume it has received.
 const PROGRESS: Duration = Duration::from_secs(10);
 
-/// How long the receiving node waits after a failed attempt.
+/// How long the receiving node waits after a failed attempt before it tries again.
 const RETRY: Duration = Duration::from_secs(15);
 
-/// Passes over a volume in use that a `Copy` makes: the first brings the volume, the second
-/// what changed during the first, which leaves the `Sync` little to do.
+/// The number of passes that a `Copy` makes over a volume in use. The first pass transfers the
+/// volume. The second pass transfers what changed during the first pass, so the `Sync` has little
+/// left to transfer.
 const WARM_PASSES: u32 = 2;
 
-/// `Copy` operations a node makes at a time. They wait for nobody, and have slots of their own:
-/// a move a pod waits for is not held up by them.
+/// How many `Copy` operations a node runs at the same time. No pod waits for a `Copy`. The `Copy`
+/// operations have their own slots, so they do not delay a move that a pod waits for.
 const WARM_CONCURRENCY: usize = 1;
 
-/// The node `volume` has to be fetched from, when it is on its way to `node`.
+/// Returns the node that `node` must fetch `volume` from. Returns `None` unless `volume` is a
+/// `Floating` volume that is moving to `node` and is not being deleted.
 pub fn wanted<'a>(volume: &'a api::LocalPathVolume, node: &str) -> Option<&'a str> {
     let moving = volume.spec.mobility == api::Mobility::Floating && volume.metadata.deletion_timestamp.is_none();
     (moving && volume.destination() == Some(node)).then(|| volume.data_node())
 }
 
-/// The node `volume` has to be fetched from, when it is on its way to `node`: it follows its pod
-/// there ([`wanted`]), or a migration takes it there, whatever its mobility.
+/// Returns the node that `node` must fetch `volume` from. This is the case when the volume follows
+/// its pod to `node` ([`wanted`]), or when a migration moves the volume to `node`. A migration
+/// moves a volume with any mobility. Returns `None` in every other case.
 pub fn sent<'a>(
     volume: &'a api::LocalPathVolume,
     node: &str,
@@ -62,11 +73,13 @@ pub fn sent<'a>(
     })
 }
 
-/// The volume, when the node `holder` may give it out to the node `asker` for the last pass of
-/// a migration, `operation`; `Err` is the refusal. Unlike [`may_fetch`] this does not wait for the
-/// volume to be detached from `holder`: a pod that came back there keeps the attachment, and
-/// gets no volume, since `NodePublishVolume` refuses a volume sent elsewhere. Whether anything
-/// has the volume mounted is for the caller to look at.
+/// Checks whether the node `holder` may serve the volume to the node `asker` for `operation`, the
+/// last pass (`Sync`) of a migration. Returns the volume, or the refusal.
+///
+/// Unlike [`may_fetch`], this function does not require that the volume is detached from `holder`.
+/// A pod that returned to `holder` keeps the attachment, but it does not get the volume:
+/// `NodePublishVolume` refuses a volume that is moving to another node. The caller must check that
+/// nothing has the volume mounted.
 pub fn may_finish<'a>(
     volume: Option<&'a api::LocalPathVolume>,
     operation: &api::LocalCSIAgentOperation,
@@ -98,13 +111,14 @@ pub fn may_finish<'a>(
     Ok(volume)
 }
 
-/// Why a node does not give a volume out. The node that asked is told it as a text, and
-/// writes it into the status of the volume.
+/// Why a node does not serve a volume. The node that asked gets the refusal as text and writes it
+/// into the status of its operation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("{0:?} is not a volume name")]
     NotAName(String),
-    /// The API server could not be asked who may have the volume; `error` is what it said.
+    /// The request to the API server failed, so the node could not check who may get the volume.
+    /// `error` is the text of the error.
     #[error("node {holder}: Kubernetes API: {error}")]
     Api { holder: String, error: String },
     #[error("the certificate presented is not the one of the agent of node {0}")]
@@ -139,14 +153,15 @@ pub enum Refusal {
     NotFiles { volume: String, pool: String, holder: String },
     #[error("node {holder} is asked to compare volume {volume} and is not told with which of its snapshots")]
     NoToken { volume: String, holder: String },
-    /// The snapshot of the volume could not be made or read; `error` says why, a volume that is
-    /// still mounted among the reasons.
+    /// The node could not make or read the snapshot of the volume. `error` says why. One of the
+    /// reasons is a volume that is still mounted.
     #[error("node {holder}: {error}")]
     Snapshot { holder: String, error: String },
 }
 
-/// The volume, when the node `holder` may give it out to the node `asker` for `operation`, a
-/// `Copy`; `Err` is the refusal. A pod may go on writing to the volume.
+/// Checks whether the node `holder` may serve the volume to the node `asker` for `operation`, a
+/// `Copy`. Returns the volume, or the refusal. A pod may continue to write to the volume during a
+/// `Copy`.
 pub fn may_copy<'a>(
     volume: Option<&'a api::LocalPathVolume>,
     operation: &api::LocalCSIAgentOperation,
@@ -178,7 +193,9 @@ pub fn may_copy<'a>(
     Ok(volume)
 }
 
-/// The volume, when the node `holder` may give it out to the node `asker`; `Err` is the refusal.
+/// Checks whether the node `holder` may serve the volume to the node `asker`. Returns the volume,
+/// or the refusal. The volume must be on `holder`, must be moving to `asker` ([`wanted`]) and must
+/// not be attached to any node.
 pub fn may_fetch<'a>(
     volume: Option<&'a api::LocalPathVolume>,
     name: &str,
@@ -193,22 +210,24 @@ pub fn may_fetch<'a>(
     if wanted(volume, asker).is_none() {
         return Err(Refusal::NotSent { volume: name, asker: asker.to_string() });
     }
-    // A pod that still writes would make the copy differ from the volume.
+    // If a pod still wrote to the volume, the copy would differ from the volume.
     if let Some(attached) = volume.status.as_ref().and_then(|s| s.attached_node.as_deref()) {
         return Err(Refusal::Attached { volume: name, node: attached.to_string() });
     }
     Ok(volume)
 }
 
-/// Whether `certificate` (DER) is the one the agent of `node` has published.
+/// Returns whether `certificate` (DER) is the certificate that the agent of `node` has published in
+/// the status of its `LocalPathNode`.
 pub fn presents(node: &api::LocalPathNode, certificate: &[u8]) -> bool {
     let published = node.status.as_ref().and_then(|s| s.transfer_certificate.as_deref()).and_then(tls::certificate);
     published.is_some_and(|published| published.as_ref() == certificate)
 }
 
-/// Follows the LocalPathNodes of the cluster, and tells whether a certificate is the one of some
-/// agent: what the serving side asks in the handshake, before it reads or does anything for the
-/// peer. Until the LocalPathNodes have been read it knows nobody.
+/// Watches the `LocalPathNode` objects of the cluster and returns a function that tells whether a
+/// certificate belongs to an agent. The serving side calls this function during the TLS handshake,
+/// before it reads anything from the peer or does anything for it. Until the `LocalPathNode`
+/// objects have been read, the function accepts no certificate.
 pub fn known_agents(client: kube::Client) -> tls::Admits {
     let (store, writer) = reflector::store::<api::LocalPathNode>();
     tokio::spawn(async move {
@@ -224,7 +243,7 @@ pub fn known_agents(client: kube::Client) -> tls::Admits {
     Arc::new(move |certificate: &[u8]| store.state().iter().any(|node| presents(node, certificate)))
 }
 
-/// The serving side: gives the volumes of this node out to the nodes they are sent to.
+/// The serving side. It serves the volumes of this node to the nodes that they move to.
 pub struct Holder {
     node: String,
     pools: backend::Pools,
@@ -236,8 +255,8 @@ pub struct Holder {
 impl Holder {
     pub fn new(client: kube::Client, node: String, config: Arc<config::Config>) -> Self {
         let pools = backend::Pools::new(&config);
-        // The lists of the passes an agent before this one was giving out: nobody asks for
-        // their parts any more.
+        // Remove the lists of the passes that the previous agent process of this node served. No
+        // node asks for the parts of these passes any more.
         for lists in pools.iter().filter_map(|pool| pool.lists()) {
             if let Err(error) = crate::tree::sweep(&lists) {
                 tracing::warn!(directory = %lists.display(), %error, "cannot remove the lists of earlier passes");
@@ -256,7 +275,9 @@ impl Holder {
         |e: kube::Error| Refusal::Api { holder: self.node.clone(), error: e.to_string() }
     }
 
-    /// Whether `certificate` is the one of the agent of `node`, read anew.
+    /// Checks that `volume` is a valid volume name and that `certificate` is the certificate of the
+    /// agent of `node`. Reads the `LocalPathNode` from the API server on every call, not from a
+    /// cache.
     async fn known(&self, node: &str, certificate: &[u8], volume: &str) -> Result<(), Refusal> {
         if !volumes::valid_name(volume) {
             return Err(Refusal::NotAName(volume.to_string()));
@@ -273,7 +294,8 @@ impl transfer::Gate for Holder {
     type Refusal = Refusal;
 
     async fn admit(&self, node: &str, certificate: &[u8], volume: &str) -> Result<PathBuf, Refusal> {
-        // Read anew: who may have the volume is decided by what the cluster says now.
+        // Everything is read from the API server on every call. The current state of the cluster
+        // decides which node may get the volume.
         self.known(node, certificate, volume).await?;
         let _publishing_waits = locks::volume(volume).await;
         let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
@@ -304,9 +326,11 @@ impl transfer::Gate for Holder {
     ) -> Result<transfer::Outgoing, String> {
         let admitted = async {
             self.known(node, certificate, volume).await?;
-            // Kept until the snapshot of a volume at rest is made: a pod is given the volume
-            // before that, and is seen here, or after it, and then learns that the volume is
-            // sent elsewhere. A snapshot of a volume in use holds up no pod.
+            // The lock of the volume is held until the snapshot of a volume at rest is made.
+            // `NodePublishVolume` takes the same lock. Either a pod gets the volume first, and the
+            // snapshot fails because the volume is mounted. Or the pod comes after the snapshot,
+            // and is refused because the volume is moving to another node. For a volume in use the
+            // lock is released before the snapshot, so that snapshot delays no pod.
             let publishing_waits = locks::volume(volume).await;
             let (record, at_rest) = self.allowed(node, volume, operation).await?;
             let _publishing_waits = at_rest.then_some(publishing_waits);
@@ -314,7 +338,7 @@ impl transfer::Gate for Holder {
             let (volume, asked) = (volume.to_string(), asked.clone());
             crate::blocking(move || snapshot(&pools, &holder, &pool_name, &volume, &asked, at_rest)).await
         };
-        // A refusal crosses the wire as a text.
+        // The refusal is sent to the other node as text.
         admitted.await.map_err(|refusal: Refusal| refusal.to_string())
     }
 
@@ -351,8 +375,9 @@ impl transfer::Gate for Holder {
 }
 
 impl Holder {
-    /// The volume as the API server has it now, when `node` may have it for `operation`, and
-    /// whether nothing here may have it mounted for that.
+    /// Reads `operation` and `volume` from the API server and checks whether `node` may get the
+    /// volume for this operation. Returns the volume and a flag, or the refusal. The flag is true
+    /// when nothing on this node may have the volume mounted during the copy.
     async fn allowed(
         &self,
         node: &str,
@@ -364,18 +389,20 @@ impl Holder {
         let record = self.volumes.get_opt(volume).await.map_err(self.api_error())?;
         let (record, at_rest) = match asked.spec.kind {
             api::OperationType::Copy => (may_copy(record.as_ref(), &asked, volume, &self.node, node)?, false),
-            // The last pass of a migration: at rest, but maybe still attached here.
+            // The last pass of a migration. The volume is at rest, but it may still be attached to
+            // this node.
             api::OperationType::Sync if record.as_ref().is_some_and(|record| asked.for_migration(record)) => {
                 (may_finish(record.as_ref(), &asked, volume, &self.node, node)?, true)
             }
-            // A `Sync` of a volume that follows its pod is given out as every move is.
+            // A `Sync` of a volume that follows its pod is checked like a move without an operation
+            // ([`may_fetch`]).
             _ => (may_fetch(record.as_ref(), volume, &self.node, node)?, true),
         };
         Ok((record.clone(), at_rest))
     }
 
-    /// The directory of `volume` in `pool_name`, when it is there and, if `at_rest`, nothing
-    /// has it mounted.
+    /// Returns the directory of `volume` in the pool `pool_name`. Returns a refusal when the volume
+    /// has no directory there, or when `at_rest` is set and something has the volume mounted.
     async fn directory(&self, pool_name: &str, volume: &str, at_rest: bool) -> Result<PathBuf, Refusal> {
         let (pools, holder) = (self.pools.clone(), self.node.clone());
         let (pool_name, volume) = (pool_name.to_string(), volume.to_string());
@@ -383,7 +410,8 @@ impl Holder {
     }
 }
 
-/// The pool `pool_name` of this node, `holder`, when it can be read from; `Err` is the refusal.
+/// Returns the pool `pool_name` of this node, `holder`. Returns a refusal when the node has no such
+/// pool, or when the pool is not `Ready`.
 fn ready_pool<'a>(
     pools: &'a backend::Pools,
     holder: &str,
@@ -399,9 +427,12 @@ fn ready_pool<'a>(
     Ok(pool)
 }
 
-/// A snapshot of `volume` on this node, `holder`, with what the copy that `asked` describes
-/// lacks of it; `Err` is the refusal. With `at_rest` nothing may have the volume mounted.
-/// Everything here waits for a disk.
+/// Makes a snapshot of `volume` on this node, `holder`. Returns the snapshot with the changes that
+/// the copy described by `asked` does not have. When `asked.compare` is set, it makes no snapshot
+/// and returns the existing snapshot `asked.have` for a comparison. Returns a refusal on failure.
+/// With `at_rest`, nothing may have the volume mounted.
+///
+/// This function does disk I/O, so it must run on a blocking thread.
 fn snapshot(
     pools: &backend::Pools,
     holder: &str,
@@ -433,8 +464,11 @@ fn snapshot(
     Ok(transfer::Outgoing { pass, after: Box::new(after) })
 }
 
-/// The directory of `volume` on this node, `holder`, when it is there and, if `at_rest`, nothing
-/// has it mounted; `Err` is the refusal. Everything here waits for a disk.
+/// Returns the directory of `volume` on this node, `holder`. Returns a refusal when the pool keeps
+/// its volumes as block devices, when the volume has no directory, or when `at_rest` is set and
+/// something has the volume mounted.
+///
+/// This function does disk I/O, so it must run on a blocking thread.
 fn directory(
     pools: &backend::Pools,
     holder: &str,
@@ -448,7 +482,7 @@ fn directory(
     if pool.blocks().is_some() {
         return Err(Refusal::NotFiles { volume: volume_name, pool: pool_name.to_string(), holder });
     }
-    // A volume the pool cannot be asked about is not given out.
+    // When the pool cannot tell whether it has the volume, the volume is not served.
     let Some(directory) = pool.source(volume).ok().flatten() else {
         return Err(Refusal::NoDirectory { volume: volume_name, holder });
     };
@@ -458,9 +492,12 @@ fn directory(
     Ok(directory)
 }
 
-/// The tree of `volume` in the thin pool `pool_name` of this node, `holder`: of a snapshot of it,
-/// or of the volume itself when `at_rest`, which nothing may have mounted then. Everything here
-/// waits for a disk.
+/// Makes the file tree of `volume` in the thin pool `pool_name` of this node, `holder`, readable
+/// and returns its root directory. Without `at_rest` it is the tree of a new snapshot of the
+/// volume. With `at_rest` it is the tree of the volume itself, and nothing may have the volume
+/// mounted.
+///
+/// This function does disk I/O, so it must run on a blocking thread.
 fn tree(
     pools: &backend::Pools,
     holder: &str,
@@ -474,8 +511,9 @@ fn tree(
     pool.tree(volume, at_rest).map_err(CopyError::Tree)?.ok_or_else(|| CopyError::Tree(no_tree()))
 }
 
-/// The trees thin pools gave for a pass on the node of the volume: the one that is read and the
-/// one that is written. They are taken back when the pass ends, however it ends.
+/// The file trees that thin pools prepared for a pass of a copy on the node of the volume: the tree
+/// that the pass reads and the tree that it writes. They are released when the pass ends,
+/// successfully or not.
 struct Trees {
     read: Option<Arc<dyn backend::Backend>>,
     written: Option<Arc<dyn backend::Backend>>,
@@ -483,7 +521,7 @@ struct Trees {
 }
 
 impl Trees {
-    /// Takes back the tree that is read, the one that is written, or both.
+    /// Releases the tree that is read, the tree that is written, or both.
     async fn take_back(&mut self, read: bool, written: bool) -> std::io::Result<()> {
         let read = self.read.take_if(|_| read);
         let written = self.written.take_if(|_| written);
@@ -496,7 +534,8 @@ impl Drop for Trees {
     fn drop(&mut self) {
         let (read, written, volume) = (self.read.take(), self.written.take(), self.volume.clone());
         if read.is_some() || written.is_some() {
-            // A pass that was stopped: its rsync ends first, and the trees wait for that.
+            // This happens when the pass was stopped. Its rsync exits first, and the release of the
+            // trees waits for that.
             tokio::task::spawn_blocking(move || {
                 if let Err(error) = give_back(read, written, &volume) {
                     tracing::warn!(%volume, %error, "cannot take back the tree of the volume");
@@ -506,8 +545,8 @@ impl Drop for Trees {
     }
 }
 
-/// Whether a filesystem is mounted at `at`: the directory is on another device than the one it
-/// is in.
+/// Returns whether a filesystem is mounted at `at`. It is mounted when the directory `at` is on
+/// another device than its parent directory.
 fn mounted_there(at: &std::path::Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let inside = at.parent().ok_or_else(|| std::io::Error::other("a root is no place of a copy"))?;
@@ -524,16 +563,19 @@ fn give_back(
     written.and(read)
 }
 
-/// What a volume is fetched for.
+/// Why a volume is fetched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Work {
-    /// A `Sync`: passes until one finds nothing to bring over, and the copy is sealed.
+    /// A `Sync`. The node makes passes until a pass finds nothing to transfer. Then it seals the
+    /// copy: it marks the copy as complete. With `checksum`, rsync compares the contents of the
+    /// files.
     Sync { checksum: bool },
-    /// A `Copy`: [`WARM_PASSES`] passes over the volume in use, and the copy is kept unsealed.
+    /// A `Copy`. The node makes [`WARM_PASSES`] passes over the volume in use and does not seal the
+    /// copy.
     Copy,
 }
 
-/// A volume this node is asked to fetch, and what for.
+/// A volume that this node must fetch, and why.
 struct Asked<'a> {
     volume: &'a api::LocalPathVolume,
     /// The node that holds the data.
@@ -543,9 +585,10 @@ struct Asked<'a> {
 }
 
 impl Asked<'_> {
-    /// What tells this work from other work on the same volume. A `Sync` goes on across a change
-    /// of the volume - its operation is named after the generation, and the copy finds out
-    /// itself that it has to be gone over again - a `Copy` is one operation.
+    /// Returns a key that distinguishes this work from other work on the same volume. Every `Sync`
+    /// of a volume has the same key. When the volume changes, a new `Sync` is created with the new
+    /// generation in its name. The running task then continues and finds out itself that it must go
+    /// over the copy again. A `Copy` is one operation, and its key is the name of the operation.
     fn key(&self) -> String {
         match self.work {
             Work::Sync { .. } => "Sync".to_string(),
@@ -554,8 +597,10 @@ impl Asked<'_> {
     }
 }
 
-/// What `operations` ask this node, `node`, to fetch `volume` for: the `Sync` of the move that
-/// takes the volume here, or else a `Copy` of it that is neither complete nor called off.
+/// Returns what `operations` ask this node, `node`, to fetch `volume` for. It is the `Sync` of the
+/// move that brings the volume to this node. If there is no such `Sync`, it is a `Copy` of the
+/// volume that is not complete and not cancelled. Returns `None` when this node has nothing to
+/// fetch.
 fn asked<'a>(
     volume: &'a api::LocalPathVolume,
     node: &str,
@@ -583,20 +628,21 @@ struct Running {
     uid: Option<String>,
     /// See [`Asked::key`].
     key: String,
-    /// Returns the generation of the volume its complete copy was reported for.
+    /// The task. It returns the generation of the volume that it reported a complete copy for, or
+    /// `None` when it reported none.
     task: JoinHandle<Option<i64>>,
 }
 
-/// A complete copy that waits for the controller.
+/// A copy that is complete. The node now waits for the controller.
 struct Complete {
     source: String,
     uid: Option<String>,
     key: String,
-    /// The generation of the volume the copy was reported for.
+    /// The generation of the volume that the complete copy was reported for.
     generation: i64,
 }
 
-/// What a receiving task needs.
+/// What a task of the receiving side needs.
 struct Context {
     node: String,
     config: Arc<config::Config>,
@@ -607,17 +653,17 @@ struct Context {
     identity: Arc<tls::Identity>,
     counters: Arc<metrics::AgentCounters>,
     slots: Arc<Semaphore>,
-    /// Slots of the `Copy` operations.
+    /// The slots of the `Copy` operations.
     warm_slots: Arc<Semaphore>,
     rsync: PathBuf,
     rsh: PathBuf,
 }
 
-/// The receiving side: fetches the volumes that are sent to this node.
+/// The receiving side. It fetches the volumes that move to this node.
 pub struct Receiver {
     context: Arc<Context>,
     running: HashMap<String, Running>,
-    /// Volumes whose copy is complete and waits for the controller.
+    /// The volumes whose copy is complete. The node now waits for the controller.
     copied: HashMap<String, Complete>,
 }
 
@@ -647,16 +693,18 @@ impl Receiver {
         Ok(Self { context: Arc::new(context), running: HashMap::new(), copied: HashMap::new() })
     }
 
-    /// Whether the directory of the received copy of `volume` is in use: a copy is being made, or
-    /// its task is still winding down.
+    /// Returns whether the received copy of `volume` is in use: a task is writing it, or a task
+    /// that was stopped has not exited yet.
     pub fn busy(&self, volume: &str) -> bool {
-        // A task that has finished touches nothing any more, even before `sync` has noticed.
+        // A finished task does not touch the copy any more, even when `sync` has not removed it
+        // from `running` yet.
         self.running.get(volume).is_some_and(|running| !running.task.is_finished())
     }
 
-    /// Starts the copies this node is asked for, stops the ones nobody asks for any more, and
-    /// does the `Cancel`s. `volumes` and `operations` are everything the agent knows of: a volume
-    /// is copied once the controller has asked this node for the copy.
+    /// Starts the copies that this node is asked to make, stops the copies that nothing asks for
+    /// any more, and runs the `Cancel` operations. `volumes` and `operations` are all the objects
+    /// that the agent knows. The node copies a volume only after the controller has created an
+    /// operation that asks this node for the copy.
     pub async fn sync(
         &mut self,
         volumes: &[Arc<api::LocalPathVolume>],
@@ -672,12 +720,13 @@ impl Receiver {
         for (name, running) in &self.running {
             if !running.task.is_finished() && !same(name, &running.source, &running.uid, &running.key) {
                 tracing::info!(volume = %name, work = %running.key, "nothing asks for the copy any more: it is stopped");
-                // Dropping the task kills its rsync.
+                // Aborting the task drops it, and that kills its rsync.
                 running.task.abort();
                 stopped.push(name.clone());
             }
         }
-        // Waited for: what the copy wrote is not touched while it may still be writing.
+        // Wait for the stopped tasks to exit. Nothing may touch the data of a copy while its task
+        // can still write to it.
         for name in stopped {
             if let Some(running) = self.running.get_mut(&name) {
                 let _ = (&mut running.task).await;
@@ -692,16 +741,18 @@ impl Receiver {
                 self.copied.insert(name, complete);
             }
         }
-        // A volume with a newer generation was called back or resized since: the report about
-        // the copy does not count any more, and the copy is gone over once again. An older one
-        // is the cache lagging behind what the task has read.
+        // When the volume has a newer generation than the report, the move was cancelled or the
+        // volume was resized after the report. The report does not count any more, and the node
+        // goes over the copy again. When the volume has an older generation, the cache of the agent
+        // is behind what the task read from the API server, and the report stays.
         self.copied.retain(|name, copy| {
             let newer = |asked: &Asked| asked.volume.metadata.generation > Some(copy.generation);
             same(name, &copy.source, &copy.uid, &copy.key) && !asked.get(name.as_str()).is_some_and(newer)
         });
 
-        // Which of the volumes asked to be synced have a complete copy here already: read from
-        // the disk. The copy a `Copy` makes is not sealed, and never complete.
+        // Find which of the volumes that need a `Sync` already have a complete copy on this node.
+        // This is read from the disk. A `Copy` does not seal its copy, so its copy is never
+        // complete here.
         let idle = asked
             .iter()
             .filter(|(name, asked)| !self.running.contains_key(**name) && matches!(asked.work, Work::Sync { .. }));
@@ -710,7 +761,7 @@ impl Receiver {
                 Some((name.to_string(), self.context.pools.get(&asked.volume.spec.pool)?.clone()))
             })
             .collect();
-        // A copy that cannot be looked at is made again.
+        // When the pool cannot check a copy, the copy counts as not complete and is made again.
         let arrived: HashSet<String> = crate::blocking(move || {
             let arrived = |(name, pool): &(String, Arc<dyn backend::Backend>)| pool.arrived(name).unwrap_or(false);
             places.into_iter().filter(arrived).map(|(name, _)| name).collect()
@@ -752,7 +803,8 @@ impl Receiver {
         }
         self.context.counters.transfers_running.store(self.running.len() as u64, Ordering::Relaxed);
         self.cancel(volumes, operations, &asked).await;
-        // The traffic of a volume is shown for as long as the volume is here or on its way here.
+        // The traffic counters of a volume are kept while the volume is on this node or is moving
+        // to it.
         let here: HashSet<&str> = volumes
             .iter()
             .filter(|v| v.data_node() == node || v.destination() == Some(node.as_str()))
@@ -762,10 +814,11 @@ impl Receiver {
         self.context.counters.retain_traffic(|volume| here.contains(volume));
     }
 
-    /// Does the `Cancel`s of this node that are not done: what their chains copied here is
-    /// removed, and each is reported `Completed`. The copy stays when it is the volume, or is
-    /// about to become it, and when another operation asks for it now. The copy is not touched
-    /// while it is being written: the `Cancel` waits for the next pass.
+    /// Runs the `Cancel` operations of this node that are not `Completed`. For each one it removes
+    /// what the chain copied to this node and reports `Completed`. When the copy cannot be removed,
+    /// it reports `Failed`. The copy is not removed when it is the volume or is about to become the
+    /// volume, or when another operation asks for it now. While a task still writes the copy, the
+    /// `Cancel` is skipped until the next call.
     async fn cancel(
         &self,
         volumes: &[Arc<api::LocalPathVolume>],
@@ -787,9 +840,11 @@ impl Receiver {
             let removed = if asked.contains_key(volume) {
                 Ok(())
             } else if holds {
-                // The copy of a change of StorageClass lies next to the volume: it goes, and
-                // what is the volume, or about to become it, stays. Which pool that is the API
-                // server says, not the cache: a copy that was handed over is the volume.
+                // This node holds the volume, so the copy was made for a change of StorageClass and
+                // is next to the volume. The copy is removed. The data that is the volume, or is
+                // about to become the volume, stays. The pool of that data is read from the API
+                // server and not from the cache: after the hand over the copy is the volume, and
+                // the cache may not show it yet.
                 match self.context.volumes.get_opt(volume).await {
                     Ok(record) => {
                         let stays = record.filter(|record| record.changing().is_none());
@@ -828,15 +883,17 @@ impl Receiver {
     }
 }
 
-/// Removes the received copy of `volume` from every pool of the node that has one.
+/// Removes the received copy of `volume` from every pool of this node that has one.
 fn discard_everywhere(pools: &backend::Pools, volume: &str) -> std::io::Result<()> {
     discard_elsewhere(pools, volume, None)
 }
 
-/// Removes the received copy of `volume` from every pool of the node that has one, but the pool
-/// `stays` names, where the copy is the volume, or about to become it, by a record of that many
-/// moves. There the copy goes only from next to a volume that is not older than the record:
-/// a volume that was to get another filesystem in its pool, and was called back.
+/// Removes the received copy of `volume` from every pool of this node that has one, except the pool
+/// that `stays` names. `stays` is the pool where the copy is the volume or is about to become the
+/// volume, and `status.moves` of the `LocalPathVolume` object. In that pool the copy is removed
+/// only when the pool also has the volume and the passport of the volume is not older than
+/// `status.moves`. This is a volume that was to get another filesystem in the same pool, and the
+/// change was cancelled.
 fn discard_elsewhere(pools: &backend::Pools, volume: &str, stays: Option<(&str, u64)>) -> std::io::Result<()> {
     for pool in pools.iter() {
         if let Some((_, moves)) = stays.filter(|(name, _)| pool.pool().name == *name) {
@@ -854,43 +911,46 @@ fn discard_elsewhere(pools: &backend::Pools, volume: &str, stays: Option<(&str, 
     Ok(())
 }
 
-/// A volume this node fetches.
+/// A volume that this node fetches.
 struct Fetch {
     name: String,
     /// The node that holds the data.
     source: String,
-    /// The volume the copy is made of: another one may get its name.
+    /// The UID of the volume that the copy is made of. Another volume may get the same name later.
     uid: Option<String>,
     /// The operation that asked for the copy.
     operation: String,
-    /// The generation of the volume the operation was asked for.
+    /// The generation of the volume that the operation was created for.
     generation: i64,
-    /// Whether the operation is done for a migration, which takes the volume whatever its
-    /// mobility.
+    /// Whether the operation belongs to a migration. A migration moves a volume with any mobility.
     migration: bool,
-    /// How many parts at a time the operation asks for, when it says.
+    /// How many parts the operation asks to copy at the same time. `None` when it does not say.
     parallelism: Option<u32>,
-    /// What the volume is to be, of a `Copy` made for a volume that changes its StorageClass:
-    /// the copy is made by it. Any other copy is made by the volume as it is.
+    /// The spec that the volume will have. It is set only for a `Copy` of a volume that changes its
+    /// StorageClass, and the copy is then made as this spec says. Every other copy is made as the
+    /// current spec of the volume says.
     description: Option<api::LocalPathVolumeSpec>,
     work: Work,
-    /// When the node started on the volume.
+    /// When the node started to work on the volume.
     started: Time,
 }
 
-/// How an attempt that did not fail ended.
+/// How an attempt ended when it did not fail.
 enum Outcome {
-    /// The volume is not sent here any more.
+    /// This node does not have to fetch the volume any more.
     Unwanted,
-    /// The volume was called back or resized while it was being copied: what was verified is
-    /// not the volume as it is now.
+    /// The move was cancelled or the volume was resized during the copy. The data that the node
+    /// verified is not the current volume.
     Changed,
-    /// The copy is complete, sealed and reported for this generation of the volume.
+    /// The copy is complete and reported for this generation of the volume. The copy of a `Sync` is
+    /// also sealed.
     Copied { generation: Option<i64>, received_bytes: Option<u64> },
 }
 
-/// Fetches the volume, trying again after every failure, until the copy is complete or the task
-/// is stopped. Returns the generation of the volume the complete copy was reported for.
+/// Fetches the volume. After a failure it reports the failure, waits [`RETRY`] and tries again,
+/// until the copy is complete or the task is stopped. Returns the generation of the volume that the
+/// complete copy was reported for. Returns `None` when this node does not have to fetch the volume
+/// any more.
 async fn receive(context: Arc<Context>, fetch: Fetch) -> Option<i64> {
     let (name, source) = (&fetch.name, &fetch.source);
     let started = Instant::now();
@@ -913,7 +973,8 @@ async fn receive(context: Arc<Context>, fetch: Fetch) -> Option<i64> {
                 metrics::count(&context.counters.transfers_failed);
                 tracing::warn!(volume = %name, %source, %error, "cannot fetch the volume, trying again");
                 let message = Some(error.to_string());
-                // The one failure that trying again does not mend: the controller is told so.
+                // A copy that does not fit in its destination is the only failure that a new
+                // attempt cannot fix. The reason tells the controller about it.
                 let reason = match &*error {
                     CopyError::Local { source, .. } if transfer::Local::out_of_files(source) => {
                         Some(api::REASON_NO_FILES)
@@ -941,23 +1002,23 @@ struct Progress {
     state: api::TransferState,
     received_bytes: Option<u64>,
     message: Option<String>,
-    /// What a copy made as blocks is known to be: see [`Proof`].
+    /// What is known about a copy that was made as blocks. See [`Proof`].
     proof: Proof,
-    /// Why the copy failed, when the controller acts on it: see [`api::REASON_NO_ROOM`] and
+    /// Why the copy failed, when the controller acts on the reason. See [`api::REASON_NO_ROOM`] and
     /// [`api::REASON_NO_FILES`].
     reason: Option<&'static str>,
 }
 
-/// What is known of a copy that was made as blocks.
+/// What is known about a copy that was made as blocks.
 #[derive(Clone, Debug, Default)]
 struct Proof {
-    /// The snapshot of the volume the copy equals: its uuid.
+    /// The uuid of the snapshot of the volume that the copy is equal to.
     token: Option<String>,
-    /// When the whole of the copy was compared with that snapshot.
+    /// When the whole copy was compared with that snapshot.
     verified_at: Option<Time>,
 }
 
-/// Why an attempt to fetch a volume failed: what the node writes into the status of the volume.
+/// Why an attempt to fetch a volume failed. The node writes it into the status of the operation.
 #[derive(Debug, thiserror::Error)]
 enum CopyError {
     #[error("Kubernetes API: {0}")]
@@ -986,8 +1047,8 @@ enum CopyError {
     Trial { node: String, source: std::io::Error },
     #[error("cannot flush the copy to the disk: {0}")]
     Seal(#[source] std::io::Error),
-    /// What the node has against reading its own volume for a copy, in the words it tells
-    /// another node.
+    /// This node refuses to read its own volume for a copy. The text is the refusal that another
+    /// node would get.
     #[error("{0}")]
     Source(Refusal),
     #[error("the volume is not copied from pool {from} to pool {to} on node {node}: a device has no tree of files")]
@@ -1000,12 +1061,12 @@ enum CopyError {
     Local { node: String, source: transfer::PullError },
     #[error("volume without a name")]
     Unnamed,
-    /// A task that works on the disk has panicked, or the agent is stopping.
+    /// A task that does disk I/O panicked, or the agent is stopping.
     #[error("{0}")]
     Task(String),
 }
 
-/// Why an attempt failed, and the generation of the volume it was made for.
+/// Why an attempt failed, and the generation of the volume that the attempt was made for.
 struct Failure {
     generation: Option<i64>,
     error: Box<CopyError>,
@@ -1018,8 +1079,8 @@ async fn report(
     progress: Progress,
 ) -> Result<(), kube::Error> {
     let operation = match fetch.work {
-        // The report goes to the operation that asked for the copy of this generation of the
-        // volume: a report about another one would be about a copy made for a move that is no more.
+        // The report goes to the `Sync` of the generation that this attempt copied. A report to the
+        // `Sync` of another generation would describe a copy made for a move that no longer exists.
         Work::Sync { .. } => {
             let Some(generation) = generation else { return Ok(()) };
             api::LocalCSIAgentOperation::sync_name(&fetch.name, generation)
@@ -1027,7 +1088,8 @@ async fn report(
         Work::Copy => fetch.operation.clone(),
     };
     let completed = (progress.state == api::TransferState::Copied).then(|| api::time(crate::unix_now()));
-    // All the fields, also the empty ones: a merge patch keeps what it does not mention.
+    // The patch has all the fields, also the empty ones: a merge patch keeps every field that it
+    // does not mention.
     let patch = json!({"status": {
         "state": progress.state,
         "receivedBytes": progress.received_bytes,
@@ -1042,12 +1104,13 @@ async fn report(
     written.map(|_| ())
 }
 
-/// The volume as the API server has it, when it is still the one this node is to fetch.
+/// Reads the volume from the API server. Returns it when it is still the volume that this node must
+/// fetch, and `None` otherwise.
 async fn still_wanted(context: &Context, fetch: &Fetch) -> Result<Option<api::LocalPathVolume>, kube::Error> {
     let volume = context.volumes.get_opt(&fetch.name).await?;
     let wanted = |volume: &api::LocalPathVolume| {
         let asked = match fetch.work {
-            // Called back by sending the volume elsewhere, a migration too.
+            // A migration is cancelled like any other move: the volume gets another destination.
             Work::Sync { .. } if fetch.migration => {
                 volume.destination() == Some(context.node.as_str())
                     && volume.data_node() == fetch.source
@@ -1065,12 +1128,12 @@ async fn still_wanted(context: &Context, fetch: &Fetch) -> Result<Option<api::Lo
     Ok(volume.filter(wanted))
 }
 
-/// One attempt.
+/// Makes one attempt to fetch the volume.
 async fn attempt(context: &Context, fetch: &Fetch) -> Result<Outcome, Failure> {
     let unknown = |error: kube::Error| Failure { generation: None, error: Box::new(error.into()) };
     let Some(volume) = still_wanted(context, fetch).await.map_err(unknown)? else { return Ok(Outcome::Unwanted) };
-    // Read before the data is gone over: a copy that a pass found complete is a copy of the
-    // volume as it was sent here then, and of nothing later.
+    // The generation is read before the copy starts. When a pass finds the copy complete, the copy
+    // is a copy of the volume at that generation, and not at any later one.
     let generation = volume.metadata.generation;
     let outcome = copy(context, fetch, &volume).await;
     outcome.map_err(|error| Failure { generation, error: Box::new(error) })
@@ -1100,8 +1163,8 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         }
     };
 
-    // A copy is made by the volume as it is, or as it is to be for one that changes its
-    // StorageClass and is copied on its own node.
+    // The copy is made as the spec of the volume says. For a volume that changes its StorageClass
+    // and is copied on its own node, the copy is made as the spec that the volume will have says.
     let target = fetch.description.as_ref().unwrap_or(&volume.spec);
     let in_place = fetch.source == context.node;
     let pool_name = &target.pool;
@@ -1141,33 +1204,38 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
     };
     // Set when the volume changes its StorageClass and its filesystem is copied as blocks.
     let blocks_of_a_change = std::sync::atomic::AtomicBool::new(false);
-    // How the volume travels is up to its pool: as blocks, or as a tree of files.
+    // The pool of the volume decides how the data is transferred: as blocks or as a tree of files.
     let fetching = async {
         if in_place {
-            // Both ends are on this node: no other agent is asked, and nothing crosses a network.
+            // The volume and its copy are on this node. The agent asks no other agent and sends
+            // nothing over the network.
             let data_pool = volume.data_pool().to_string();
             let no_way = || CopyError::NotTrees { node: here(), from: data_pool.clone(), to: pool_name.clone() };
             let from = context.pools.get(&data_pool).ok_or_else(no_way)?;
             let (thin_from, thin_to) = (from.blocks().is_some(), pool.blocks().is_some());
             let (was, will) = (filesystem_of(&volume.as_kept().spec), filesystem_of(target));
             if data_pool == *pool_name {
-                // Inside one pool there is one thing to copy for: another filesystem.
+                // Inside one pool there is only one reason for a copy: the volume gets another
+                // filesystem.
                 if !(thin_from && was.is_some() && will.is_some() && was != will) {
                     return Err(no_way());
                 }
             } else if thin_from && thin_to && was == will {
-                // The blocks of a filesystem are that filesystem: they go where the volume is to
-                // have the same one, or is a device.
+                // The blocks of a volume contain its filesystem. So the volume is copied as blocks
+                // only when it keeps the same filesystem, or when it is a raw block device before
+                // and after the change.
                 report(context, fetch, generation, copying(received().await)).await?;
                 blocks_of_a_change.store(will.is_some(), std::sync::atomic::Ordering::Relaxed);
                 return local_blocks(context, fetch, &data_pool, pool, will).await;
             }
-            // Anything else is a tree of files, and a device has none the driver knows.
+            // Every other case is copied as a tree of files. A raw block device has no tree of
+            // files that the driver knows, so it cannot be copied this way.
             let (Some(was), Some(will)) = (was, will) else { return Err(no_way()) };
             let mode = target.mode().ok_or_else(|| CopyError::DirMode(target.dir_mode.clone()))?;
             let mut trees = Trees { read: None, written: None, volume: name.to_string() };
             let destination = if thin_to {
-                // Whatever comes of it: a mount that was made before the failure is taken back.
+                // The pool is recorded before the call. If the call fails after it has made the
+                // mount, the mount is still released.
                 trees.written = Some(pool.clone());
                 let (pool, name, size, filesystem) = (pool.clone(), name.to_string(), target.size_bytes, will.clone());
                 let made = crate::blocking(move || pool.incoming_tree(&name, size, &filesystem, mode)).await;
@@ -1177,14 +1245,14 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
             };
             report(context, fetch, generation, copying(received().await)).await?;
             let at_rest = matches!(fetch.work, Work::Sync { .. });
-            // A snapshot shows the volume as it was when it was taken: every warm pass reads one
-            // of its own.
+            // A snapshot shows the volume as it was when the snapshot was made. So every pass of a
+            // `Copy` reads a new snapshot.
             let passes = if matches!(fetch.work, Work::Copy) { WARM_PASSES } else { 1 };
             for _ in 0..passes {
                 let source = {
-                    // As the node does for another node: a pod is given the volume before this,
-                    // and is seen here, or after it, and then learns that the volume is sent
-                    // elsewhere.
+                    // The same lock as when this node serves the volume to another node. Either a
+                    // pod gets the volume first, and the check below sees the mount. Or the pod
+                    // comes later, and is refused because the volume is moving.
                     let _publishing_waits = locks::volume(name).await;
                     let (pools, holder, volume) = (context.pools.clone(), here(), name.to_string());
                     let data_pool = data_pool.clone();
@@ -1211,9 +1279,10 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
                 copied.map_err(|e| CopyError::Local { node: here(), source: e })?;
                 trees.take_back(true, false).await.map_err(CopyError::Tree)?;
             }
-            // What was written is on the disk when its filesystem is unmounted, and the copy is
-            // complete only then. Unmounted under the pass, its root would be a directory of the
-            // agent, and the copy empty.
+            // The written data is safely on disk only after its filesystem is unmounted, and the
+            // copy is complete only then. If something unmounted the filesystem during the pass,
+            // the root is a plain directory of the agent and the copy is empty. So check that the
+            // filesystem is still mounted.
             if thin_to && !mounted_there(&destination).map_err(CopyError::Tree)? {
                 let gone = format!("the copy is not mounted at {} any more", destination.display());
                 return Err(CopyError::Tree(std::io::Error::other(gone)));
@@ -1254,14 +1323,14 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         tokio::select! {
             fetched = &mut fetching => break fetched?,
             _ = tick.tick() => {
-                // Progress is a courtesy: a failed report does not fail the copy.
+                // A progress report is optional: a failed report does not fail the copy.
                 let _ = report(context, fetch, generation, copying(received().await)).await;
             }
         }
     };
 
     if fetch.work == Work::Copy {
-        // Left unsealed: what it holds is the start of a copy, not the volume.
+        // The copy is not sealed: it is the start of a copy, not a complete copy of the volume.
         if still_wanted(context, fetch).await?.is_none() {
             return Ok(Outcome::Unwanted);
         }
@@ -1286,8 +1355,9 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
         tokio::task::spawn_blocking(move || pool.seal_incoming(&name, &passport))
     };
     sealed.await.map_err(task)?.map_err(CopyError::Seal)?;
-    // A report for a generation that is gone would only be ignored, and the controller would
-    // wait for the next pass of the agent to learn that the copy has to be gone over again.
+    // Check the generation before the report. A report for an old generation would be ignored, and
+    // the controller would learn that the copy must be gone over again only at the next pass of the
+    // agent.
     match still_wanted(context, fetch).await? {
         None => return Ok(Outcome::Unwanted),
         Some(now) if now.metadata.generation != generation => return Ok(Outcome::Changed),
@@ -1299,7 +1369,8 @@ async fn copy(context: &Context, fetch: &Fetch, volume: &api::LocalPathVolume) -
     Ok(Outcome::Copied { generation, received_bytes })
 }
 
-/// Fetches the volume with rsync into the directory `destination`.
+/// Fetches the volume with rsync into the directory `destination`. `parts` is the number of parts
+/// to ask the source node for, or `None` when the source node does not plan parts.
 async fn fetch_files(
     context: &Context,
     fetch: &Fetch,
@@ -1307,7 +1378,8 @@ async fn fetch_files(
     from: &transfer::Source,
     parts: Option<u32>,
 ) -> Result<(), CopyError> {
-    // One part is the copy of before; so is a node with the data that plans no parts.
+    // One part is the same as a copy without parts. A source node that does not plan parts is also
+    // asked for one part.
     let parts = parts.unwrap_or(1);
     let request = transfer::Pull {
         rsync: context.rsync.clone(),
@@ -1325,9 +1397,10 @@ async fn fetch_files(
         }
         Work::Copy => {
             let purpose = transfer::Purpose { operation: Some(fetch.operation.clone()), checksum: false };
-            // A tree in use is copied in parts only when what follows compares contents. The
-            // last pass of a migration does: the controller asks every one for `Checksum`. No
-            // other client makes a `Copy` today; one that did would get one part.
+            // A tree in use is copied in parts only when the pass that follows compares the
+            // contents of the files. The last pass of a migration does: the controller creates
+            // every such `Sync` with `Checksum`. Nothing else creates a `Copy` today. If something
+            // did, its `Copy` would get one part.
             let parts = if fetch.migration { parts } else { 1 };
             transfer::warm_in_parts(&request, from, &purpose, WARM_PASSES, parts).await
         }
@@ -1335,16 +1408,18 @@ async fn fetch_files(
     fetched.map_err(|e| CopyError::Pull { node: fetch.source.clone(), source: e })
 }
 
-/// Fetches the volume as blocks into its copy in `pool`. A `Sync` makes one pass: the node
-/// with the data gives it a snapshot of a volume that nothing has mounted. A `Copy` makes
-/// [`WARM_PASSES`] passes, each over a snapshot of the volume in use, and then compares the
-/// whole of the copy with the last snapshot: a block that the pool of the other node did not
-/// name among the changed ones would otherwise never be noticed.
+/// Fetches the volume as blocks into its copy in `pool`.
 ///
-/// A copy with `filesystem` is mounted once on this node, as soon as it equals a snapshot: a
-/// filesystem that the kernel of this node refuses is found while the volume is where it was.
-/// That is before a pass, when an earlier attempt left such a copy: the node with the data is
-/// then not asked for one more snapshot.
+/// A `Sync` makes one pass. The source node makes a snapshot of the volume, which nothing has
+/// mounted. A `Copy` makes [`WARM_PASSES`] passes, each from a new snapshot of the volume in use.
+/// Then it compares the whole copy with the last snapshot. Without the comparison, nobody would
+/// notice a block that the pool of the source node did not report as changed.
+///
+/// When the volume has `filesystem`, this node mounts the copy once, as soon as the copy is equal
+/// to a snapshot. If the kernel of this node refuses the filesystem, the copy fails while the
+/// volume is still on the source node. The mount is also tried before every pass. When an earlier
+/// attempt left a copy that is equal to a snapshot, the refusal is found without one more snapshot
+/// on the source node.
 async fn fetch_blocks(
     context: &Context,
     fetch: &Fetch,
@@ -1382,8 +1457,9 @@ async fn fetch_blocks(
     Ok(proof)
 }
 
-/// [`fetch_blocks`] for a volume that is copied on its own node, from `data_pool` into `pool`:
-/// the same passes, the same trial and the same comparison, with one agent at both ends.
+/// Like [`fetch_blocks`], for a volume that is copied on its own node from the pool `data_pool`
+/// into `pool`. It makes the same passes, the same trial mount and the same comparison. One agent
+/// is both the source and the receiver.
 async fn local_blocks(
     context: &Context,
     fetch: &Fetch,
@@ -1420,8 +1496,9 @@ async fn local_blocks(
     Ok(proof)
 }
 
-/// What this node gives out of the volume in `data_pool` for `asked`, as it would to another
-/// node. A pass of a volume at rest holds up the pods until its snapshot is made.
+/// Prepares what this node would serve to another node for the request `asked`: a snapshot of the
+/// volume in `data_pool` and the changes to send. For a pass over a volume at rest, the lock of the
+/// volume is held until the snapshot is made, and pods wait for that long.
 async fn local_outgoing(
     context: &Context,
     fetch: &Fetch,
@@ -1437,7 +1514,7 @@ async fn local_outgoing(
     made.map_err(CopyError::Source)
 }
 
-/// Sends `outgoing` into what `take` makes of the stream: see [`piped`].
+/// Sends `outgoing` through a pipe and returns what `take` makes of the stream. See [`piped`].
 async fn through_a_pipe<T: Send + 'static>(
     outgoing: transfer::Outgoing,
     asked: blocks::Asked,
@@ -1448,11 +1525,14 @@ async fn through_a_pipe<T: Send + 'static>(
     piped(move || blocks::open(&device, false), changes, asked, after, take).await
 }
 
-/// Sends what `changes` say of the device `source` opens into what `take` makes of the stream,
-/// both on threads that may wait for a disk, with a pipe between them. What the sending side
-/// failed with is told first: the other side then only saw a stream that was cut. `after` is
-/// done when nothing reads the device any more, however the stream ended and whether or not
-/// anybody still waits for it.
+/// Sends the ranges `changes` of the device that `source` opens as a stream of blocks, and returns
+/// what `take` makes of the stream. The sender and `take` run on two blocking threads with a pipe
+/// between them.
+///
+/// When the sender fails, this function returns the error of the sender and not the error of
+/// `take`: `take` only saw a stream that ended too early. `after` runs when nothing reads the
+/// device any more. It runs however the stream ended, also when the caller no longer waits for the
+/// result.
 async fn piped<T: Send + 'static>(
     source: impl FnOnce() -> std::io::Result<std::fs::File> + Send + 'static,
     changes: Vec<blocks::Change>,
@@ -1460,8 +1540,9 @@ async fn piped<T: Send + 'static>(
     after: Box<dyn FnOnce() + Send>,
     take: impl FnOnce(&mut dyn std::io::Read) -> std::io::Result<T> + Send + 'static,
 ) -> std::io::Result<T> {
-    /// The reading end of the pipe, which ends the stream once nobody waits for the pass: a
-    /// copy that is called off is dropped, and its threads must not write the rest of it.
+    /// The reading end of the pipe. It ends the stream with an error once nobody waits for the
+    /// pass. A copy that is cancelled is dropped, and its threads must not write the rest of the
+    /// stream to the copy.
     struct Wanted(std::io::PipeReader, Arc<std::sync::atomic::AtomicBool>);
     impl std::io::Read for Wanted {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -1487,11 +1568,12 @@ async fn piped<T: Send + 'static>(
     };
     let unwanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _dropped = Dropped(unwanted.clone());
-    // The thread that reads the device does what comes after: it gets to its end even when
-    // the pass is dropped.
+    // The thread that reads the device also runs `after`. A blocking thread runs to its end even
+    // when the pass is dropped, so `after` always runs.
     let sending = crate::blocking(move || {
         let sent = source().and_then(|source| blocks::send(&source, &changes, &asked, &mut writer));
-        // Closed here, whatever was sent: the other side must not wait for more.
+        // Close the pipe here, whatever was sent, so that the other side does not wait for more
+        // data.
         drop(writer);
         after();
         sent
@@ -1499,13 +1581,14 @@ async fn piped<T: Send + 'static>(
     let mut reader = Wanted(reader, unwanted);
     let taking = crate::blocking(move || take(&mut reader));
     match tokio::join!(sending, taking) {
-        // A pipe the other side has closed says nothing: that side says why.
+        // `BrokenPipe` on the sending side only means that the other side closed the pipe. The
+        // error of the other side says why.
         (Err(sent), _) if sent.kind() != std::io::ErrorKind::BrokenPipe => Err(sent),
         (_, taken) => taken,
     }
 }
 
-/// [`block_pass`] inside this node.
+/// Like [`block_pass`], with both ends on this node.
 async fn local_block_pass(
     context: &Context,
     fetch: &Fetch,
@@ -1546,7 +1629,7 @@ async fn local_block_pass(
     Ok((described.token, received))
 }
 
-/// [`compare_blocks`] inside this node.
+/// Like [`compare_blocks`], with both ends on this node.
 async fn local_compare(
     context: &Context,
     fetch: &Fetch,
@@ -1580,9 +1663,11 @@ async fn local_compare(
     }
 }
 
-/// A name of one pass alone: one that is stopped must not speak for the copy after the next
-/// one has opened it. With the time the agent first made one: a pass does not outlive its
-/// agent, and the next agent of the node counts from nothing again.
+/// Returns a name for one pass that no other pass of this node has. A pass that was stopped must
+/// not confirm the copy after the next pass has opened it, and the name tells the two apart. The
+/// name is the time when this agent process made its first pass, and a counter. A pass does not
+/// outlive its agent process, and the next process starts its counter from zero, so the time keeps
+/// the names different.
 fn pass_name() -> String {
     static STARTED: OnceLock<u64> = OnceLock::new();
     static PASSES: AtomicU64 = AtomicU64::new(0);
@@ -1590,14 +1675,15 @@ fn pass_name() -> String {
     format!("{started}.{}", PASSES.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The filesystem the driver made on a volume of a thin pool, when it made one: a volume that is
-/// given as a device has whatever its pod wrote there.
+/// Returns the filesystem that the driver made on a volume of a thin pool. Returns `None` for a
+/// volume that a pod gets as a raw block device: the driver does not know what the pod wrote there.
 fn filesystem_of(spec: &api::LocalPathVolumeSpec) -> Option<String> {
     let made = spec.volume_mode == api::VolumeMode::Filesystem;
     made.then(|| spec.fs_type.clone().unwrap_or_else(|| backend::thin_lvm::DEFAULT_FILESYSTEM.to_string()))
 }
 
-/// What the pool of the copy needs to be asked, on a thread that may wait for a disk.
+/// Runs `work` with the pool of the copy as [`blocks::Volumes`], on a blocking thread. Fails when
+/// the pool keeps no volume as a block device.
 async fn of_copy<T: Send + 'static>(
     pool: &Arc<dyn backend::Backend>,
     work: impl FnOnce(&dyn blocks::Volumes) -> std::io::Result<T> + Send + 'static,
@@ -1620,10 +1706,13 @@ fn blocks_request(context: &Context, fetch: &Fetch, have: Option<String>, compar
     }
 }
 
-/// What a pass does with its stream, on the thread the stream gives it. It takes the device of
-/// the copy opened, and not its path: a thread that outlives a pass that was stopped then has
-/// the device of that pass from before it was started, whenever it gets to run, and a copy
-/// whose device is open is not removed and made anew under it (LVM refuses).
+/// Returns what a pass does with its stream: it writes the stream to `device`, the device of the
+/// copy. The stream runs it on its own thread.
+///
+/// It takes the open device and not the path of the device, for two reasons. A thread can outlive a
+/// pass that was stopped and run later: it then still has the device that its own pass opened. And
+/// while the device is open, the copy cannot be removed and made anew under that thread, because
+/// LVM refuses to remove it.
 fn writer(
     device: std::fs::File,
     size_bytes: u64,
@@ -1634,29 +1723,32 @@ fn writer(
     }
 }
 
-/// How many parts of a volume travel at a time: what its operation `asked` for, within what a
-/// pass is given out in, or what the agent is `configured` with when the operation does not say.
+/// Returns how many parts of a volume are transferred at the same time. It is the number that the
+/// operation asks for (`asked`), limited to the range from 1 to [`transfer::MOST_PARTS`]. When the
+/// operation does not say, it is the number that the agent is `configured` with.
 fn wanted_parts(asked: Option<u32>, configured: u32) -> u32 {
     asked.map_or(configured, |parts| parts.clamp(1, transfer::MOST_PARTS))
 }
 
-/// In how many parts a node whose agent says `capabilities` is asked for a pass, when `wanted`
-/// are wanted: a node that does not say it plans is asked as before, for one stream.
+/// Returns in how many parts to ask a node for a pass when `wanted` parts are wanted.
+/// `capabilities` are the capabilities that the agent of that node declares. Returns `None` for an
+/// agent that does not declare [`api::CAPABILITY_PARTS`]: such a node is asked for one stream, as
+/// before.
 fn parts_of(capabilities: &[String], wanted: u32) -> Option<u32> {
     capabilities.iter().any(|capability| capability == api::CAPABILITY_PARTS).then_some(wanted)
 }
 
-/// What a pass that the node with the data has started comes as.
+/// How a pass that the source node has started arrives.
 enum Coming {
-    /// One stream with everything.
+    /// One stream with the whole pass.
     Whole(transfer::Stream),
-    /// A plan, to be taken in parts.
+    /// A plan. The receiving node fetches the pass in parts.
     Parts(transfer::Pass),
 }
 
 impl Coming {
-    /// Asks the node with the data for a pass: for a plan in `parts` parts when it makes
-    /// plans, for one stream when it does not.
+    /// Asks the source node for a pass. With `parts`, it asks for a plan with that many parts. With
+    /// `None`, which is for a source node that makes no plans, it asks for one stream.
     async fn ask(
         request: &transfer::Blocks,
         parts: Option<u32>,
@@ -1676,9 +1768,10 @@ impl Coming {
     }
 }
 
-/// Takes every part of `pass` at the same time, each with what `work` makes for it, and puts
-/// together what they did. The first part that fails ends the others. Parts that all ended
-/// well have still not brought the pass unless their chunks cover the volume, `size_bytes`.
+/// Fetches all the parts of `pass` at the same time and returns the sum of what they did. `work`
+/// makes the function that handles the stream of one part. When one part fails, the other parts are
+/// stopped. Even when every part succeeded, the pass fails unless the chunks of the parts cover the
+/// whole volume of `size_bytes` bytes.
 async fn take_parts<W>(
     pass: &transfer::Pass,
     size_bytes: u64,
@@ -1707,9 +1800,9 @@ where
     Ok(received)
 }
 
-/// Brings the copy of the volume up to a new snapshot of it, and returns the snapshot. The
-/// copy equals no snapshot while the stream is applied: a pass that fails leaves a copy the
-/// next one starts from nothing with.
+/// Makes one pass: brings the copy of the volume up to a new snapshot of the volume. Returns the
+/// uuid of that snapshot and what the stream did to the copy. While the stream is applied, the copy
+/// is equal to no snapshot. So after a failed pass the next pass starts from an empty copy.
 async fn block_pass(
     context: &Context,
     fetch: &Fetch,
@@ -1727,27 +1820,28 @@ async fn block_pass(
     let coming =
         Coming::ask(&blocks_request(context, fetch, have.clone(), false), parts, from).await.map_err(pulled)?;
     let described = coming.described().clone();
-    // The other node sends what a copy that equals `base` lacks. It does not have the snapshot
-    // this copy equals when it names none: then it sends everything, into an empty copy.
+    // The source node sends what a copy that is equal to `base` does not have. When it names no
+    // `base`, it does not have the snapshot that this copy is equal to. It then sends the whole
+    // volume, and the copy is emptied first.
     if described.base.is_some() && described.base != have {
         return Err(CopyError::OtherBase { node: fetch.source.clone(), sent: described.base, have });
     }
     let (whole, size_bytes) = (described.base.is_none(), described.size_bytes);
     let pass = pass_name();
-    // From here on the copy equals no snapshot, until the pass is complete and checked.
+    // From here the copy is equal to no snapshot, until the pass is complete and confirmed.
     let device = of_copy(pool, {
         let name = name.clone();
         let pass = pass.clone();
         move |volumes| volumes.open(&name, size_bytes, whole, &pass)
     })
     .await?;
-    // Opened here, before a thread of the pass is started: see `writer`.
+    // The device is opened here, before any thread of the pass starts. See `writer`.
     let device = crate::blocking(move || blocks::open(&device, true)).await.map_err(CopyError::Copy)?;
     let received = match coming {
         Coming::Whole(stream) => stream.read(writer(device, size_bytes)).await.map_err(pulled)?,
         Coming::Parts(planned) => {
             tracing::info!(volume = %name, parts = planned.parts, "the pass over the blocks of the volume comes in parts");
-            // Every thread of every part has this one descriptor.
+            // All the threads of all the parts use this one file descriptor.
             let device = Arc::new(device);
             let part = || {
                 let device = device.clone();
@@ -1764,8 +1858,8 @@ async fn block_pass(
     Ok((described.token, received))
 }
 
-/// Compares the whole of the copy with the snapshot it equals. Returns the bytes compared. A
-/// copy that differs is removed: the next attempt starts from nothing.
+/// Compares the whole copy with the snapshot that it is equal to. Returns the number of bytes
+/// compared. A copy that differs is removed, and the next attempt starts from an empty copy.
 async fn compare_blocks(
     context: &Context,
     fetch: &Fetch,
@@ -1810,9 +1904,9 @@ async fn compare_blocks(
     }
 }
 
-/// Compares `copy` with the snapshot of `planned`, in parts. The parts compare the volume, from
-/// its first byte to its last; what the copy is larger by must hold nothing, and is looked at
-/// here.
+/// Compares `copy` with the snapshot of `planned`, in parts. The parts compare the volume from its
+/// first byte to its last. A copy can be larger than its volume. The bytes of the copy after the
+/// end of the volume must be zeros, and this function checks them itself.
 async fn compare_parts(planned: &transfer::Pass, copy: blocks::Copy) -> Result<blocks::Received, transfer::PullError> {
     let size_bytes = planned.described.size_bytes;
     let blocks::Copy { device, size_bytes: copy_bytes, mapped } = copy;
@@ -1822,7 +1916,8 @@ async fn compare_parts(planned: &transfer::Pass, copy: blocks::Copy) -> Result<b
         let (device, mapped) = (device.clone(), mapped.clone());
         move |stream: &mut dyn std::io::Read| {
             let mut stream = stream;
-            // A copy that is smaller than its volume is refused at the chunk it lacks.
+            // A copy that is smaller than its volume fails at the first chunk that it does not
+            // have.
             blocks::receive_part(&mut stream, &device, size_bytes.min(copy_bytes), Some(&mapped))
         }
     };
@@ -1839,7 +1934,7 @@ async fn compare_parts(planned: &transfer::Pass, copy: blocks::Copy) -> Result<b
 mod tests {
     use super::*;
 
-    /// A volume with its data on node `a`, sent to node `target`.
+    /// Returns a volume whose data is on node `a` and that moves to node `target`.
     fn volume(mobility: api::Mobility, target: &str) -> api::LocalPathVolume {
         let spec = api::LocalPathVolumeSpec {
             pool: "default".into(),
@@ -1919,7 +2014,7 @@ mod tests {
         assert_eq!(refusal(Some(&attached), "a", "b"), "volume pv-1 is still attached to node a");
     }
 
-    /// `volume` at generation 3.
+    /// Returns `volume` at generation 3.
     fn at_generation_3(mut volume: api::LocalPathVolume) -> api::LocalPathVolume {
         volume.metadata.generation = Some(3);
         volume
@@ -1941,7 +2036,7 @@ mod tests {
     fn last_pass_of_a_migration_waits_for_no_detach() {
         use crate::api::testing;
         let mut sent_away = at_generation_3(volume(api::Mobility::Pinned, "b"));
-        // A pod came back to node a: the attachment stays there.
+        // A pod returned to node a, so the volume stays attached there.
         sent_away.status.as_mut().unwrap().attached_node = Some("a".into());
         let sync = testing::operation("pv-1-sync-3", api::OperationType::Sync, "b", "m-1", "pv-1", 3, "a");
         assert!(sync.for_migration(&sent_away));
@@ -2038,7 +2133,8 @@ mod tests {
         let elsewhere = testing::operation("pv-1-copy", api::OperationType::Copy, "c", "m-1", "pv-1", 3, "a");
         assert_eq!(work(&pinned, vec![elsewhere]), None, "another node's");
 
-        // A floating volume sent here is synced: the copy made before is where the sync starts.
+        // A floating volume that moves here gets a `Sync`. The `Sync` continues from the copy that
+        // the `Copy` made.
         let sent = at_generation_3(volume(api::Mobility::Floating, "b"));
         let mut sync = testing::operation("pv-1-sync-3", api::OperationType::Sync, "b", "pv-uid", "pv-1", 3, "a");
         assert_eq!(work(&sent, vec![copy.clone()]).map(|w| w.1), Some(Work::Copy), "no sync asked for yet");
@@ -2060,17 +2156,18 @@ mod tests {
     fn node_is_asked_for_a_plan_only_when_its_agent_says_it_plans() {
         let says = |capabilities: &[&str]| capabilities.iter().map(|c| c.to_string()).collect::<Vec<_>>();
         assert_eq!(parts_of(&says(&["operations", "parts"]), 4), Some(4));
-        // One part is a plan as well: the same path, whatever the number.
+        // One part is also a plan: the code path is the same for any number of parts.
         assert_eq!(parts_of(&says(&["parts"]), 1), Some(1));
         assert_eq!(parts_of(&says(&["operations"]), 4), None);
         assert_eq!(parts_of(&[], 4), None);
     }
 
-    /// What a part of a pass does with its stream.
+    /// What one part of a pass does with its stream.
     type Part =
         Box<dyn FnOnce(&mut dyn std::io::Read) -> std::io::Result<(blocks::Received, Vec<blocks::Range>)> + Send>;
 
-    /// Makes what a part does with its stream into `device`, a volume of `size_bytes`.
+    /// Returns a function that makes [`Part`]s. Each part writes its stream to `device`, a volume
+    /// of `size_bytes` bytes.
     fn part_into(device: &Arc<std::fs::File>, size_bytes: u64) -> impl Fn() -> Part {
         let device = device.clone();
         move || {
@@ -2088,7 +2185,7 @@ mod tests {
         let size = 8 << 20;
         let volume = served::file("covered", size);
         let copy = volume.with_file_name("copy");
-        // Larger than the volume, as a copy in a pool of larger blocks is.
+        // The copy is larger than the volume, as a copy in a pool with larger blocks is.
         std::fs::write(&copy, vec![0u8; size as usize + 4096]).unwrap();
         let (source, _) = served::serve_file(&volume, size).await;
         let device = Arc::new(blocks::open(&copy, true).unwrap());
@@ -2099,12 +2196,13 @@ mod tests {
         assert!(std::fs::read(&copy).unwrap()[..size as usize] == std::fs::read(&volume).unwrap());
         drop(pass);
 
-        // The same parts, of a volume that is said to be larger than what they brought.
+        // The same parts, but the volume is declared larger than what the parts brought.
         let pass = transfer::plan_blocks(&served::asking(false), 4, &source).await.unwrap();
         let short = take_parts(&pass, size + 4096, part_into(&device, size)).await.unwrap_err();
         let transfer::PullError::Blocks(short) = short else { panic!("{short}") };
         assert!(short.to_string().contains("did not bring the whole of the volume"), "{short}");
-        // Not the kind that says the copy differs: nothing is known of what did not come.
+        // The error kind is not the one that means that the copy differs: nothing is known about
+        // the bytes that did not arrive.
         assert_ne!(short.kind(), std::io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(volume.parent().unwrap()).unwrap();
     }
@@ -2122,7 +2220,7 @@ mod tests {
                 let mut bytes = std::fs::read(&volume).unwrap();
                 bytes.extend(vec![tail; 4096]);
                 std::fs::write(&copy_path, bytes).unwrap();
-                // Everything of a copy that is a file counts as mapped.
+                // The copy is a file, so all of it counts as mapped.
                 let copy = blocks::Copy {
                     device: copy_path,
                     size_bytes: size + 4096,
@@ -2145,12 +2243,13 @@ mod tests {
         assert_eq!(wanted_parts(None, 8), 8);
         assert_eq!(wanted_parts(Some(4), 1), 4);
         assert_eq!(wanted_parts(Some(1), 8), 1, "an operation may ask for fewer than the agent is set to");
-        // An operation is written by a controller that may be newer than this agent.
+        // A controller that is newer than this agent may have written the operation, so a number
+        // out of range is limited.
         assert_eq!(wanted_parts(Some(0), 8), 1);
         assert_eq!(wanted_parts(Some(1000), 8), 64);
     }
 
-    /// A file of `size` bytes that stands for a device, with `fill` in every byte.
+    /// Returns a file of `size` bytes that stands for a device. Every byte is `fill`.
     fn plain_device(test: &str, size: usize, fill: u8) -> PathBuf {
         let path = std::env::temp_dir().join(format!("local-path-csi-piped-{}-{test}", std::process::id()));
         std::fs::write(&path, vec![fill; size]).unwrap();
@@ -2161,7 +2260,7 @@ mod tests {
         std::fs::OpenOptions::new().read(true).write(write).open(path)
     }
 
-    /// What `after` of a pass leaves when it was done.
+    /// Returns a flag and the `after` function of a pass. `after` sets the flag when it runs.
     fn flag() -> (Arc<std::sync::atomic::AtomicBool>, Box<dyn FnOnce() + Send>) {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let after = {
@@ -2192,8 +2291,8 @@ mod tests {
         assert!(std::fs::read(&copy).unwrap() == std::fs::read(&source).unwrap());
         assert!(done.load(Ordering::SeqCst), "the snapshots are put to rest");
 
-        // The comparison of a copy that holds something else says so, and no more is asked of
-        // the device.
+        // When the copy holds something else, the comparison fails with an error that says so, and
+        // `after` still runs.
         std::fs::write(&copy, vec![9; SIZE]).unwrap();
         let (done, after) = flag();
         let asked = blocks::Asked { compare: true, ..Default::default() };
@@ -2220,8 +2319,8 @@ mod tests {
         const SIZE: usize = 1 << 20;
         let changes = vec![blocks::Change::Write(blocks::Range { offset: 0, length: SIZE as u64 })];
 
-        // The device of the snapshot cannot be read: the copy saw a stream that was cut, and
-        // that is not what is told.
+        // The device of the snapshot cannot be read. The receiving side only saw a stream that
+        // ended too early. The returned error must be the error of the sender.
         let copy = plain_device("unread-copy", SIZE, 0);
         let (done, after) = flag();
         let device = opened(&copy, true).unwrap();
@@ -2231,8 +2330,8 @@ mod tests {
         assert_eq!((failed.kind(), failed.to_string().as_str()), (std::io::ErrorKind::NotFound, "no snapshot"));
         assert!(done.load(Ordering::SeqCst), "what comes after is done all the same");
 
-        // The copy cannot be written: the sender saw a pipe that was closed, and that is not
-        // what is told.
+        // The copy cannot be written. The sender only saw a closed pipe. The returned error must be
+        // the error of the receiving side.
         let source = plain_device("unwritten-source", SIZE, 7);
         let (done, after) = flag();
         let from = source.clone();
@@ -2253,7 +2352,7 @@ mod tests {
         let changes = vec![blocks::Change::Write(blocks::Range { offset: 0, length: SIZE as u64 })];
         let (done, after) = flag();
         let from = source.clone();
-        // A copy that takes its time over every read.
+        // A receiver that sleeps before every read.
         let slow = |stream: &mut dyn std::io::Read| -> std::io::Result<u64> {
             let (mut read, mut buffer) = (0, [0u8; 4096]);
             loop {
@@ -2267,7 +2366,7 @@ mod tests {
         let pass = tokio::spawn(piped(move || opened(&from, false), changes, Default::default(), after, slow));
         tokio::time::sleep(Duration::from_millis(100)).await;
         pass.abort();
-        // Far less than the whole of it would take at that pace.
+        // This is far less time than the whole stream would take at that pace.
         for _ in 0..200 {
             if done.load(Ordering::SeqCst) {
                 break;

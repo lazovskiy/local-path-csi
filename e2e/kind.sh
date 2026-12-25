@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# End-to-end test of the driver on a kind cluster: two workers, each with an XFS pool with project
-# quota on a loop device, the chart installed with plain helm.
+# End-to-end test of the driver on a kind cluster. The cluster has two workers. Each worker has a
+# pool on XFS with project quota, on a loop device. The chart is installed with plain helm.
 #
 #   e2e/kind.sh             # build the image, create the cluster, test, delete the cluster
-#   KEEP=1 e2e/kind.sh      # leave the cluster for a look around (kubeconfig path is printed)
+#   KEEP=1 e2e/kind.sh      # keep the cluster after the test (the kubeconfig path is printed)
 #   DEBUG=1 e2e/kind.sh     # print objects, logs and events when a check fails
 #
-# Env: BUILDER (buildx builder for the image), PREBUILT (test this image instead of building one: a local
-# image or a reference to pull), KIND_IMAGE (node image, selects the Kubernetes version), API_GROUP and
-# DRIVER_NAME (install the chart with these instead of its defaults).
+# Env:
+#   BUILDER                  the buildx builder that builds the image
+#   PREBUILT                 test this image instead of building one: a local image or a reference
+#                            to pull
+#   KIND_IMAGE               the node image; it selects the Kubernetes version
+#   API_GROUP, DRIVER_NAME   install the chart with these values instead of its defaults
 set -Eeuo pipefail
 
 cd "$(dirname "$0")/.."
@@ -18,7 +21,8 @@ WORK="$(mktemp -d -t local-path-csi-e2e.XXXXXX)"
 export KUBECONFIG="$WORK/kubeconfig"
 WORKERS=("$CLUSTER-worker" "$CLUSTER-worker2")
 FAILED=0
-# Given: passed to the chart. Not given: the chart is installed as it is, and has to come up with these.
+# If API_GROUP or DRIVER_NAME is set, the script passes it to the chart. If it is not set, the
+# chart is installed with its default, and the default must be the value that is set below.
 NAMES=()
 [ -z "${API_GROUP:-}" ] || NAMES+=(--set "apiGroup=$API_GROUP")
 [ -z "${DRIVER_NAME:-}" ] || NAMES+=(--set "driverName=$DRIVER_NAME")
@@ -37,40 +41,46 @@ trap cleanup EXIT
 
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILED=1; }
-# check <description> <command...>: the command must succeed.
+# check <description> <command...>: runs the command. Prints PASS with the description when the
+# command succeeds, and FAIL when it does not.
 check() { local what="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi; }
-# eventually <seconds> <command...>: retries the command until it succeeds.
+# eventually <seconds> <command...>: runs the command once a second until it succeeds. Fails when
+# the command has not succeeded in that many tries.
 eventually() { local n="$1"; shift; for _ in $(seq "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 node_sh() { docker exec "$1" sh -c "$2"; }
 pod_sh() { kubectl exec "$1" -- sh -c "$2"; }
-# jp <jsonpath> <kubectl get arguments...>
+# jp <jsonpath> <kubectl get arguments...>: prints the jsonpath of the object.
 jp() { local path="$1"; shift; kubectl get "$@" -o "jsonpath=$path"; }
-# is <operator> <expected> <command...>: compares the output of the command, run anew on every
-# retry of `eventually`.
+# is <operator> <expected> <command...>: runs the command and compares its output with the
+# expected value, using the operator of `test`. Under `eventually` the command runs again on
+# every retry.
 is() { local operator="$1" expected="$2"; shift 2; test "$("$@" 2>/dev/null)" "$operator" "$expected"; }
 count() { "$@" | wc -l; }
-# gone <kubectl get arguments...>: the object does not exist.
+# gone <kubectl get arguments...>: succeeds when the object does not exist.
 gone() { ! kubectl get "$@" >/dev/null 2>&1; }
-# metric <controller|agent> <node of the agent, or ""> <series>: the value of a series, read from
-# the metrics page of the pod through the API server.
+# metric <controller|agent> <node of the agent, or ""> <series>: prints the value of a series. It
+# reads the metrics page of the pod through the API server.
 metric() {
   local pod
   pod="$(kubectl -n local-path-csi get pods -l "app.kubernetes.io/component=$1" ${2:+--field-selector "spec.nodeName=$2"} -o jsonpath='{.items[0].metadata.name}')"
   kubectl get --raw "/api/v1/namespaces/local-path-csi/pods/$pod:9753/proxy/metrics" | awk -v series="$3" 'index($0, series " ") == 1 {print $2}'
 }
-# event <reason> <text>: an event with the reason mentions the text.
+# event <reason> <text>: succeeds when an event with this reason contains the text.
 event() { kubectl get events -A --field-selector "reason=$1" -o jsonpath='{.items[*].message}' | grep -q -- "$2"; }
-# readiness <volume>: the condition Ready of a LocalPathVolume, as status/reason.
+# readiness <volume>: prints the Ready condition of a LocalPathVolume as status/reason.
 readiness() { jp '{.status.conditions[?(@.type=="Ready")].status}/{.status.conditions[?(@.type=="Ready")].reason}' localpathvolume "$1"; }
-# applied <volume>: the condition Ready is about the volume as its spec is now.
+# applied <volume>: succeeds when the Ready condition describes the current spec of the volume:
+# its observedGeneration equals metadata.generation.
 applied() { test "$(jp '{.metadata.generation}' localpathvolume "$1")" = "$(jp '{.status.conditions[?(@.type=="Ready")].observedGeneration}' localpathvolume "$1")"; }
-# labelled <volume>: the nodes that carry the label of the volume, in the order of their names.
+# labelled <volume>: prints the nodes that have the label of the volume, sorted by name.
 labelled() { kubectl get nodes -l "volume.$API_GROUP/$1=true" -o jsonpath='{.items[*].metadata.name}'; }
-# asks_for_label <volume>: the PersistentVolume asks for a node with the label of the volume, and for nothing else.
+# asks_for_label <volume>: succeeds when the node affinity of the PersistentVolume requires the
+# label of the volume and nothing else.
 asks_for_label() {
   test "$(jp '{.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].key}/{.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].operator}/{.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].values[*]}' pv "$1")" = "volume.$API_GROUP/$1/In/true"
 }
-# provisioned <volume>: the agent says that the volume is what its spec says now.
+# provisioned <volume>: succeeds when the agent reports the volume as Provisioned for its current
+# spec.
 provisioned() { test "$(readiness "$1")" = True/Provisioned && applied "$1"; }
 
 echo "== image"
@@ -84,7 +94,7 @@ fi
 
 echo "== cluster"
 mkdir "$WORK/disks"
-# The filesystems are made outside the nodes: the node image has no mkfs.xfs.
+# The script makes the filesystems outside the nodes, because the node image has no mkfs.xfs.
 docker run --rm -v "$WORK/disks:/disks" docker.io/library/alpine:3.22 sh -ec '
   apk add -q --no-progress xfsprogs >/dev/null
   for n in 1 2; do truncate -s 1G /disks/$n.img; mkfs.xfs -q /disks/$n.img; done'
@@ -102,7 +112,8 @@ kind create cluster --name "$CLUSTER" --config "$WORK/kind.yaml" ${KIND_IMAGE:+-
   || { cat "$WORK/kind.log"; exit 1; }
 kind load docker-image "$IMAGE" --name "$CLUSTER" >/dev/null 2>&1
 for node in "${WORKERS[@]}"; do
-  # "-o loop" detaches the loop device when the mount goes away with the node container.
+  # With "-o loop" the kernel detaches the loop device when the node container is deleted and the
+  # mount disappears with it.
   node_sh "$node" '
     for i in $(seq 0 63); do [ -e /dev/loop$i ] || mknod /dev/loop$i b 7 $i; done
     mkdir -p /mnt/local-path-csi /var/lib/local-path-csi-plain
@@ -134,7 +145,8 @@ controller:
   # Short, so that the scenario of a node without an agent does not take minutes.
   agentTimeoutSeconds: 75
 YAML
-# The pool "absent" is a directory inside the first pool: present, but not a mountpoint.
+# The pool "absent" is a directory inside the first pool. The directory exists, but it is not a
+# mountpoint.
 for node in "${WORKERS[@]}"; do node_sh "$node" 'mkdir /mnt/local-path-csi/absent'; done
 helm install local-path-csi chart --namespace local-path-csi --create-namespace -f "$WORK/values.yaml" "${NAMES[@]}" >/dev/null
 check "the definitions are of the group of the install" kubectl get "crd/localpathvolumes.$API_GROUP" "crd/localpathnodes.$API_GROUP"
@@ -212,8 +224,8 @@ echo "== agent restart"
 kubectl -n local-path-csi delete pod -l app.kubernetes.io/component=agent --wait=true >/dev/null
 kubectl -n local-path-csi rollout status daemonset/local-path-csi-agent --timeout=120s >/dev/null
 check "the mounted volume survives a restart of the agent" pod_sh app 'test "$(cat /data/file)" = payload && rm /data/big && echo more > /data/file2'
-# The agent is not the first process of its container: the signal that stops the container has
-# to be passed on to it.
+# The agent is not the first process of its container. The first process must pass the signal
+# that stops the container on to the agent.
 STOPPED="$(kubectl -n local-path-csi get pods -l app.kubernetes.io/component=agent --field-selector "spec.nodeName=$NODE" -o jsonpath='{.items[0].metadata.name}')"
 kubectl -n local-path-csi logs -f "$STOPPED" -c local-path-csi >"$WORK/stopped.log" 2>&1 &
 kubectl -n local-path-csi delete pod "$STOPPED" --wait=true >/dev/null
@@ -324,16 +336,17 @@ kubectl delete pod app plain --wait=true >/dev/null
 kubectl delete pvc data plain --wait=true >/dev/null
 check "the PersistentVolume of the volume with quota is gone" eventually 120 gone pv "$PV"
 check "and of the volume without quota" eventually 120 gone pv "$PLAIN_PV"
-# A LocalPathVolume goes only after its agent has removed the data: once it is gone, so is the directory.
+# A LocalPathVolume is deleted only after its agent has removed the data. So when the object no
+# longer exists, the directory does not exist either.
 check "the LocalPathVolume of the volume with quota is gone" eventually 30 gone localpathvolume "$PV"
 check "with its data" node_sh "$NODE" "test ! -e /mnt/local-path-csi/volumes/$PV"
 check "the LocalPathVolume of the volume without quota is gone" eventually 30 gone localpathvolume "$PLAIN_PV"
 check "with its data" node_sh "$PLAIN_NODE" "test ! -e /var/lib/local-path-csi-plain/volumes/$PLAIN_PV"
 check "the node gets its capacity back" eventually 150 sh -c "kubectl -n local-path-csi get csistoragecapacities -o jsonpath='{range .items[*]}{.nodeTopology.matchLabels}{\" \"}{.storageClassName}{\" \"}{.capacity}{\"\\n\"}{end}' | grep '$NODE' | grep ' local ' | grep -vq '^.* 0\$'"
 
-# claim_and_pod <name> <storage class> [node] [size]: a claim (100Mi unless told) and a pod that
-# mounts it at /data, on the node or wherever the scheduler puts it.
-# claim_and_pod <name> <class> [node of the pod] [size] [volume the claim asks for by name]
+# claim_and_pod <name> <StorageClass> [node of the pod] [size] [volume name]: creates a claim and
+# a pod that mounts the claim at /data. The default size is 100Mi. Without a node, the scheduler
+# chooses the node. With a volume name, the claim requests this PersistentVolume by name.
 claim_and_pod() {
   local selector=""
   [ -z "${3:-}" ] || selector="nodeSelector: {kubernetes.io/hostname: $3}"
@@ -373,7 +386,7 @@ node_sh "$NODE" "mv /mnt/local-path-csi/trash/$PV.* /mnt/local-path-csi/volumes/
 check "the agent brings the LocalPathVolume back, as an orphan" eventually 90 is = "Orphaned/$NODE" jp '{.status.phase}/{.spec.node}' localpathvolume "$PV"
 check "its condition says that it is not ready, and what for" eventually 30 is = False/AwaitingApproval readiness "$PV"
 check "which says what it waits for, and whose it says it was" eventually 30 sh -c "kubectl get localpathvolume $PV -o jsonpath='{.status.message}' | grep 'the volume of claim default/kept' | grep -q 'annotating the volume $API_GROUP/restore-approved=true'"
-# Long enough for the controller to have gone over the volumes that were brought back twice.
+# Wait 25 seconds: in this time the controller checks the restored volumes at least twice.
 check "what its directory says of its claim gets it no PersistentVolume" sh -c "sleep 25; ! kubectl get pv $PV"
 kubectl annotate localpathvolume "$PV" "$API_GROUP/restore-approved=true" >/dev/null
 check "approved by an administrator, it gets its PersistentVolume back, keeping its data on release" eventually 60 is = Retain jp '{.spec.persistentVolumeReclaimPolicy}' pv "$PV"
@@ -382,8 +395,9 @@ check "both are told in events" eventually 30 sh -c "kubectl get events -A --fie
 check "the restore mark is cleared" eventually 30 is = "" jp "{.metadata.labels.${API_GROUP//./\\.}/restore-pv}" localpathvolume "$PV"
 check "and the volume is an orphan no more" eventually 60 is = Ready jp '{.status.phase}' localpathvolume "$PV"
 check "nor by its condition" eventually 30 is = True/Provisioned readiness "$PV"
-# The pod goes where the data is: applied with an unbound claim, the scheduler can
-# place it elsewhere while the claim binds to the restored PersistentVolume.
+# The pod is tied to the node that has the data. Otherwise the claim is still unbound when the
+# pod is applied, and the scheduler can place the pod on another node while the claim binds to
+# the restored PersistentVolume.
 claim_and_pod kept local-kept "$NODE"
 check "a claim of the same name gets the volume" eventually 60 is = "$PV" jp '{.spec.volumeName}' pvc kept
 check "and its pod finds the data" sh -c "kubectl wait pod/kept --for=condition=Ready --timeout=180s && test \"\$(kubectl exec kept -- cat /data/file)\" = precious"
@@ -403,13 +417,15 @@ check "and leaves the trash when the period is over" eventually 90 node_sh "$NOD
 
 echo "== volume that follows its pod"
 A="${WORKERS[0]}"; B="${WORKERS[1]}"
-# fingerprint <pod>: names, modes, owners, times, link counts and contents of everything in /data.
+# fingerprint <pod>: prints a hash of everything in /data: names, modes, owners, times, link
+# counts and contents.
 fingerprint() {
   kubectl exec "$1" -- sh -c 'cd /data && { find . | sort | while read -r f; do stat -c "%n %a %u %g %Y %h %F" "$f"; done
     find . -type f | sort | while read -r f; do stat -c "%s" "$f"; md5sum "$f"; done; }' | md5sum | cut -d" " -f1
 }
 lv() { jp "$1" localpathvolume "$2"; }
-# copy_of <pv> <jsonpath>: the operation that copies the volume as it is now; empty when none does.
+# copy_of <pv> <jsonpath>: prints the jsonpath of the operation that copies the volume at its
+# current generation. Prints nothing when there is no such operation.
 copy_of() { jp "$2" localcsiagentoperation "$1-sync-$(lv '{.metadata.generation}' "$1")"; }
 agent_of() { kubectl -n local-path-csi get pods -l app.kubernetes.io/component=agent --field-selector "spec.nodeName=$1" -o jsonpath='{.items[0].metadata.name}'; }
 claim_and_pod roam local-floating "$A"
@@ -418,8 +434,9 @@ PV="$(jp '{.spec.volumeName}' pvc roam)"
 check "its PersistentVolume asks for a node with the label of the volume, as any other" asks_for_label "$PV"
 check "and the node with its data is the one that carries it" is = "$A" labelled "$PV"
 ROAM_PV_UID="$(jp '{.metadata.uid}' pv "$PV")"
-# The modes are ones the kubelet leaves alone: with fsGroup it gives the group read and write on
-# every file (and setgid and search on every directory) each time a pod mounts the volume.
+# The files get modes that the kubelet does not change. With fsGroup the kubelet adds group read
+# and write to every file, and setgid and search to every directory, each time a pod mounts the
+# volume.
 pod_sh roam 'umask 002 && cd /data && echo payload > file && mkdir -p dir/sub && dd if=/dev/urandom of=dir/blob bs=1M count=60 2>/dev/null &&
   ln -s ../file dir/link && ln file dir/hard && chmod 2771 dir/sub && chmod 661 file && touch -d "2020-01-02 03:04:05" old'
 BEFORE="$(fingerprint roam)"
@@ -479,7 +496,8 @@ check "and the other node keeps its copy now" eventually 60 node_sh "$B" "test !
 echo "== data is compressed on its way"
 claim_and_pod squeeze local-floating "$A"
 kubectl wait pod/squeeze --for=condition=Ready --timeout=180s >/dev/null
-# Zeros: what rsync sends for them is at least their size, and nothing compresses better.
+# The file is all zeros. rsync counts at least the size of the file as sent, and no data
+# compresses better than zeros.
 pod_sh squeeze 'umask 002 && dd if=/dev/zero of=/data/zeros bs=1M count=50 2>/dev/null'
 ZEROS="$(fingerprint squeeze)"; SQUEEZE_PV="$(jp '{.spec.volumeName}' pvc squeeze)"
 traffic() { metric agent "$B" "local_path_csi_transfer_$1_bytes_total{node=\"$B\",persistentvolume=\"$SQUEEZE_PV\"}"; }
@@ -495,18 +513,20 @@ check "the volume is gone" eventually 120 gone localpathvolume "$SQUEEZE_PV"
 check "and its traffic leaves the metrics of the agent" eventually 60 is = "" traffic compressed
 
 echo "== agent that was taken over"
-# All the agents share a service account; what tells them apart is the node in their tokens.
+# All agents share one service account. Only the node name in the token tells one agent from
+# another.
 SERVER="$(kubectl config view --raw -o jsonpath='{.clusters[0].cluster.server}')"
 kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d >"$WORK/ca.crt"
-# as_agent <node> <path of the object> <merge patch>: a write with a token of the agent of the
-# node; prints the answer of the API server.
+# as_agent <node> <path of the object> <merge patch>: sends the patch with a token of the agent
+# of this node. Prints the answer of the API server.
 as_agent() {
   local token
   token="$(kubectl -n local-path-csi create token local-path-csi-agent --bound-object-kind Pod --bound-object-name "$(agent_of "$1")")"
   curl -s --cacert "$WORK/ca.crt" -H "Authorization: Bearer $token" -H 'Content-Type: application/merge-patch+json' \
     -X PATCH "$SERVER/apis/$API_GROUP/v1alpha1/$2" -d "$3"
 }
-# answers <text> <as_agent arguments...>
+# answers <text> <as_agent arguments...>: succeeds when the answer of the API server contains the
+# text.
 answers() { local text="$1"; shift; as_agent "$@" | grep -q -- "$text"; }
 ADDRESS="$(jp '{.status.transferAddress}' localpathnode "$B")"
 check "it cannot pass for the agent of another node: the LocalPathNode of that node is closed to it" \
@@ -526,8 +546,9 @@ check "nor does it mark a volume as one that was brought back, or take the mark 
   answers "an agent neither takes the mark off a volume that was brought back nor puts it on one" "$A" "localpathvolumes/$PV" "{\"metadata\":{\"labels\":{\"$API_GROUP/restore-pv\":\"true\"}}}"
 check "nor does it ask for the PersistentVolume of a volume: that gives the data to a claim" \
   answers "an agent does not ask for the PersistentVolume of a volume" "$A" "localpathvolumes/$PV" "{\"metadata\":{\"annotations\":{\"$API_GROUP/recreate-pv\":\"true\"}}}"
-# creates_as_agent <node> <name>: an agent makes a volume of its own node - a copy of $PV under
-# another name - without the mark of a volume that was brought back; prints the answer.
+# creates_as_agent <node> <name>: creates a LocalPathVolume with a token of the agent of this
+# node. The new object is a copy of the spec of $PV under another name, without the mark that a
+# restored volume has. Prints the answer of the API server.
 creates_as_agent() {
   local token
   token="$(kubectl -n local-path-csi create token local-path-csi-agent --bound-object-kind Pod --bound-object-name "$(agent_of "$1")")"
@@ -538,7 +559,8 @@ print(json.dumps({"apiVersion": volume["apiVersion"], "kind": volume["kind"], "m
     curl -s --cacert "$WORK/ca.crt" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
       -X POST "$SERVER/apis/$API_GROUP/v1alpha1/localpathvolumes" -d @-
 }
-# refused <text> <creates_as_agent arguments...>
+# refused <text> <creates_as_agent arguments...>: succeeds when the answer of the API server
+# contains the text.
 refused() { local text="$1"; shift; creates_as_agent "$@" | grep -q -- "$text"; }
 check "nor make a volume that passes for one the controller has made: what an agent brings back waits for an administrator" \
   refused "only as one it has brought back from a directory" "$A" pvc-of-a-stranger
@@ -546,7 +568,7 @@ check "no such volume is there" gone localpathvolume pvc-of-a-stranger
 check "the volume is where it was" is = "$A/$A" lv '{.spec.node}/{.status.node}' "$PV"
 check "what belongs to its node, an agent writes" \
   answers '"kind": *"LocalPathVolume"' "$A" "localpathvolumes/$PV/status" "{\"status\":{\"reportedBy\":\"$A\"}}"
-# The copy the volume took to node B and back: an operation of each of the two nodes.
+# The volume was copied to node B and back, so each of the two nodes has a copy operation.
 OP_B="$(kubectl get localcsiagentoperations -l "$API_GROUP/volume=$PV" -o jsonpath="{.items[?(@.spec.node==\"$B\")].metadata.name}" | cut -d' ' -f1)"
 OP_B_STATE="$(jp '{.status.state}' localcsiagentoperation "$OP_B")"
 check "it cannot report the copy of another node" \
@@ -556,7 +578,8 @@ check "nor change what its own node is asked for: that is for the controller" \
 check "the operation is as it was" is = "$B/$OP_B_STATE" jp '{.spec.node}/{.status.state}' localcsiagentoperation "$OP_B"
 
 echo "== controller that was taken over"
-# What the controller may do to a Node is to patch it; the admission policy leaves it the labels of volumes.
+# RBAC lets the controller patch a Node. The admission policy limits these patches to the labels
+# of volumes.
 as_controller() { kubectl --as="system:serviceaccount:local-path-csi:local-path-csi-controller" "$@" 2>&1; }
 check "the controller gives a node the label of a volume" as_controller label node "$B" "volume.$API_GROUP/pvc-e2e=true"
 check "and takes it off" as_controller label node "$B" "volume.$API_GROUP/pvc-e2e-"
@@ -573,17 +596,17 @@ check "and takes one based on the current view" \
 
 echo "== node without room"
 kubectl delete pod roam --wait=true >/dev/null
-# Leaves node B 50Mi: the volume of 100Mi does not fit there.
+# The filler volume leaves 50Mi free on node B, so the 100Mi volume does not fit there.
 ROOM="$(jp '{.status.pools[?(@.name=="default")].allocatableBytes}' localpathnode "$B")"
 claim_and_pod filler local "$B" "$((ROOM - 50 * 1024 * 1024))"
 check "a volume fills the pool of the other node" kubectl wait pod/filler --for=condition=Ready --timeout=180s
 FILLER_PV="$(jp '{.spec.volumeName}' pvc filler)"
 kubectl cordon "$A" >/dev/null
-# Long enough for the controller to have seen the node closed.
+# Wait until the controller has seen that the node is cordoned.
 sleep 10
 check "a volume is not let go to a node it does not fit on" is = "$A" labelled "$PV"
 kubectl uncordon "$A" >/dev/null
-# A pod that names its node passes by the scheduler.
+# A pod with spec.nodeName set skips the scheduler.
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
@@ -613,8 +636,9 @@ check "a copy in progress is reported in its operation" eventually 90 copying "$
 kubectl delete pod heavy --wait=true >/dev/null
 check "when the pod is gone the move is cancelled: the volume stays" eventually 90 is = "$A/$A/" lv '{.spec.node}/{.status.node}/{.status.attachedNode}' "$HEAVY_PV"
 check "the unfinished copy is removed" eventually 90 node_sh "$B" "test ! -e /mnt/local-path-csi/incoming/$HEAVY_PV"
-# The rsync of the copy is killed, and what it had started outlives it: somebody has to wait for
-# those, or they stay on the node, dead, for as long as the agent runs.
+# The agent kills the rsync of the copy. The processes that this rsync started keep running
+# after it, and they must be reaped (waited for) when they exit. Otherwise they stay on the node
+# as zombie processes for as long as the agent runs.
 nothing_of_a_copy() { ! node_sh "$1" "ps -eo stat=,args= | grep -E '[r]sync|[l]ocal-csi rsh|[l]ocal-csi\\] <defunct>'"; }
 check "and nothing of it stays on the node, running or dead" eventually 30 nothing_of_a_copy "$B"
 check "an event tells that" eventually 30 event VolumeMoveCancelled "no pod waits for the volume"
@@ -632,7 +656,8 @@ check "on the node it was sent to" is = "$B/$B" lv '{.status.node}/{.status.atta
 check "with every byte" is = "$HEAVY" fingerprint heavy
 
 echo "== node with the data goes dark in the middle of a copy"
-# New contents: the copy node A kept of the volume must not make this move a short one.
+# Write new contents. Node A still keeps an old copy of the volume, and with unchanged data the
+# copy to node A would finish too fast for this test.
 pod_sh heavy 'dd if=/dev/urandom of=/data/blob bs=1M count=250 2>/dev/null'
 HEAVY="$(fingerprint heavy)"
 kubectl delete pod heavy --wait=true >/dev/null
@@ -646,7 +671,7 @@ check "the move waits for it and goes on" kubectl wait pod/heavy --for=condition
 check "with every byte" is = "$HEAVY" fingerprint heavy
 
 echo "== two volumes to one node"
-# Both with new contents, so that both have something to copy.
+# Both volumes get new contents, so that both moves have data to copy.
 claim_and_pod roam local-floating "$A"
 kubectl wait pod/roam --for=condition=Ready --timeout=180s >/dev/null
 pod_sh roam 'umask 002 && dd if=/dev/urandom of=/data/dir/blob bs=1M count=60 2>/dev/null'
@@ -667,7 +692,8 @@ HEAVY="$(fingerprint heavy)"
 kubectl delete pod heavy --wait=true >/dev/null
 claim_and_pod heavy local-floating "$A" 400Mi
 check "the copy is under way when the controller is told to stop" eventually 90 copying "$A"
-# The replica the attacher calls: its call waits for the volume to arrive.
+# Find the replica of the controller that the attacher calls. The call of the attacher waits
+# there until the volume arrives.
 CALLED="$(kubectl -n local-path-csi get "$(kubectl -n local-path-csi get leases -o name | grep attacher)" -o jsonpath='{.spec.holderIdentity}')"
 check "a controller with a call that waits for a volume stops without being killed" kubectl -n local-path-csi delete pod "$CALLED" --wait=true --timeout=20s
 check "the volume goes on with the replica that is left, and the pod starts" kubectl wait pod/heavy --for=condition=Ready --timeout=400s
@@ -692,8 +718,8 @@ holder() { jp '{.spec.holderIdentity}' -n local-path-csi lease local-path-csi-co
 HOLDER="$(holder)"
 check "one replica of the controller holds the Lease" kubectl -n local-path-csi get pod "$HOLDER"
 kubectl -n local-path-csi delete pod "$HOLDER" --wait=false >/dev/null
-# A leader that is told to stop gives the Lease up. One that just went silent would keep it for
-# the fifteen seconds of its lease.
+# A leader that is told to stop releases the Lease. A leader that just stopped responding would
+# hold the Lease for the fifteen seconds of its duration.
 another_leads() { local now; now="$(holder)"; test -n "$now" && test "$now" != "$HOLDER" && kubectl -n local-path-csi get pod "$now"; }
 check "when it is deleted another replica has the Lease at once" eventually 6 another_leads
 kubectl -n local-path-csi rollout status deployment/local-path-csi-controller --timeout=240s >/dev/null
@@ -705,7 +731,8 @@ STAY_PV="$(jp '{.spec.volumeName}' pvc stay)"
 kubectl delete pod stay --wait=true >/dev/null
 kubectl cordon "$A" >/dev/null
 claim_and_pod stay local
-# The wording of the scheduler differs between Kubernetes versions; it always names the node affinity of the volume.
+# The message of the scheduler differs between Kubernetes versions, but it always mentions the
+# node affinity of the volume.
 check "a pod of a pinned volume waits for the node of the volume" eventually 90 sh -c "kubectl get pod stay -o jsonpath='{.status.conditions[?(@.type==\"PodScheduled\")].reason} {.status.conditions[?(@.type==\"PodScheduled\")].message}' | grep -q 'Unschedulable .*node affinity'"
 check "and nothing is copied anywhere" is = "$A/$A" lv '{.spec.node}/{.status.node}' "$STAY_PV"
 check "nor asked to be" is = "" copy_of "$STAY_PV" '{.metadata.name}'
@@ -722,8 +749,8 @@ pod_sh warm 'echo first > /data/file && mkdir /data/dir && echo deep > /data/dir
 allocated_on_b() { metric controller "" "local_path_csi_pool_allocated_bytes{node=\"$B\",pool=\"default\"}"; }
 ALLOCATED_B="$(allocated_on_b)"
 reserved_on_b() { test "$(( $(allocated_on_b) - ALLOCATED_B ))" -eq "$1"; }
-# operation <name> <type> [extra spec]: an operation for the agent of node B on the warm volume,
-# done for a client of these tests.
+# operation <name> <type> [extra spec]: creates a LocalCSIAgentOperation for the agent of node B
+# on the warm volume. The operation names these tests as its client.
 operation() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: $API_GROUP/v1alpha1
@@ -756,13 +783,14 @@ kubectl delete pod warm --wait=true >/dev/null; kubectl delete pvc warm --wait=t
 check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$WARM_PV"
 
 echo "== migration of a pinned volume, called back after its last pass"
-# The steps of a migration are taken by hand: its warm copy, the fence, the last pass, the cancel.
+# The test does the steps of a migration by hand: the warm copy, the fence, the last pass, the
+# cancel.
 claim_and_pod mig local "$A"
 kubectl wait pod/mig --for=condition=Ready --timeout=180s >/dev/null
 MIG_PV="$(jp '{.spec.volumeName}' pvc mig)"
 pod_sh mig 'echo before > /data/file'
-# migration_op <name> <type> [extra spec]: an operation for the agent of node B on the volume of
-# the migration, done for a client of these tests.
+# migration_op <name> <type> [extra spec]: creates a LocalCSIAgentOperation for the agent of
+# node B on the volume of the migration. The operation names these tests as its client.
 migration_op() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: $API_GROUP/v1alpha1
@@ -777,8 +805,9 @@ spec:
   ${3:-}
 YAML
 }
-# still <seconds> <expected> <jsonpath>: the field of the volume of the migration keeps the value
-# for that long, while the controller goes over the volumes on their way every 2 s.
+# still <seconds> <expected> <jsonpath>: waits that many seconds, then succeeds when the field of
+# the volume of the migration has the expected value. During the wait the controller checks the
+# moving volumes every 2 s.
 still() { sleep "$1"; is "=" "$2" lv "$3" "$MIG_PV"; }
 migration_op "$MIG_PV-copy" Copy "copy: {sourceNode: $A, pool: default, retainForSeconds: 3600}"
 check "the warm copy of the migration is made" eventually 120 is = Copied jp '{.status.state}' localcsiagentoperation "$MIG_PV-copy"
@@ -787,7 +816,7 @@ check "a pinned volume a migration sends away stays sent, though no pod waits fo
 check "and its warm copy is kept for the last pass" node_sh "$B" "test \"\$(cat /mnt/local-path-csi/incoming/$MIG_PV/data/file)\" = before"
 kubectl delete pod mig --wait=true >/dev/null
 check "the label of the volume is on the target alone: a pod the scheduler places goes there" eventually 30 is = "$B" labelled "$MIG_PV"
-# A pod that names its node passes by the scheduler, and comes back to the source all the same.
+# A pod with spec.nodeName set skips the scheduler, so it can still come back to the source node.
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
@@ -800,9 +829,12 @@ spec:
     - {name: app, image: "busybox:1.37", command: [sleep, infinity], volumeMounts: [{name: data, mountPath: /data}]}
   volumes: [{name: data, persistentVolumeClaim: {claimName: mig}}]
 YAML
-# Refused by ControllerPublishVolume when the attachment on node A was gone. When the new pod
-# took the attachment over before, by the kubelet, which finds its node without the label the
-# PersistentVolume asks for, or, should the label still be there, by NodePublishVolume.
+# Who refuses the pod depends on timing:
+# - The attachment on node A was already deleted: ControllerPublishVolume refuses.
+# - The new pod took over the attachment before that: the kubelet refuses, because its node does
+#   not have the label that the PersistentVolume requires.
+# - The new pod took over the attachment and the label is still on the node: NodePublishVolume
+#   refuses.
 refused_on_source() {
   event FailedAttachVolume "volume $MIG_PV is being migrated to node $B" \
     || event FailedMount "MountVolume.NodeAffinity check failed for volume \"$MIG_PV\"" \
@@ -828,8 +860,8 @@ kubectl delete pod mig --wait=true >/dev/null; kubectl delete pvc mig --wait=tru
 check "the volume is removed when its claim is" eventually 120 gone localpathvolume "$MIG_PV"
 
 echo "== migration of a floating volume and its pod"
-# mover <grace seconds>: a Deployment whose pod appends a line to /data/log five times a second,
-# and whose shell does not stop on SIGTERM: it is killed when its grace period is over.
+# mover <grace seconds>: creates a Deployment whose pod appends a line to /data/log five times a
+# second. Its shell does not stop on SIGTERM, so the pod is killed when its grace period ends.
 mover() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
@@ -852,7 +884,8 @@ spec:
       volumes: [{name: data, persistentVolumeClaim: {claimName: mover}}]
 YAML
 }
-# migrate <name> <target> [extra spec]: a LocalVolumeMigration of the pods of the Deployment.
+# migrate <name> <target node> [extra spec]: creates a LocalVolumeMigration that moves the
+# volumes of the pods of the Deployment to the target node.
 migrate() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: $API_GROUP/v1alpha1
@@ -956,7 +989,7 @@ spec:
 YAML
 keeper_ready_on() { kubectl wait pods -l app=keeper --for=condition=Ready --timeout=5s && test "$(kubectl get pods -l app=keeper -o jsonpath='{.items[*].spec.nodeName}')" = "$1"; }
 check "a pod of a Deployment writes to a pinned volume" eventually 180 kubectl wait pods -l app=keeper --for=condition=Ready --timeout=5s
-# The volume is moved from the node the scheduler chose to the other worker.
+# The migration moves the volume from the node that the scheduler chose to the other worker.
 FROM="$(kubectl get pods -l app=keeper -o jsonpath='{.items[0].spec.nodeName}')"
 TO="$A"; [ "$FROM" != "$A" ] || TO="$B"
 KEEPER_PV="$(jp '{.spec.volumeName}' pvc keeper)"
@@ -1018,8 +1051,8 @@ PV="$(jp '{.spec.volumeName}' pvc bereft)"; PV_UID="$(jp '{.metadata.uid}' pv "$
 kubectl delete pod bereft --wait=true >/dev/null
 eventually 60 is = "" jp '{.status.attachedNode}' localpathvolume "$PV"
 eventually 60 is = "" jp "{.items[?(@.spec.source.persistentVolumeName==\"$PV\")].metadata.name}" volumeattachments
-# Removed by force, while its agent is stopped: an agent that runs would put its finalizer back,
-# or take the deletion for one that is meant and remove the data.
+# The LocalPathVolume is deleted by force while its agent is paused. A running agent would put
+# its finalizer back, or would treat the deletion as intended and remove the data.
 docker pause "$BEREFT" >/dev/null
 kubectl patch localpathvolume "$PV" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null
 kubectl delete localpathvolume "$PV" --wait=true >/dev/null
@@ -1045,7 +1078,7 @@ PV="$(jp '{.spec.volumeName}' pvc adopted)"
 kubectl delete pod adopted --wait=true >/dev/null
 eventually 60 is = "" jp '{.status.attachedNode}' localpathvolume "$PV"
 eventually 60 is = "" jp "{.items[?(@.spec.source.persistentVolumeName==\"$PV\")].metadata.name}" volumeattachments
-# Removed by force while its agent is stopped, as in the scenario above.
+# The LocalPathVolume is deleted by force while its agent is paused, as in the scenario above.
 docker pause "$A" >/dev/null
 kubectl patch localpathvolume "$PV" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null
 kubectl delete localpathvolume "$PV" --wait=true >/dev/null
@@ -1068,7 +1101,7 @@ pod_sh stranded 'echo survivor > /data/file'
 PV="$(jp '{.spec.volumeName}' pvc stranded)"
 kubectl delete pod stranded --wait=true >/dev/null
 eventually 60 is = "" jp '{.status.attachedNode}' localpathvolume "$PV"
-# The node goes dark: kubelet and agent stop at once, as on a power cut.
+# The node goes down: the kubelet and the agent stop at the same moment, as in a power cut.
 docker pause "$LEAVING" >/dev/null
 kubectl delete node "$LEAVING" --wait=true >/dev/null
 kubectl delete pvc stranded --wait=false >/dev/null
@@ -1078,16 +1111,18 @@ check "an event says that the data was left on the node" eventually 30 event Del
 docker unpause "$LEAVING" >/dev/null
 check "the data stays on the node" node_sh "$LEAVING" "grep -q survivor /mnt/local-path-csi/volumes/$PV/data/file"
 check "the LocalPathNode of the deleted Node is gone with it" eventually 60 gone localpathnode "$LEAVING"
-# The node boots again: a kubelet registers its Node only when it starts.
+# The node boots again. The kubelet is restarted, because a kubelet registers its Node only when
+# it starts.
 node_sh "$LEAVING" 'systemctl restart kubelet'
 eventually 120 kubectl get node "$LEAVING"
 kubectl label node "$LEAVING" local-path-csi.domik.fi/storage= >/dev/null
 check "when the node returns, it reports its pools again, owned by the new Node" eventually 240 is = "Ready/$(jp '{.metadata.uid}' node "$LEAVING")" jp '{.status.pools[0].state}/{.metadata.ownerReferences[0].uid}' localpathnode "$LEAVING"
 check "when the node returns, the volume comes back, as an orphan" eventually 240 is = "Orphaned/$LEAVING" jp '{.status.phase}/{.spec.node}' localpathvolume "$PV"
-# The claim of the same name asks for the volume by its name. That does not bring it back: which
-# directory is the volume of that name is the word of the node.
+# A claim with the same name requests the volume by name. This does not restore the volume: only
+# the node says which directory is the volume with that name, and that is not enough without the
+# approval of an administrator.
 claim_and_pod stranded local "$LEAVING" 100Mi "$PV"
-# Long enough for the controller to have gone over the volumes that were brought back twice.
+# Wait 25 seconds: in this time the controller checks the restored volumes at least twice.
 check "a claim that names the volume does not get it by that" sh -c "sleep 25; ! kubectl get pv $PV"
 kubectl annotate localpathvolume "$PV" "$API_GROUP/restore-approved=true" >/dev/null
 check "approved by an administrator, the volume gets a PersistentVolume reserved for the claim it had" eventually 60 is = "default/stranded/Retain" jp '{.spec.claimRef.namespace}/{.spec.claimRef.name}/{.spec.persistentVolumeReclaimPolicy}' pv "$PV"
@@ -1095,39 +1130,43 @@ check "and the claim of the same name finds its data" sh -c "kubectl wait pod/st
 check "the volume is an orphan no more" eventually 60 is = Ready jp '{.status.phase}' localpathvolume "$PV"
 
 echo "== filesystem mounted at the path of a pool after the agent has started"
-# The pool "absent" is a plain directory so far. A filesystem mounted there now - without project
-# quota, so the pool gets another reason to be refused - has to reach the agent as it runs.
+# So far the pool "absent" is a plain directory. Now a filesystem is mounted there. It has no
+# project quota, so the pool is still refused, but for another reason. The running agent must
+# notice the new mount.
 node_sh "${WORKERS[0]}" 'mount -t tmpfs tmpfs /mnt/local-path-csi/absent'
 check "the agent sees it without a restart" eventually 60 is = NoQuota pool_state "${WORKERS[0]}" absent
 node_sh "${WORKERS[0]}" 'umount /mnt/local-path-csi/absent'
 check "and sees it go" eventually 60 is = NotMountpoint pool_state "${WORKERS[0]}" absent
 
 echo "== directories in parts"
-# Four parts of a volume at a time. The driver learns of it with an upgrade, so the checks
-# above ran with one part, which is what a cluster has unless it is told otherwise.
+# The agents now copy four parts of a volume at the same time. The setting is applied with a
+# helm upgrade, so all checks above ran with one part, which is the default of the chart.
 check "the driver is told of four parts with an upgrade" helm upgrade local-path-csi chart --namespace local-path-csi -f "$WORK/values.yaml" "${NAMES[@]}" --set transfer.parallelism=4
 check "its agents come up with it" kubectl -n local-path-csi rollout status daemonset/local-path-csi-agent --timeout=240s
 kubectl -n local-path-csi rollout status deployment/local-path-csi-controller --timeout=240s >/dev/null || true
 pools_ready() { test "$(pool_state "$A" default)/$(pool_state "$B" default)" = Ready/Ready; }
 check "and report their pools again" eventually 120 pools_ready
-# agent_said <node> <pattern>: a line of the log of the agent of the node matches. The log is
-# read whole first: a grep that ends at its first match would end kubectl with a broken pipe.
+# agent_said <node> <pattern>: succeeds when a line of the log of the agent of the node matches
+# the pattern. The whole log is read first: a grep that exits at its first match would make
+# kubectl fail with a broken pipe.
 agent_said() { local log; log="$(kubectl -n local-path-csi logs "$(agent_of "$1")" -c local-path-csi)" && grep -Eq -- "$2" <<<"$log"; }
-# agent_never_said <node> <pattern>: the log of the agent of the node can be read and has no such line.
+# agent_never_said <node> <pattern>: succeeds when the log of the agent of the node can be read
+# and no line of it matches the pattern.
 agent_never_said() { local log; log="$(kubectl -n local-path-csi logs "$(agent_of "$1")" -c local-path-csi)" && test -n "$log" && ! grep -Eq -- "$2" <<<"$log"; }
-# plant <pod>: a tree of 48 files in 6 directories under /data/tree, about 21 MiB, with a link
-# of each kind and modes the kubelet leaves alone.
+# plant <pod>: creates a tree of 48 files in 6 directories under /data/tree, about 21 MiB. The
+# tree has a hard link and a symlink, and modes that the kubelet does not change.
 plant() {
   kubectl exec "$1" -- sh -c 'umask 002 && mkdir -p /data/tree && cd /data/tree &&
     for d in 1 2 3 4 5 6; do mkdir -p d$d/sub && for f in 1 2 3 4 5 6 7 8; do dd if=/dev/urandom of=d$d/sub/f$f bs=100k count=$f 2>/dev/null || exit 1; done; done &&
     mkdir hollow && ln d1/sub/f1 d2/hard && ln -s ../d1 d3/link && touch -d "2020-01-02 03:04:05" d4/sub/f4 && sync'
 }
-# tree_sum <pod>: names, modes, owners, times, link counts and contents of everything in /data/tree.
+# tree_sum <pod>: prints a hash of everything in /data/tree: names, modes, owners, times, link
+# counts and contents.
 tree_sum() {
   kubectl exec "$1" -- sh -c 'cd /data/tree && { find . | sort | while read -r f; do stat -c "%n %a %u %g %Y %h %F" "$f"; done
     find . -type f | sort | while read -r f; do stat -c "%s" "$f"; md5sum "$f"; done; }' | md5sum | cut -d" " -f1
 }
-# lists_left <node>: how many lists of passes the node keeps in its pool.
+# lists_left <node>: prints how many file lists of copy passes the node keeps in its pool.
 lists_left() { node_sh "$1" 'ls /mnt/local-path-csi/lists 2>/dev/null | wc -l'; }
 
 kubectl apply -f - >/dev/null <<YAML
@@ -1155,7 +1194,8 @@ check "and every file of the tree as it was: contents, owners, modes, times, lin
 check "node A keeps no list of a pass that is over" eventually 30 is = 0 lists_left "$A"
 check "node B keeps nothing half-done" node_sh "$B" "test -d /mnt/local-path-csi/volumes/$WIDE_PV/data && test -z \"\$(ls /mnt/local-path-csi/incoming)\""
 
-# A migration that asks for one part is copied as before parts, whatever the agents are set to.
+# A migration with parallelism: 1 is copied in one part, as it was before parts existed,
+# whatever transfer.parallelism the agents have.
 migrate narrow "$A" "parallelism: 1"
 check "a migration that asks for one part succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' narrow
 check "node B, which had the data, planned no pass for it" agent_never_said "$B" "a pass over the files of the volume is planned .*volume=$WIDE_PV "
@@ -1166,7 +1206,7 @@ kubectl delete deployment mover --wait=true >/dev/null
 kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
 kubectl delete pvc mover --wait=true >/dev/null
 
-# A volume that follows its pod: nothing has it mounted while it is copied.
+# A volume that follows its pod: no pod has the volume mounted while it is copied.
 claim_and_pod wide-roam local-floating "$A"
 check "a pod with a floating volume starts on node A" kubectl wait pod/wide-roam --for=condition=Ready --timeout=180s
 WIDE_ROAM_PV="$(jp '{.spec.volumeName}' pvc wide-roam)"
@@ -1183,7 +1223,8 @@ kubectl delete pod wide-roam --wait=true >/dev/null
 kubectl delete pvc wide-roam --wait=true >/dev/null
 
 echo "== volume that becomes a volume of another StorageClass with its data where it is"
-# to_class <migration> <claim> <StorageClass> [more of the spec]
+# to_class <migration> <claim> <StorageClass> [more of the spec]: creates a LocalVolumeMigration
+# that changes the StorageClass of the volume of the claim.
 to_class() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: $API_GROUP/v1alpha1
@@ -1195,7 +1236,8 @@ spec:
   ${4:-}
 YAML
 }
-# A pod that uses the claim of another pod's name: the claim is not made anew.
+# pod_of <pod> <claim> <node>: creates a pod on the node that mounts an existing claim at /data.
+# The claim may have another name than the pod, and it is not created again.
 pod_of() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -1238,14 +1280,16 @@ check "the claim names the StorageClass it was made with" is = local jp '{.spec.
 check "an event of the migration says what was done" event StorageClassChanged "claim classy is of StorageClass local-floating now"
 check "the metric of the migration names the StorageClass" eventually 30 is = 1 metric controller "" "local_path_csi_migration{namespace=\"default\",name=\"to-floating\",target=\"local-floating\",phase=\"Succeeded\"}"
 
-# What mobility Floating gives: the volume goes after a pod that can run on the other node only.
+# Check what mobility Floating gives: the volume follows a pod that can run only on the other
+# node.
 kubectl delete pod classy --wait=true >/dev/null
 pod_of classy classy "$B"
 check "the volume that became floating follows its pod to node B" kubectl wait pod/classy --for=condition=Ready --timeout=300s
 check "with its data" is = kept pod_sh classy 'cat /data/file'
 check "and is there" is = "$B/$B" lv '{.spec.node}/{.status.node}' "$CLASSY_PV"
 
-# Another mode of the root, a limit of files, and a StorageClass made after the volume.
+# The StorageClass local-open has another dirMode and a limit of files (inodesPerGiB), and it
+# was created after the volume.
 to_class to-open classy local-open
 check "a migration to a StorageClass with another dirMode succeeds" eventually 120 is = Succeeded lvmig '{.status.phase}' to-open
 check "the root of the volume has the mode of the StorageClass" eventually 60 is = 755 root_mode "$B" "$CLASSY_PV"
@@ -1253,14 +1297,14 @@ check "it had the mode of the one before" test "$CLASSY_MODE" != 755
 check "the volume has the limit of files of the StorageClass" is = 100000 lv '{.spec.inodesPerGiB}' "$CLASSY_PV"
 check "the pod kept running" is = Running jp '{.status.phase}' pod classy
 
-# Back to the StorageClass it was made with: pinned again.
+# Migrate back to the StorageClass that the volume was created with. The volume is Pinned again.
 to_class to-local classy local
 check "a migration back succeeds" eventually 120 is = Succeeded lvmig '{.status.phase}' to-local
 check "the volume is pinned again, with no limit of files" is = "local/Pinned/0" lv '{.spec.storageClass}/{.spec.mobility}/{.spec.inodesPerGiB}' "$CLASSY_PV"
 to_class to-local-again classy local
 check "a migration to the StorageClass the volume is of has nothing to do" eventually 60 is = Succeeded lvmig '{.status.phase}' to-local-again
 
-# What is refused.
+# Migrations that are refused.
 to_class to-plain classy local-plain
 check "a migration to a StorageClass of another pool takes a copy: it is refused for a pod nothing would start again" eventually 60 is = Failed lvmig '{.status.phase}' to-plain
 check "with the reason" sh -c "kubectl get localvolumemigration to-plain -o 'jsonpath={.status.message}' | grep -q 'pod classy has no controller'"
@@ -1276,10 +1320,10 @@ kubectl delete pvc classy --wait=true >/dev/null
 kubectl delete storageclass local-open >/dev/null
 
 echo "== claim and PersistentVolume of a volume of another StorageClass"
-# marked <kind> <StorageClass> <pool>: the objects of the kind that carry the labels of a volume
-# of that StorageClass and pool.
+# marked <kind> <StorageClass> <pool>: prints the objects of the kind that have the labels of a
+# volume with this StorageClass and pool.
 marked() { kubectl get "$1" -l "$API_GROUP/storage-class=$2,$API_GROUP/pool=$3" -o name; }
-# unmarked <kind> <name>: the object has neither label.
+# unmarked <kind> <name>: succeeds when the object has neither of the two labels.
 unmarked() {
   local labels
   labels="$(kubectl get "$1" "$2" -o jsonpath='{.metadata.name} {.metadata.labels}')" || return 1
@@ -1290,7 +1334,7 @@ claim_and_pod marked local "$A"
 check "a pod with a pinned volume starts on node A" kubectl wait pod/marked --for=condition=Ready --timeout=180s
 MARKED_PV="$(jp '{.spec.volumeName}' pvc marked)"
 pod_sh marked 'echo kept > /data/file'
-# Longer than the controller takes to look at every volume.
+# Wait longer than the controller needs to check every volume.
 sleep 15
 check "a claim of the StorageClass of its volume has no labels of it" unmarked pvc marked
 check "nor has the PersistentVolume" unmarked pv "$MARKED_PV"
@@ -1313,7 +1357,8 @@ check "labels put by hand on a claim of the StorageClass of its volume are taken
 kubectl label pv "$MARKED_PV" "$API_GROUP/storage-class=local-floating" "$API_GROUP/pool=default" >/dev/null
 check "and so are those put on its PersistentVolume" eventually 60 unmarked pv "$MARKED_PV"
 
-# The objects made again around the data, for a cluster where they have to name the StorageClass.
+# Create the claim and the PersistentVolume again around the same data. This is for a cluster
+# where these objects must name the StorageClass that the volume has now.
 to_class mark-again marked local-floating
 check "the volume is of the other StorageClass again" eventually 120 is = Succeeded lvmig '{.status.phase}' mark-again
 check "and its claim says so" eventually 60 is = persistentvolumeclaim/marked marked pvc local-floating default
@@ -1349,10 +1394,12 @@ kubectl delete pvc marked --wait=true >/dev/null
 check "set back to Delete, the PersistentVolume made again goes with its claim, and the volume with it" eventually 120 gone localpathvolume "$MARKED_PV"
 
 echo "== volume that becomes a volume of a StorageClass of another pool"
-# The pod of the Deployment is ready, on the node it was on when the section began.
+# swap_ready: succeeds when the pod of the Deployment is Ready on the node where it was when
+# this section began.
 swap_ready() { kubectl wait pods -l app=mover --for=condition=Ready --timeout=5s && test "$(kubectl get pods -l app=mover -o jsonpath='{.items[*].spec.nodeName}')" = "$SWAP_NODE"; }
 swap_sum() { kubectl exec deploy/mover -- md5sum /data/blob | cut -d' ' -f1; }
-# in_pool <path of the pool> <part>: what the node of the volume has of it there.
+# in_pool <path of the pool> <part>: prints what the node of the volume has of this volume in
+# the directory <part> of the pool.
 in_pool() { node_sh "$SWAP_NODE" "ls -d $1/$2/$SWAP_PV* 2>/dev/null"; }
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -1388,7 +1435,7 @@ check "the migration says how long the volume could not be mounted" test "$(lvmi
 check "the claim says in labels what its volume is of" eventually 60 is = persistentvolumeclaim/mover marked pvc local-plain plain
 check "the controller counts the volume in the pool it is in" eventually 60 is = 1 metric controller "" "local_path_csi_volumes{node=\"$SWAP_NODE\",pool=\"plain\",mobility=\"Pinned\",phase=\"Ready\"}"
 
-# The way back, into a pool with a quota.
+# Migrate back, into a pool with quota.
 to_class swap-local mover local
 check "a migration back to the StorageClass of the claim succeeds" eventually 300 is = Succeeded lvmig '{.status.phase}' swap-local
 check "the volume is in the pool of before, after two hand overs" is = "local/default/$SWAP_NODE/2/Ready" lv '{.spec.storageClass}/{.spec.pool}/{.status.node}/{.status.moves}/{.status.phase}' "$SWAP_PV"
@@ -1399,7 +1446,7 @@ check "with every byte" is = "$SWAP_SUM" swap_sum
 check "the volume has its size again: a write past it fails" sh -c '! kubectl exec deploy/mover -- dd if=/dev/zero of=/data/big bs=1M count=200'
 kubectl exec deploy/mover -- rm -f /data/big
 
-# A change that is called back.
+# A change of StorageClass that is cancelled.
 mover 60
 check "a pod that takes a minute to stop runs on the node" eventually 180 swap_ready
 to_class swap-late mover local-plain "cutoverTimeout: 15s"

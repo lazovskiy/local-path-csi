@@ -1,5 +1,5 @@
-//! What a request may ask for: the capabilities of a volume, its size, its node and the parameters
-//! of its StorageClass.
+//! Checks of a CSI request: the capabilities of a volume, its size, its node and the parameters of
+//! its StorageClass.
 
 use std::collections::HashMap;
 
@@ -10,29 +10,31 @@ use crate::csi::volume_capability;
 use crate::csi::volume_capability::access_mode;
 use crate::{api, csi, tools};
 
-/// StorageClass parameters.
+/// Names of the StorageClass parameters.
 pub(super) const PARAM_POOL: &str = "pool";
 const PARAM_MOBILITY: &str = "mobility";
 const PARAM_DIR_MODE: &str = "dirMode";
 const PARAM_INODES_PER_GIB: &str = "inodesPerGiB";
 const PARAM_DELETE_GRACE_PERIOD: &str = "deleteGracePeriod";
-/// Parameters the provisioner adds on its own, among them the claim the volume is created for.
+/// Prefix of the parameters that the external-provisioner sidecar adds itself. Two of them name the
+/// claim that the volume is created for.
 const PROVISIONER_PREFIX: &str = "csi.storage.k8s.io/";
 pub(super) const PARAM_CLAIM_NAME: &str = "csi.storage.k8s.io/pvc/name";
 pub(super) const PARAM_CLAIM_NAMESPACE: &str = "csi.storage.k8s.io/pvc/namespace";
 
 const DEFAULT_DIR_MODE: &str = "0770";
 
-/// Key of the volume context that tells the agent which pool the volume is in.
+/// Key of the volume context that tells the agent which pool holds the volume.
 pub const CONTEXT_POOL: &str = "pool";
 
-/// Whether the capability asks for the volume as a block device. One that does not say how the
-/// volume is used is taken for a mount.
+/// Returns `true` when the capability asks for the volume as a block device. A capability without
+/// an access type counts as a mount.
 pub(crate) fn is_block(capability: &csi::VolumeCapability) -> bool {
     matches!(capability.access_type, Some(volume_capability::AccessType::Block(_)))
 }
 
-/// A volume that is a directory cannot be handed to a pod as a block device.
+/// Fails when the capability asks for a block device: a volume that is a directory cannot be given
+/// to a pod as a block device.
 fn check_access_type(capability: &csi::VolumeCapability) -> Result<(), Status> {
     if is_block(capability) {
         return Err(Status::invalid_argument(
@@ -42,7 +44,8 @@ fn check_access_type(capability: &csi::VolumeCapability) -> Result<(), Status> {
     Ok(())
 }
 
-/// The volume mode the capabilities ask for: all of them the same one.
+/// Returns the volume mode that the capabilities ask for. Fails when some capabilities ask for a
+/// block device and others for a filesystem.
 fn volume_mode(capabilities: &[csi::VolumeCapability]) -> Result<api::VolumeMode, Status> {
     match capabilities.iter().filter(|capability| is_block(capability)).count() {
         0 => Ok(api::VolumeMode::Filesystem),
@@ -53,13 +56,14 @@ fn volume_mode(capabilities: &[csi::VolumeCapability]) -> Result<api::VolumeMode
     }
 }
 
-/// What a volume of any pool may be asked to do: to be given to pods of one node.
+/// Checks what a volume of any pool supports: access by the pods of one node. Fails when there are
+/// no capabilities, or when one of them has another access mode.
 pub(super) fn check_access(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
     if capabilities.is_empty() {
         return Err(Status::invalid_argument("volume capabilities are required"));
     }
     for capability in capabilities {
-        // A volume on one node cannot be mounted on several nodes at once.
+        // A volume is on one node, so it cannot be mounted on several nodes at the same time.
         let mode = capability.access_mode.as_ref().map(|m| m.mode()).unwrap_or(access_mode::Mode::Unknown);
         match mode {
             access_mode::Mode::SingleNodeWriter
@@ -76,7 +80,8 @@ pub(super) fn check_access(capabilities: &[csi::VolumeCapability]) -> Result<(),
     Ok(())
 }
 
-/// The mount options the capabilities ask for, each once, in the order they come.
+/// Returns the mount options that the capabilities ask for, each one once, in the order of the
+/// request.
 fn mount_flags(capabilities: &[csi::VolumeCapability]) -> Vec<String> {
     let mut flags: Vec<String> = Vec::new();
     for capability in capabilities {
@@ -87,13 +92,14 @@ fn mount_flags(capabilities: &[csi::VolumeCapability]) -> Vec<String> {
     flags
 }
 
-/// What a volume that is a directory may be asked to do: to be bind-mounted as it is, on one
-/// node.
+/// Checks the capabilities for a volume that is a directory. Such a volume is bind-mounted as it
+/// is, on one node: it cannot be a block device and takes no mount options.
 pub(super) fn check_capabilities(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
     capabilities.iter().try_for_each(check_access_type)?;
     check_access(capabilities)?;
-    // The options of a mount are those of the filesystem of the pool, which the driver does
-    // not mount: taking them and applying none would be a silent lie.
+    // Mount options belong to the filesystem of the pool, and the driver does not mount that
+    // filesystem. If the driver accepted the options, it would silently ignore them, so it refuses
+    // them.
     let flags = mount_flags(capabilities);
     if !flags.is_empty() {
         return Err(Status::invalid_argument(format!(
@@ -104,11 +110,12 @@ pub(super) fn check_capabilities(capabilities: &[csi::VolumeCapability]) -> Resu
     Ok(())
 }
 
-/// The mount options a volume of a thin pool may be mounted with.
+/// Checks the mount options for a volume of a thin pool. Fails when an option is not allowed, when
+/// `ro` is among them, or when the options are too long to store with the volume.
 fn check_mount_options(options: &[String]) -> Result<(), Status> {
     let sorted = thin_lvm::mount_options(options).map_err(|refusal| Status::invalid_argument(refusal.to_string()))?;
-    // Every pod gets a mount of its own, and one of them cannot make the filesystem read-only
-    // for the others.
+    // Every pod gets its own mount of the filesystem. One pod cannot make the filesystem read-only
+    // for the other pods.
     if sorted.read_only {
         return Err(Status::invalid_argument(
             "mount option ro is not supported: a pod gets a volume read-only with readOnly of its volume mount",
@@ -123,7 +130,7 @@ fn check_mount_options(options: &[String]) -> Result<(), Status> {
     Ok(())
 }
 
-/// What the capabilities ask of a volume that is there.
+/// Checks that the existing `volume` can be used the way the capabilities ask.
 pub(super) fn check_capabilities_of(
     volume: &api::LocalPathVolume,
     capabilities: &[csi::VolumeCapability],
@@ -141,10 +148,10 @@ pub(super) fn check_capabilities_of(
     check_mount_options(&mount_flags(capabilities))
 }
 
-/// Makes `spec` the spec of a volume of a pool that keeps its volumes the way `pool` says, or
-/// refuses what such a pool cannot give. `pool` is the pool on the node of the volume as its
-/// agent reports it; a pool nobody has reported is taken for one of directories, and the
-/// volume waits for it as any other.
+/// Completes `spec` for the backend of `pool`, or fails when the request asks for something that
+/// this backend does not support. `pool` is the pool on the node of the volume, as the agent of
+/// that node reports it. When no agent has reported the pool, it is treated as a directory pool,
+/// and the volume waits for the pool as any other volume does.
 pub(super) fn fit(
     spec: &mut api::LocalPathVolumeSpec,
     name: &str,
@@ -156,7 +163,8 @@ pub(super) fn fit(
         api::PoolBackend::Directory => check_capabilities(capabilities),
         api::PoolBackend::ThinLvm => {
             let pool_name = &spec.pool;
-            // `<group>/<thin pool>`: the name of the volume becomes a part of names in the group.
+            // The path of a thin pool is `<group>/<thin pool>`. The name of the volume becomes a
+            // part of the names of logical volumes in that volume group.
             let group = pool.and_then(|pool| pool.path.split_once('/')).map(|(group, _)| group).unwrap_or_default();
             if !thin_lvm::valid_name(group, name) {
                 return Err(invalid(format!(
@@ -169,7 +177,8 @@ pub(super) fn fit(
                 )));
             }
             if volume_mode(capabilities)? == api::VolumeMode::Block {
-                // A device as it is: no filesystem of the driver, and so nothing to mount.
+                // A block volume is the device as it is: the driver makes no filesystem on it and
+                // does not mount it.
                 spec.volume_mode = api::VolumeMode::Block;
                 return Ok(());
             }
@@ -206,8 +215,9 @@ pub(super) fn fit(
     }
 }
 
-/// A claim for one pod only is recorded as such: a volume brought back from its directory gets
-/// a PersistentVolume with the same access mode.
+/// Returns the access mode to record in the volume. A claim for a single pod (ReadWriteOncePod) is
+/// recorded as such, because a volume that is restored from its directory gets a PersistentVolume
+/// with the same access mode.
 pub(super) fn access_mode(capabilities: &[csi::VolumeCapability]) -> api::AccessMode {
     let single_pod = |c: &csi::VolumeCapability| {
         c.access_mode.as_ref().is_some_and(|m| m.mode() == access_mode::Mode::SingleNodeSingleWriter)
@@ -215,7 +225,9 @@ pub(super) fn access_mode(capabilities: &[csi::VolumeCapability]) -> api::Access
     if capabilities.iter().any(single_pod) { api::AccessMode::ReadWriteOncePod } else { api::AccessMode::ReadWriteOnce }
 }
 
-/// The node the scheduler selected for the first consumer comes first in `preferred`.
+/// Returns the node of the volume from the topology requirement. The node that the scheduler
+/// selected for the first consumer is the first one in `preferred`. Fails when the requirement
+/// names no node.
 pub(super) fn selected_node(requirement: Option<&csi::TopologyRequirement>) -> Result<String, Status> {
     let key = crate::topology_node();
     requirement
@@ -301,9 +313,9 @@ pub(super) fn parse_spec(
     Ok(spec)
 }
 
-/// The volume as its PersistentVolume is to be. Whatever its mobility, its pods go to a node
-/// that carries its label: which nodes do is decided as the volume lives, the PersistentVolume
-/// never changes.
+/// Returns the CSI volume that the PersistentVolume is made from. For any mobility, the
+/// PersistentVolume requires a node that has the label of the volume. The controller decides later
+/// which nodes have the label; the PersistentVolume never changes.
 pub(super) fn csi_volume(name: &str, volume: &api::LocalPathVolume) -> csi::Volume {
     let segments = HashMap::from([(crate::placement_label(name), crate::PLACEMENT_VALUE.to_string())]);
     csi::Volume {

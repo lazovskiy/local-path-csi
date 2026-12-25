@@ -1,7 +1,9 @@
-//! A tree of files travels between two agents in parts: several runs of a real rsync at a
-//! time, each over a list the node with the data wrote, TLS in between.
+//! Tests of the copy of a tree of files in parts: one agent sends the tree to another agent over
+//! TLS. Several runs of a real rsync work at the same time, and each run copies the files of one
+//! list that the node with the data wrote.
 //!
-//! Needs the `rsync` binary; `LOCAL_PATH_CSI_RSYNC` names it when it is not on the PATH.
+//! The tests need the `rsync` binary. Set `LOCAL_PATH_CSI_RSYNC` to its path when it is not on the
+//! PATH.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -31,11 +33,12 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
-/// What is done once, when the first part of a pass is asked for: the lists are written by then.
+/// A callback that runs once, when the first part of a pass is requested. At that moment the node
+/// with the data has already written the lists.
 type Meanwhile = Box<dyn FnOnce() + Send>;
 
-/// Gives `directory` out as volume `pv-1` to node `b`, whole or in parts, and counts what it
-/// was asked for.
+/// A gate that serves `directory` as volume `pv-1` to node `b`, as a whole or in parts. It counts
+/// the requests of each kind.
 struct InParts {
     directory: PathBuf,
     lists: PathBuf,
@@ -82,7 +85,8 @@ impl transfer::Gate for InParts {
     }
 }
 
-/// Gives `directory` out as volume `pv-1`, and plans no pass: an agent as before parts.
+/// A gate that serves `directory` as volume `pv-1` and plans no pass. It behaves as an agent of a
+/// version that does not know parts.
 struct Whole(PathBuf);
 
 impl transfer::Gate for Whole {
@@ -102,7 +106,8 @@ async fn serving<G: transfer::Gate>(gate: Arc<G>) -> transfer::Source {
     transfer::Source { address, tls: receiver.client_config(holder.certificate_pem()).unwrap() }
 }
 
-/// The agent of the node with the data, giving out `directory` in parts.
+/// Starts the agent of the node with the data. It serves `directory` in parts. Returns the source
+/// and the gate.
 async fn node_in_parts(root: &Path, directory: &Path) -> (transfer::Source, Arc<InParts>) {
     let gate = Arc::new(InParts {
         directory: directory.to_path_buf(),
@@ -135,8 +140,9 @@ fn comparing() -> transfer::Purpose {
     transfer::Purpose { operation: Some("pv-1-sync-1".into()), checksum: true }
 }
 
-/// Everything rsync is to bring of the tree at `root`, by the name of each entry: its kind,
-/// mode, size, time of change, contents, where a link leads, and the other names of its file.
+/// Describes everything that rsync has to copy from the tree at `root`. For each entry, by its
+/// relative path: the kind, the mode, the size, the modification time, a hash of the contents, the
+/// target of a symbolic link, and the other names (hard links) of the same file.
 fn picture(root: &Path) -> BTreeMap<PathBuf, String> {
     let mut seen = BTreeMap::new();
     let mut names_of: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
@@ -151,8 +157,9 @@ fn picture(root: &Path) -> BTreeMap<PathBuf, String> {
         } else if kind.is_file() {
             said += &format!(" at {}.{}", metadata.mtime(), metadata.mtime_nsec());
         } else {
-            // Of what is no regular file - a directory, a pipe - rsync leaves the fraction of a
-            // second of the time as it is when the second is right, with parts and without.
+            // For an entry that is not a regular file (a directory, a pipe), rsync does not correct
+            // the fraction of a second of the modification time when the second is already right.
+            // It does so with parts and without them, so only the seconds are compared here.
             said += &format!(" at {}", metadata.mtime());
         }
         if kind.is_file() {
@@ -179,7 +186,7 @@ fn picture(root: &Path) -> BTreeMap<PathBuf, String> {
     seen
 }
 
-/// Fails with the entries that `copy` and `source` do not have alike.
+/// Compares the trees `copy` and `source`. Panics with the list of the entries that differ.
 #[track_caller]
 fn same(copy: &Path, source: &Path) {
     let (copy, source) = (picture(copy), picture(source));
@@ -192,8 +199,8 @@ fn same(copy: &Path, source: &Path) {
     assert!(differ.is_empty(), "the copy is not as the source is:\n{}", differ.join("\n"));
 }
 
-/// A tree with a little of everything: files of several sizes in many directories, links of
-/// both kinds, a pipe, directories with nothing in them, and a name that is no text.
+/// Creates a tree with many kinds of entries: files of several sizes in many directories, symbolic
+/// links and hard links, a pipe, empty directories, and a file name that is not valid UTF-8.
 fn plant(root: &Path) {
     for directory in 0..12 {
         let path = root.join(format!("d{directory}/deep"));
@@ -214,7 +221,8 @@ fn plant(root: &Path) {
     }
     symlink("large", root.join("to-large")).unwrap();
     symlink("d0/deep", root.join("to-a-directory")).unwrap();
-    // A link out of the tree is a link, and what it leads to is none of the tree.
+    // A symbolic link that points out of the tree is copied as a link. Its target is not a part of
+    // the tree.
     symlink("/etc", root.join("d3/out")).unwrap();
     fs::write(root.join(OsStr::from_bytes(b"caf\xe9\nand a line")), "odd name").unwrap();
     let made = std::process::Command::new("mkfifo").arg(root.join("d4/pipe")).status().unwrap();
@@ -222,10 +230,10 @@ fn plant(root: &Path) {
     age(root);
 }
 
-/// Gives every directory of the tree at `root`, the tree itself and its pipes a time of change
-/// of their own, long ago. A part writes into directories that another part made, which leaves
-/// them the time of the copy: only the pass over the whole tree that follows the parts sets
-/// these times, and with all of them of this moment nobody could tell whether it ran.
+/// Gives the tree at `root`, every directory in it and every pipe in it its own modification time,
+/// far in the past. A part writes into directories that another part created, and this leaves them
+/// with the time of the copy. Only the pass over the whole tree that follows the parts sets these
+/// times. If all the times were the current time, the test could not tell whether that pass ran.
 fn age(root: &Path) {
     let mut found = vec![root.to_path_buf()];
     let mut pending = vec![root.to_path_buf()];
@@ -242,7 +250,7 @@ fn age(root: &Path) {
         }
     }
     found.sort();
-    // The deepest first: nothing is made in a directory after its time is set.
+    // The deepest entries come first, so nothing is created in a directory after its time is set.
     for (number, path) in found.iter().enumerate().rev() {
         let then = format!("@{}", 1_600_000_000 + number as u64 * 61);
         let aged = std::process::Command::new("touch").arg("-d").arg(then).arg(path).status().unwrap();
@@ -250,7 +258,7 @@ fn age(root: &Path) {
     }
 }
 
-/// Waits until the node with the data has put the lists of its passes away.
+/// Waits until the node with the data has removed the lists of its passes. Panics after 5 seconds.
 async fn lists_are_gone(root: &Path) {
     let lists = root.join("lists");
     for _ in 0..100 {
@@ -279,7 +287,7 @@ async fn tree_that_comes_in_parts_is_the_tree_of_the_source() {
     assert!(fs::symlink_metadata(to.join("d3/out")).unwrap().file_type().is_symlink());
     lists_are_gone(&root).await;
 
-    // A copy that has something in it already is not what parts are for.
+    // The copy is not empty now, so this second call does not use parts.
     fs::write(from.join("later"), "one more").unwrap();
     transfer::finish_in_parts(&request(&to), &source, &copying(), 4).await.unwrap();
     assert_eq!(gate.plans.load(Ordering::SeqCst), 1, "no pass was planned for a copy that is not empty");
@@ -297,8 +305,9 @@ async fn parts_that_compare_contents_find_what_size_and_time_do_not_tell() {
     let (source, gate) = node_in_parts(&root, &from).await;
     transfer::finish_in_parts(&request(&to), &source, &copying(), 4).await.unwrap();
 
-    // Since that copy: a file changed with its size and its time kept, as a write through a
-    // mapping may leave it; a file removed; a file added.
+    // Three changes after that copy: a file whose contents changed while its size and its
+    // modification time stayed the same (a write through a memory mapping can leave a file like
+    // that), a removed file, and a new file.
     let changed = from.join("d5/deep/f7");
     let before = fs::metadata(&changed).unwrap();
     let mut contents = fs::read(&changed).unwrap();
@@ -311,15 +320,15 @@ async fn parts_that_compare_contents_find_what_size_and_time_do_not_tell() {
     fs::remove_file(from.join("d6/deep/f2")).unwrap();
     fs::write(from.join("d6/new"), "added").unwrap();
 
-    // By size and time nothing is seen of the first of the three.
+    // A pass that compares size and time does not see the first of the three changes.
     transfer::finish(&request(&to), &source, &copying()).await.unwrap();
     assert_ne!(fs::read(to.join("d5/deep/f7")).unwrap(), contents, "the test is about a change that passes unseen");
 
     let (planned, whole) = (gate.plans.load(Ordering::SeqCst), gate.whole.load(Ordering::SeqCst));
     transfer::finish_in_parts(&request(&to), &source, &comparing(), 4).await.unwrap();
     assert_eq!(gate.plans.load(Ordering::SeqCst), planned + 1, "the pass that compares was planned");
-    // A pass over the whole tree before the parts, which removes what is gone, and at least
-    // one after them, which has to find nothing left.
+    // One pass over the whole tree runs before the parts and removes what the source has removed.
+    // At least one more runs after the parts, and it must find nothing left to copy.
     assert!(gate.whole.load(Ordering::SeqCst) >= whole + 2, "the parts stood alone");
     assert_eq!(fs::read(to.join("d5/deep/f7")).unwrap(), contents);
     assert!(!to.join("d6/deep/f2").exists(), "what the source removed is removed");
@@ -335,14 +344,15 @@ async fn directory_replaced_by_a_link_while_the_parts_run_brings_nothing_of_the_
     fs::create_dir_all(&from).unwrap();
     fs::create_dir(&to).unwrap();
     plant(&from);
-    // A directory of the node, with files named as those of a directory of the volume.
+    // A directory of the node, outside the volume. Its files have the same names as the files of a
+    // directory of the volume.
     fs::create_dir(&outside).unwrap();
     for file in 0..10 {
         fs::write(outside.join(format!("f{file}")), "a secret of the node").unwrap();
     }
     let (source, gate) = node_in_parts(&root, &from).await;
-    // After the walk and before the first part reads its list, a pod puts a link to that
-    // directory where its own was.
+    // After the node with the data has walked the tree, and before the first part reads its list, a
+    // pod replaces one of its directories with a symbolic link to that directory of the node.
     *gate.meanwhile.lock().unwrap() = Some(Box::new({
         let (victim, outside) = (from.join("d7/deep"), outside.clone());
         move || {
@@ -353,7 +363,7 @@ async fn directory_replaced_by_a_link_while_the_parts_run_brings_nothing_of_the_
 
     transfer::warm_in_parts(&request(&to), &source, &copying(), 2, 4).await.unwrap();
     assert_eq!(gate.parts.load(Ordering::SeqCst), 4, "the warm copy came in parts");
-    // The last pass of a migration, with the volume at rest.
+    // The last pass of a migration, when no pod writes to the volume.
     transfer::finish_in_parts(&request(&to), &source, &comparing(), 4).await.unwrap();
 
     assert!(fs::symlink_metadata(to.join("d7/deep")).unwrap().file_type().is_symlink(), "the link came as a link");
@@ -370,7 +380,7 @@ async fn directory_replaced_by_a_link_while_the_parts_run_brings_nothing_of_the_
             }
         }
     }
-    // And nothing was written where the link leads.
+    // Nothing was written into the directory that the link points to.
     let there: Vec<_> = fs::read_dir(&outside).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(there.len(), 10, "{there:?}");
     for file in 0..10 {
@@ -402,7 +412,8 @@ async fn files_that_go_while_the_parts_of_a_warm_copy_run_do_not_fail_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn part_of_a_tree_at_rest_that_could_not_bring_a_file_fails_the_copy() {
-    // A file that cannot be read stops no one who may read everything.
+    // Root can read a file of any mode, so the test cannot make a file unreadable when it runs as
+    // root.
     if rustix::process::geteuid().is_root() {
         return;
     }
@@ -472,7 +483,8 @@ async fn tree_with_fewer_files_than_parts_comes_in_as_many_parts_as_it_has_files
     fs::create_dir(&to).unwrap();
     fs::write(from.join("one"), "1").unwrap();
     fs::write(from.join("two"), "2").unwrap();
-    // Not the time of now: a file as new as the copy is one rsync looks at twice.
+    // The files get a modification time in the past: rsync looks twice at a file that is as new as
+    // the copy.
     let earlier = SystemTime::now() - Duration::from_secs(3600);
     for name in ["one", "two"] {
         let file = fs::File::options().write(true).open(from.join(name)).unwrap();
