@@ -582,9 +582,14 @@ Where the code differs from the text above:
 - A copy in a pool of directories has no limit of its own while it is written: the limits of
   the volume are put on it when it becomes the volume. It runs out of room only when the
   filesystem of the pool does.
-- The root of a copy that is written as a tree gets the mode of its new description when the
-  copy is sealed: rsync gives it the mode of the root it reads. A copy of blocks keeps the mode
-  of the root it was read from, whatever `dirMode` its new StorageClass names.
+- When the new StorageClass has a different `dirMode`, the root directory of the volume gets
+  the new mode. When this happens depends on how the volume is copied:
+  - Copied as files: the agent sets the new mode on the copy before the hand over. (rsync
+    gives the copy the mode of the old root, so the agent has to fix it.)
+  - Copied as blocks: the agent sets the new mode after the hand over, the same way it does
+    for a change of StorageClass without a copy. It cannot do it earlier, because the copy
+    must stay identical to the snapshot it was verified against. For a short time after the
+    hand over a pod can see the root with the old mode.
 - A volume has more files than the StorageClass lets when it has more than the limit of its
   size: the count is of the last measurement of the agent, not taken when the migration is
   resolved.
