@@ -266,6 +266,14 @@ size. Otherwise the warm copy tells: it is made while the pods run, and a copy t
 fit fails there, with the pods never stopped. The `Copy` reports it as lack of room, by a
 reason of its own and not by its message, and the migration fails with the numbers.
 
+A copy does not fit by its bytes, reason `NoRoom`, or by the number of its files, reason
+`NoFiles`: an ext4 holds as many files as it was made with. rsync ends a pass that could not
+write a file with code 11. One that could not make a file it ends with code 23, as it ends a
+pass that failed for anything else, and the agent then asks the filesystem of the copy. Less
+than 1 MiB left to write there is `NoRoom`: an XFS makes no file without room for one, so
+small files fill it without a write that fails. No file left to give is `NoFiles`. Anything
+else is a failure the agent tries again after.
+
 A last pass that runs out of room, of data written since the warm copy, reports the same
 reason. The controller calls the migration back at once and does not wait for
 `cutoverTimeout`: the pods start on the old data.
@@ -474,7 +482,8 @@ touched, and the agent of this version finds it again.
   two as blocks, and reads as its snapshot did; a volume changes its filesystem inside one thin
   pool, and an agent stopped after the hand over mounts the new one; a tree goes from a directory to
   a thin volume and back with every owner, mode, time, link and extended attribute, and `lost+found`
-  is neither copied nor removed; a tree that does not fit says lack of room; the trial mount refuses
+  is neither copied nor removed; a tree that does not fit, by its bytes or by the number of its
+  files, says lack of room; the trial mount refuses
   a broken copy; a block volume moves without one.
 - `e2e/kind.sh`, a new section: a change between two directory pools under a pod that writes; a
   change of mobility alone, with no pod stopped; labels on the claim and the PersistentVolume; the
@@ -511,6 +520,15 @@ Checked with the tools alone (e2fsprogs, xfsprogs, rsync 3.5.2):
 7. rsync with `--delete` into the root of an ext4 removes `lost+found`; with `--filter='P
    /lost+found'` it stays. From an ext4 root it is copied unless excluded.
 8. rsync into a filesystem too small for the tree ends with code 11.
+9. rsync into a filesystem with fewer files to give than the tree has ends with code 23, and
+   the filesystem then reports no free file while it has bytes to spare: tried for an ext4 and
+   for a directory of XFS under a project quota of files. A pass that ends with 23 for another
+   reason leaves files free. Out of bytes by files of 40 MiB, rsync ends with code 11, and the
+   filesystem has files free and some bytes too: rsync removes the file it could not finish.
+10. Files of 4 KiB, 400 MiB of them, into an XFS of 320 MiB end rsync with code 23 and not 11:
+    the files cannot be made. The XFS then has 240 KiB left to write and reports files free; one
+    of 2 GiB filled to its end has 200 KiB. The same files into an ext4 of 150 MiB end rsync
+    with code 11.
 
 Read in the code:
 
@@ -555,16 +573,15 @@ Not tried:
   for a block volume: the passes of a move between nodes, with a pipe in place of the network.
 - A copy of a tree with a thin side - between a pool of directories and a thin pool, and to
   another filesystem of a thin pool, the pool of the volume too: `Backend::tree` and
-  `Backend::incoming_tree`, the reason `NoRoom` of an operation, the swap of a volume and its
-  copy inside one thin pool.
+  `Backend::incoming_tree`, the reasons `NoRoom` and `NoFiles` of an operation, the swap of a
+  volume and its copy inside one thin pool.
 
 Where the code differs from the text above:
 
 - A copy inside a node is one part, made by a local rsync: `parallelism` does not apply to it.
-- A copy lacks room when its rsync ends with code 11, an error of file input or output: tried
-  for a filesystem that is full. A directory that cannot be made, as under a limit of
-  `inodesPerGiB`, ends rsync with another code, and such a copy fails as any pass does: the
-  migration waits in `Precopying` with the message of the operation.
+- A copy in a pool of directories has no limit of its own while it is written: the limits of
+  the volume are put on it when it becomes the volume. It runs out of room only when the
+  filesystem of the pool does.
 - The root of a copy that is written as a tree gets the mode of its new description when the
   copy is sealed: rsync gives it the mode of the root it reads. A copy of blocks keeps the mode
   of the root it was read from, whatever `dirMode` its new StorageClass names.

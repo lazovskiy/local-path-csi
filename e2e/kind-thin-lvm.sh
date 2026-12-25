@@ -1120,6 +1120,21 @@ check "the volume is what it was" is = "dirs/dirs/$SWAP_NODE/0/" lv '{.spec.stor
 check "nothing of the copy stays" eventually 120 clean "$SWAP_PV" "$SWAP_NODE"
 check "the pod has its data" is = 48234496 mover_sh 'stat -c %s /data/more'
 kubectl delete localvolumemigration tree-full --wait >/dev/null
+
+echo "== volume of more files than the filesystem of its new StorageClass holds"
+# The bytes fit now, and the files do not: an ext4 is made with a number of them to give.
+check "the pod frees the bytes that did not fit" mover_sh 'rm /data/more && sync'
+# An ext4 of 150 MiB is made with some 38 thousand files to give.
+check "the pod makes more files than an ext4 of the size of the volume holds" mover_sh 'mkdir /data/many && cd /data/many && seq 60000 | xargs touch && sync'
+to_class tree-files mover thin
+check "a migration into a thin pool fails" eventually 300 is = Failed lvmig '{.status.phase}' tree-files
+check "it says that the copy takes no more files" sh -c "kubectl get localvolumemigration tree-files -o 'jsonpath={.status.message}' | grep -q 'does not fit into its copy in pool thin.*takes no more files'"
+check "its copy has said so itself, not by its words" is = NoFiles jp '{.status.reason}' localcsiagentoperation "$SWAP_PV-copy-$(lvmig '{.metadata.uid}' tree-files | cut -c1-8)"
+check "no pod was stopped for it" is = "$FULL_POD" kubectl get pods -l app=mover -o 'jsonpath={.items[*].metadata.uid}'
+check "the volume is what it was" is = "dirs/dirs/$SWAP_NODE/0/" lv '{.spec.storageClass}/{.spec.pool}/{.status.node}/{.status.moves}/{.status.from}' "$SWAP_PV"
+check "nothing of the copy stays" eventually 120 clean "$SWAP_PV" "$SWAP_NODE"
+check "the pod has its files" is = 60000 mover_sh 'ls /data/many | wc -l'
+kubectl delete localvolumemigration tree-files --wait >/dev/null
 kubectl delete deployment mover --wait >/dev/null
 kubectl wait pods -l app=mover --for=delete --timeout=120s >/dev/null 2>&1 || true
 kubectl delete pvc mover --wait >/dev/null

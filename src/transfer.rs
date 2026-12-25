@@ -1056,6 +1056,12 @@ pub enum PullError {
     Rsync(#[source] io::Error),
     #[error("rsync: {status}: {complaints}")]
     Failed { status: std::process::ExitStatus, complaints: String },
+    /// A copy inside a node that failed where no file can be made any more.
+    #[error("rsync: {status}: {complaints}: the copy takes no more files")]
+    OutOfFiles { status: std::process::ExitStatus, complaints: String },
+    /// A copy inside a node that failed where next to nothing can be written any more.
+    #[error("rsync: {status}: {complaints}: the copy is full")]
+    Full { status: std::process::ExitStatus, complaints: String },
     #[error("the data keeps changing on the node it is copied from: {0} passes each found something new")]
     KeepsChanging(u32),
     #[error("rsync did not start its transport: {0}")]
@@ -1656,12 +1662,42 @@ impl Local {
         filters
     }
 
-    /// Whether `failed` is of a copy that does not fit where it is written: rsync ends so when
-    /// a write of a file fails.
+    /// Whether `failed` is of a copy that does not fit where it is written, by its bytes or, as
+    /// [`Local::out_of_files`] tells, by the number of its files.
     pub fn lacks_room(failed: &PullError) -> bool {
-        matches!(failed, PullError::Failed { status, .. } if status.code() == Some(FILE_IO))
+        match failed {
+            // rsync ends so when a write of a file fails.
+            PullError::Failed { status, .. } => status.code() == Some(FILE_IO),
+            PullError::Full { .. } | PullError::OutOfFiles { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `failed` is of a copy that has more files than fit where it is written.
+    pub fn out_of_files(failed: &PullError) -> bool {
+        matches!(failed, PullError::OutOfFiles { .. })
+    }
+
+    /// What a pass that rsync ended with [`PARTIAL`] failed for. rsync ends so a pass that could
+    /// not make a file, as it ends one that failed for any other reason, and removes nothing it
+    /// has made: the filesystem of the copy tells them apart, not the words of rsync. An ext4
+    /// has no file left to give then. An XFS has, and next to no bytes: it makes no file
+    /// without room for what a file takes besides its contents, so files smaller than what is
+    /// left never get to a write that fails.
+    fn partial(&self, status: std::process::ExitStatus, complaints: String) -> PullError {
+        match crate::pool::stats(&self.destination) {
+            Ok(stats) if stats.available_bytes < NO_ROOM_BELOW => PullError::Full { status, complaints },
+            Ok(stats) if stats.total_inodes > 0 && stats.free_inodes == 0 => {
+                PullError::OutOfFiles { status, complaints }
+            }
+            _ => PullError::Failed { status, complaints },
+        }
     }
 }
+
+/// A copy with less than this left to write, whose pass could not make a file, is full. An XFS
+/// that made no more files of 4 KiB had 200 to 240 KiB left, of 320 MiB and of 2 GiB.
+const NO_ROOM_BELOW: u64 = 1 << 20;
 
 /// The exit code of rsync for an error in the input or the output of a file.
 const FILE_IO: i32 = 11;
@@ -1697,6 +1733,7 @@ async fn local_pass(local: &Local, checksum: bool) -> Result<u64, PullError> {
         Some(0) => Ok(changed),
         // Files that vanished while they were being copied: the volume is being written to.
         Some(VANISHED) => Ok(changed.max(1)),
+        Some(PARTIAL) => Err(local.partial(status, complaints)),
         _ => Err(PullError::Failed { status, complaints }),
     }
 }
